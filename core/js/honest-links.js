@@ -4,6 +4,7 @@
  */
 
 import { showChoice, escapeHtml } from './panel.js';
+import { writeClipboard } from './clipboard.js';
 
 /** Schemes that run code, read the disk or hide what they carry. */
 const REFUSED = new Set(['file', 'javascript', 'vbscript', 'data', 'blob', 'jar', 'filesystem', 'view-source']);
@@ -64,24 +65,6 @@ export function examineLink(href, text = '') {
   return { href: clean, scheme, host, internal: false, refused: null, warnings };
 }
 
-export function copy(text) {
-  const area = document.createElement('textarea');
-  area.value = text;
-  area.setAttribute('readonly', '');
-  area.style.position = 'fixed';
-  area.style.opacity = '0';
-  document.body.append(area);
-  area.select();
-  let done = false;
-  try {
-    done = document.execCommand('copy');
-  } catch {
-    done = false;
-  }
-  area.remove();
-  return done;
-}
-
 /**
  * Shows where a link goes; an inner link can be followed, an outer one only copied, since GRT opens no web page.
  * @param {{follow?: (target: string) => void, toast?: (message: string) => void}} [options]
@@ -100,6 +83,6 @@ export async function showLink(href, text = '', { follow = null, toast = null } 
   else if (!link.refused) choices.push({ id: 'copy', label: 'Copy address', primary: true });
   const answer = await showChoice('Where this link goes', body, choices);
   if (answer === 'go') follow(link.href.slice(1));
-  if (answer === 'copy') toast?.(copy(link.href) ? 'Address copied' : 'The address could not be copied');
+  if (answer === 'copy') toast?.(await writeClipboard(link.href) ? 'Address copied' : 'The address could not be copied');
   return { ...link, answer };
 }

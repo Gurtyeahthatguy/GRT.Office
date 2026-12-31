@@ -1,5 +1,7 @@
 /** Fonts carried by a document. */
 
+import { fromBase64 } from './core/formats/odf.js';
+
 /** Name-table entries worth showing, by their standard ids. */
 const NAME_IDS = {
   0: 'Copyright',
@@ -104,4 +106,23 @@ export function fontFaceRules(fonts, sources) {
     })
     .filter(Boolean)
     .join('\n');
+}
+
+const shown = new Map();
+
+/** Fonts the presentation carries, given to the window as their bytes: its rules let no page load a font by address. */
+export function showFonts(fonts, sources, ready) {
+  if (typeof FontFace !== 'function' || !document.fonts?.add) return;
+  for (const font of fonts ?? []) {
+    const source = sources.get(font.resource);
+    if (!source || shown.get(font.name)?.source === source) continue;
+    const face = new FontFace(font.name, fromBase64(source.split(',')[1]));
+    const before = shown.get(font.name)?.face;
+    shown.set(font.name, { source, face });
+    face.load().then(() => {
+      if (before) document.fonts.delete(before);
+      document.fonts.add(face);
+      ready();
+    }).catch((err) => console.warn('[GRT] font', font.name, err));
+  }
 }

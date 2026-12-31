@@ -43,11 +43,20 @@ function recompressible(dict, context) {
  */
 export async function recompressImages(doc, level, encode = encodeInWebview) {
   const context = doc.context;
+  // A picture that says how transparent another is may only be grey, and one its picture was blended for beforehand keeps its size.
+  const left = new Set();
+  for (const [, object] of context.enumerateIndirectObjects()) {
+    if (!(object instanceof PDFRawStream)) continue;
+    const mask = context.lookup(object.dict.get(PDFName.of('SMask')));
+    if (!(mask instanceof PDFRawStream)) continue;
+    left.add(mask);
+    if (mask.dict.has(PDFName.of('Matte'))) left.add(object);
+  }
   let pictures = 0;
   let before = 0;
   let after = 0;
   for (const [ref, object] of context.enumerateIndirectObjects()) {
-    if (!(object instanceof PDFRawStream) || !recompressible(object.dict, context)) continue;
+    if (!(object instanceof PDFRawStream) || left.has(object) || !recompressible(object.dict, context)) continue;
     const jpeg = object.contents;
     let made = null;
     try {

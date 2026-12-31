@@ -43,6 +43,13 @@ describe('sorting', () => {
     sheet.step(-1);
     expect(column(0, 1)).toEqual(['Ada', 'Bob', 'Cleo', 'Dan']);
   });
+
+  it('sorts a table that starts past column A by its own columns', () => {
+    const { sheet, column } = open(PEOPLE.map((row) => [null, null, ...row]));
+    sheet.select(1, 4);
+    sheet.sort({ keys: [{ index: 2, order: 1 }, { index: 0, order: -1 }] });
+    expect(column(2)).toEqual(['Name', 'Dan', 'Bob', 'Cleo', 'Ada']);
+  });
 });
 
 describe('the autofilter', () => {

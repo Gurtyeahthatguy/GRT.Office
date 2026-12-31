@@ -1,23 +1,34 @@
 /** OpenDocument text into the editor's document model. */
 
+import { cleanWatermark } from '../editor/watermark.js';
+import { readCellNumber } from './odt-cells.js';
 import { NS, kids, kid, attr, is, parseXml } from '../xml.js';
 import { parseLength } from '../units.js';
-import { normaliseRuns, pageSizeFields, normaliseTable, TABLE_LIMITS, OBJECT, styleKey, BULLETS, normalisePara, pageDimensions } from '../editor/model.js';
+import { normaliseRuns, pageSizeFields, normaliseTable, TABLE_LIMITS, OBJECT, styleKey, BULLETS, normalisePara, pageDimensions, cleanRuby } from '../editor/model.js';
 
 /** Paragraph styles Paper has its own name for, or that belong to something else; any other named style is one of the person's. */
 const KNOWN_PARAGRAPH = /^(Standard|Text_20_body|Text body|Default_20_Paragraph_20_Style|Heading.*|Title|Subtitle|Quotations|Quote|Preformatted.*|Source_20_Code|Caption|Figure|Table|Illustration|Drawing|Text|Table_20_(Contents|Heading)|Contents.*|Index.*|Footnote|Endnote|List.*|Numbering.*|Header|Footer|Frame_20_contents|Signature|Salutation|Horizontal_20_Line|Sender|Addressee|Marginalia|Hanging_20_indent|First_20_line_20_indent|Text_20_body_20_indent)$/;
 import { makeId } from '../editor/ids.js';
 import { runListsOf } from '../editor/fields.js';
 import { readOdfChartDocument, frameSize } from './chart-object.js';
-import { readMathElement, MATHML } from './math-ml.js';
+import { readMathElement, MATHML, formulaFormatIn } from './math-ml.js';
 import { Losses } from '../losses.js';
+import { metafileKind } from '../images/metafile-read.js';
 import {
-  odfDocuments, OdfStyles, textLook, fontKind, internalHref, extensionOf, DRAWABLE, fromBase64,
-  outlineNumbered, headingNumbersOf, noteSettingsOf,
+  odfDocuments, OdfStyles, textLook, fontKind, internalHref, extensionOf, KEPT_PICTURES, fromBase64, toBase64,
+  outlineNumbered, headingNumbersOf, noteSettingsOf, lineNumberingOf,
 } from './odf.js';
 import { declareExternal } from './external.js';
 import { isTextDrawing, anchorTypeOf, readTextDrawing, settleTextDrawing } from './odt-drawings.js';
+import { cleanContentControl } from '../editor/content-controls.js';
+import { readOdfForms } from './odf-forms.js';
 import { namedFills } from './draw-odf.js';
+import { MEDIA_LIMIT } from '../draw/media.js';
+import { readImageMap } from '../draw/image-map.js';
+import { readVersions } from './odf-versions.js';
+import { cleanUserFields, FIELD_NAME } from '../editor/doc-fields.js';
+import { readThemeElement } from './odf-theme.js';
+import { cleanTheme, unthemedTextStyles } from '../color-themes.js';
 import { cleanColours } from './colour.js';
 
 const PT_PER_MM = 72 / 25.4;
@@ -26,6 +37,8 @@ const MARKS = ['bold', 'italic', 'underline', 'strike', 'sup', 'sub', 'double', 
 const PAPER_STYLES = ['body', 'h1', 'h2', 'h3', 'h4', 'quote', 'code', 'title', 'subtitle', 'hr'];
 /** LibreOffice's paragraph styles that are Paper's own styles of plain paragraphs. */
 const PLAIN_STYLES = { Title: 'title', Subtitle: 'subtitle', Horizontal_20_Line: 'hr' };
+/** Writer's First Page style, which title pages take. */
+const TITLE_MASTER = 'First_20_Page';
 
 /**
  * @param {import('../package.js').Package|string} source a package, or a flat file's text
@@ -44,7 +57,11 @@ export function readOdt(source) {
     fills: namedFills((docs.styles ?? docs.content)?.documentElement),
   });
   declareExternal(source, reader.losses);
-  return reader.read(docs.content);
+  const result = reader.read(docs.content);
+  // A theme's colour on titles and headings is the theme's again, so choosing another one recolours them.
+  const theme = cleanTheme(readThemeElement((docs.styles ?? docs.content)?.documentElement));
+  if (theme) Object.assign(result.document, { theme, styles: unthemedTextStyles(result.document.styles, theme) });
+  return result;
 }
 
 class TextReader {
@@ -76,7 +93,20 @@ class TextReader {
   read(content) {
     const body = kid(kid(content.documentElement, NS.office, 'body'), NS.office, 'text');
     if (!body) throw new Error('This document has no text body');
+    // User fields are declared once, before the text that shows them.
+    this.userFields = {};
+    for (const decl of kids(kid(body, NS.text, 'user-field-decls'), NS.text, 'user-field-decl')) {
+      const name = attr(decl, NS.text, 'name') ?? '';
+      if (FIELD_NAME.test(name)) this.userFields[name] = attr(decl, NS.office, 'string-value') ?? attr(decl, NS.office, 'value') ?? attr(decl, NS.office, 'boolean-value') ?? '';
+    }
     this.prepareReview(body);
+    // Form controls are read first, so each draw:control finds the control it places.
+    const forms = readOdfForms(body, '', { losses: this.losses, picture: (href) => this.controlPicture(href) });
+    this.controls = forms.controls;
+    const formsNode = kid(body, NS.office, 'forms');
+    this.formOptions = { ...(attr(formsNode, NS.form, 'apply-design-mode') === 'true' ? { openInDesign: true } : {}), ...(attr(formsNode, NS.form, 'automatic-focus') === 'true' ? { autoFocus: true } : {}) };
+    // A form is kept with its settings when it holds a control, or a hidden one.
+    this.forms = forms.forms.filter((f) => f.hidden?.length || [...forms.controls.values()].some((c) => (c.form || 'Form') === f.name)).map(({ source, ...f }) => f);
     this.walkBlocks(body, { listLevel: -1 });
 
     if (this.notes.length > 0) {
@@ -104,6 +134,11 @@ class TextReader {
     const across = (page.orientation === 'landscape' ? size.h : size.w);
     const geometry = { column: (across - page.margins.left - page.margins.right) * PX_PER_MM, left: page.margins.left * PX_PER_MM, right: page.margins.right * PX_PER_MM, top: page.margins.top * PX_PER_MM };
     const drawings = this.drawings.map((o) => settleTextDrawing(o, geometry));
+    const frameIds = new Map(drawings.filter((o) => o.frame && o.name).map((o) => [o.name, o.id]));
+    for (const o of drawings) {
+      if (o.chainName && frameIds.has(o.chainName)) o.chain = frameIds.get(o.chainName);
+      delete o.chainName;
+    }
     return {
       document: {
         version: 1,
@@ -116,6 +151,12 @@ class TextReader {
         ...(drawings.length ? { drawings } : {}),
         headingNumbers: headingNumbersOf(this.styles),
         noteSettings: noteSettingsOf(this.styles),
+        ...((numbering) => (numbering ? { lineNumbering: numbering } : {}))(lineNumberingOf(this.styles)),
+        ...(Object.keys(this.userFields).length ? { userFields: cleanUserFields(this.userFields) } : {}),
+        ...((versions) => (versions.length ? { versions } : {}))(readVersions(this.pkg, this.losses)),
+        ...((protection) => (protection ? { protection } : {}))(readProtection(this.pkg)),
+        ...(this.forms.length && (drawings.some((o) => o.kind === 'control') || this.forms.some((f) => f.hidden?.length)) ? { forms: this.forms } : {}),
+        ...(Object.keys(this.formOptions).length && drawings.some((o) => o.kind === 'control') ? { formOptions: this.formOptions } : {}),
       },
       images: this.images,
       losses: this.losses,
@@ -173,6 +214,10 @@ class TextReader {
         case 'tracked-changes':
           // Read before the text, in prepareReview.
           return;
+        case 'section-source':
+          // A master document's part: its copy here is read, the file it links to is not opened.
+          this.losses.add('Sections linked to other files, read as the copy this document keeps');
+          return;
         case 'sequence-decls': case 'variable-decls': case 'user-field-decls':
         case 'dde-connection-decls': case 'soft-page-break': case 'bookmark':
         case 'bookmark-start': case 'bookmark-end':
@@ -218,7 +263,9 @@ class TextReader {
 
     const master = chain.find((style) => style.masterPage)?.masterPage ?? null;
     const changesPage = master !== null && master !== '';
-    if (changesPage && this.firstMaster === null && this.blocks.length === 0) this.firstMaster = master;
+    // Writer's Title Page puts title pages in its First Page style; the text's own page style is the one after.
+    const titlePage = master === TITLE_MASTER;
+    if (changesPage && !titlePage && this.firstMaster === null && this.blocks.length === 0) this.firstMaster = master;
 
     let kind = 'paragraph';
     let level = 1;
@@ -264,7 +311,10 @@ class TextReader {
     const marks = [];
     const segments = this.inline(node, own, baseline, { ...context, align, marks });
 
-    const breakBefore = props['break-before'] === 'page' || (changesPage && this.blocks.length > 0);
+    const breakBefore = props['break-before'] === 'page' || (changesPage && this.blocks.length > 0) ? true
+      : props['break-before'] === 'column' ? 'column' : false;
+    // A page style starting here may number its pages afresh.
+    const restart = changesPage && this.blocks.length > 0 ? Math.trunc(Number(props['page-number'])) : 0;
     const firstBlock = this.blocks.length;
     const pending = this.pendingDrawings.length;
 
@@ -285,7 +335,12 @@ class TextReader {
         ? { kind: 'heading', level, style, align, runs }
         : { kind, style: own ?? (names.some((n) => /^(Caption|Figure|Table|Illustration|Drawing|Text)$/.test(n)) && kind === 'paragraph' ? 'caption' : style), align, runs };
       if (para) block.para = para;
-      if (index === 0 && breakBefore) block.breakBefore = true;
+      if (index === 0 && breakBefore) block.breakBefore = breakBefore;
+      if (index === 0 && breakBefore === true && restart >= 1 && restart <= 9999) block.pageNumber = restart;
+      if (index === 0 && titlePage) block.titlePage = true;
+      // The first title page may number the pages from where it says.
+      const firstNumber = Math.trunc(Number(props['page-number']));
+      if (index === 0 && titlePage && firstBlock === 0 && firstNumber >= 1 && firstNumber <= 9999) Object.assign(block, { breakBefore: true, pageNumber: firstNumber });
       if (index === 0 && marks.length) {
         block.id = makeId('b');
         for (const name of marks) this.headingMarks.set(name, block.id);
@@ -311,6 +366,8 @@ class TextReader {
   takesAsDrawing(node) {
     if (node.localName !== 'frame') return true;
     if (kid(node, NS.draw, 'object') || kid(node, NS.draw, 'object-ole')) return false;
+    // A sound or a film is always a drawing, which a block of text could not hold.
+    if (kid(node, NS.draw, 'plugin')) return true;
     const type = anchorTypeOf(node);
     if (type === 'as-char') return false;
     if (type === 'page') return true;
@@ -321,8 +378,16 @@ class TextReader {
   /** One drawing of the text read, kept with the document's drawings; anchored to a paragraph, it waits for the paragraph's block. */
   drawing(node) {
     const o = readTextDrawing(node, {
-      styles: this.styles, fills: this.fills, losses: this.losses, id: () => makeId('d'),
+      styles: this.styles, fills: this.fills, losses: this.losses, id: () => makeId('d'), controls: this.controls,
       picture: (href) => this.drawingPicture(href),
+      media: (href, mime) => {
+        // A file outside the document stays a link, which GRT neither opens nor plays.
+        if (/^(\.\.\/|\/|[a-z][a-z0-9+.-]*:)/i.test(href)) return { link: href };
+        const path = internalHref(href);
+        const bytes = path && this.pkg?.has(path) ? this.pkg.bytes(path) : null;
+        if (!bytes || bytes.length > MEDIA_LIMIT) { this.losses.add('Sounds and films that could not be read, or larger than 50 MB, left out'); return null; }
+        return { resource: `data:${mime};base64,${toBase64(bytes)}` };
+      },
     });
     if (!o) {
       this.losses.add('Drawings and embedded objects');
@@ -337,11 +402,57 @@ class TextReader {
     return o;
   }
 
+  /** Form › Content Controls: what kind it is, its list or date, and the words it holds. */
+  contentControl(node) {
+    const a = (name) => attr(node, NS.loext, name);
+    const kind = a('checkbox') === 'true' ? 'checkbox' : a('picture') === 'true' ? 'picture' : a('date') === 'true' ? 'date'
+      : a('plain-text') === 'true' ? 'plain' : a('combobox') === 'true' ? 'combo' : a('dropdown') === 'true' ? 'dropdown' : 'rich';
+    let words = '';
+    let styled = false;
+    const visit = (el) => {
+      for (const c of el.childNodes) {
+        if (c.nodeType === 3) { words += c.data; continue; }
+        if (c.nodeType !== 1 || is(c, NS.loext, 'list-item') || c.namespaceURI === NS.draw) continue;
+        if (is(c, NS.text, 's')) words += ' '.repeat(Math.min(1000, Number(attr(c, NS.text, 'c') ?? 1) || 1));
+        else if (is(c, NS.text, 'tab')) words += '\t';
+        else if (is(c, NS.text, 'line-break')) words += '\n';
+        else { if (is(c, NS.text, 'span')) styled = true; visit(c); }
+      }
+    };
+    visit(node);
+    if (styled) this.losses.add('Formatting inside content controls, kept as plain text');
+    const out = {
+      type: 'content', kind, text: words, placeholder: a('showing-place-holder') === 'true', alias: a('alias') ?? '', tag: a('tag') ?? '',
+      checked: a('checked') === 'true', checkedChar: a('checked-state') ?? undefined, uncheckedChar: a('unchecked-state') ?? undefined,
+      items: kids(node, NS.loext, 'list-item').map((item) => ({ display: attr(item, NS.loext, 'display-text') ?? '', value: attr(item, NS.loext, 'value') ?? '' })),
+      date: (a('current-date') ?? '').slice(0, 10), format: a('date-format')?.replace(/D/g, 'd').replace(/Y/g, 'y') ?? undefined,
+    };
+    if (kind === 'picture') {
+      const frame = [...node.getElementsByTagNameNS(NS.draw, 'frame')][0];
+      const image = frame ? kid(frame, NS.draw, 'image') : null;
+      const href = image ? attr(image, NS.xlink, 'href') : null;
+      if (href) out.resource = this.drawingPicture(href) ?? undefined;
+      const size = (name) => { const mm = parseLength(attr(frame, NS.svg, name)); return mm === null ? 96 : mm * PX_PER_MM; };
+      out.w = size('width');
+      out.h = size('height');
+    }
+    return cleanContentControl(out);
+  }
+
+  /** An image control's picture, kept in the control itself. */
+  controlPicture(href) {
+    const path = internalHref(href);
+    const ext = path ? extensionOf(path) : null;
+    const type = { png: 'png', jpg: 'jpeg', jpeg: 'jpeg', gif: 'gif', webp: 'webp' }[ext];
+    if (!type || !this.pkg?.has(path)) return null;
+    return `data:image/${type};base64,${toBase64(this.pkg.bytes(path))}`;
+  }
+
   /** A picture a drawing shows, added to the document's resources. */
   drawingPicture(href) {
     const path = internalHref(href);
     const ext = path ? extensionOf(path) : null;
-    if (!path || !DRAWABLE.has(ext) || !this.pkg?.has(path)) {
+    if (!path || !KEPT_PICTURES.has(ext) || !this.pkg?.has(path)) {
       this.losses.add(path ? 'Pictures in a format the program cannot show, such as WMF or EMF' : 'Pictures linked from outside the file');
       return null;
     }
@@ -373,6 +484,8 @@ class TextReader {
       if (look.lang && look.lang !== baseline.lang) run.lang = look.lang;
       if (look.font && look.font !== baseline.font) run.font = look.font;
       current().runs.push(run);
+      // A field, a note or a mark ends the run of spaces: the one after it is kept.
+      if (object) state.lastSpace = false;
     };
 
     const walk = (parent, props) => {
@@ -399,8 +512,7 @@ class TextReader {
               state.lastSpace = false;
               continue;
             case 'line-break':
-              this.losses.add('Line breaks inside a paragraph, made into new paragraphs');
-              segments.push({ runs: [] });
+              emit('\n', look);
               state.lastSpace = true;
               continue;
             case 'span': {
@@ -425,10 +537,17 @@ class TextReader {
               state.link = outer;
               continue;
             }
-            case 'ruby':
-              this.losses.add('Reading guides above characters (ruby), kept as the base text');
-              walk(kid(child, NS.text, 'ruby-base') ?? child, props);
+            case 'ruby': {
+              const ruby = this.styles.resolve('ruby', attr(child, NS.text, 'style-name'), 'ruby');
+              const object = cleanRuby({
+                type: 'ruby', base: kid(child, NS.text, 'ruby-base')?.textContent ?? '', text: kid(child, NS.text, 'ruby-text')?.textContent ?? '',
+                position: ruby['ruby-position'] === 'below' ? 'below' : 'above',
+                align: ruby['ruby-align'] === 'distribute-letter' || ruby['ruby-align'] === 'distribute-space' || ruby['ruby-align'] === 'left' || ruby['ruby-align'] === 'right' ? ruby['ruby-align'] : 'center',
+              });
+              if (object) emit(OBJECT, look, object);
+              else walk(kid(child, NS.text, 'ruby-base') ?? child, props);
               continue;
+            }
             case 'note': {
               const body = kid(child, NS.text, 'note-body');
               const kind = attr(child, NS.text, 'note-class') === 'endnote' ? 'end' : 'foot';
@@ -447,7 +566,9 @@ class TextReader {
             }
             case 'database-display': {
               const name = attr(child, NS.text, 'column-name');
-              if (name) emit(OBJECT, look, { type: 'merge', name });
+              const database = attr(child, NS.text, 'database-name') ?? '';
+              const table = attr(child, NS.text, 'table-name') ?? '';
+              if (name) emit(OBJECT, look, { type: 'merge', name, ...(database ? { database } : {}), ...(table && table !== 'Data' ? { table } : {}) });
               state.lastSpace = false;
               continue;
             }
@@ -531,15 +652,45 @@ class TextReader {
             case 'time':
               emit(OBJECT, look, { type: 'field', field: child.localName });
               continue;
+            case 'chapter': case 'file-name': case 'word-count': case 'character-count':
+              emit(OBJECT, look, { type: 'field', field: { 'file-name': 'filename', 'word-count': 'words', 'character-count': 'characters' }[child.localName] ?? 'chapter' });
+              continue;
+            case 'text-input':
+              emit(OBJECT, look, { type: 'field', field: 'input', text: child.textContent, hint: attr(child, NS.text, 'description') ?? '' });
+              continue;
+            case 'placeholder':
+              emit(OBJECT, look, { type: 'field', field: 'placeholder', hint: attr(child, NS.text, 'description') || child.textContent.replace(/^<|>$/g, '') });
+              continue;
+            case 'drop-down': {
+              const labels = kids(child, NS.text, 'label');
+              const items = labels.map((l) => attr(l, NS.text, 'value') ?? '').filter(Boolean);
+              if (!items.length) { walk(child, props); continue; }
+              const chosen = Math.max(0, labels.findIndex((l) => attr(l, NS.text, 'current-selected') === 'true'), items.indexOf(child.textContent));
+              emit(OBJECT, look, { type: 'field', field: 'list', items, chosen });
+              continue;
+            }
+            case 'hidden-text':
+              emit(OBJECT, look, { type: 'field', field: 'hidden-text', condition: (attr(child, NS.text, 'condition') ?? '').replace(/^ooow:/, ''), text: attr(child, NS.text, 'string-value') ?? child.textContent });
+              continue;
+            case 'hidden-paragraph':
+              emit(OBJECT, look, { type: 'field', field: 'hidden-paragraph', condition: (attr(child, NS.text, 'condition') ?? '').replace(/^ooow:/, '') });
+              continue;
+            case 'conditional-text':
+              emit(OBJECT, look, { type: 'field', field: 'conditional', condition: (attr(child, NS.text, 'condition') ?? '').replace(/^ooow:/, ''), then: attr(child, NS.text, 'string-value-if-true') ?? '', else: attr(child, NS.text, 'string-value-if-false') ?? '' });
+              continue;
+            case 'user-field-get': {
+              const name = attr(child, NS.text, 'name') ?? '';
+              if (FIELD_NAME.test(name) && Object.hasOwn(this.userFields, name)) { emit(OBJECT, look, { type: 'field', field: 'user', name }); continue; }
+              this.losses.add('Fields, kept as the text they showed');
+              walk(child, props);
+              continue;
+            }
             case 'title':
             case 'subject':
-            case 'chapter':
-            case 'file-name':
             case 'author-name':
             case 'user-defined':
             case 'variable-get':
             case 'variable-set':
-            case 'user-field-get':
             case 'note-ref':
               this.losses.add('Fields, kept as the text they showed');
               walk(child, props);
@@ -548,6 +699,10 @@ class TextReader {
               walk(child, props);
               continue;
           }
+        }
+        if (is(child, NS.loext, 'content-control')) {
+          emit(OBJECT, look, this.contentControl(child));
+          continue;
         }
         if (isTextDrawing(child) && this.takesAsDrawing(child)) {
           const drawn = this.drawing(child, look);
@@ -682,12 +837,14 @@ class TextReader {
       }
       const texts = [];
       const extras = [];
+      let itemAlign = null;
       for (const p of entry.paragraphs) {
         const styleName = attr(p, NS.text, 'style-name');
         const named = this.styles.named('paragraph', styleName);
         const baseline = textLook(this.styles.resolve('paragraph', named?.name ?? null, 'text'), this.styles);
         const own = this.styles.resolve('paragraph', styleName, 'text');
         const align = alignment(this.styles.resolve('paragraph', styleName, 'paragraph')['text-align']);
+        itemAlign ??= align;
         for (const segment of this.inline(p, own, baseline, { listLevel: entry.level, align })) {
           if (segment.runs) texts.push(segment.runs);
           else extras.push(...(segment.image ? [segment.image] : segment.blocks));
@@ -698,7 +855,7 @@ class TextReader {
       const runs = nonEmpty.flatMap((r, i) => (i === 0 ? r : [{ text: ' ' }, ...r]));
       if (nonEmpty.length > 0 || extras.length === 0) {
         if (!current) {
-          current = { kind: 'list', style: 'body', align: 'left', listType: null, items: [] };
+          current = { kind: 'list', style: 'body', align: itemAlign ?? 'left', listType: null, items: [] };
           this.blocks.push(current);
         }
         const type = this.listType(entry.listStyle, entry.level);
@@ -815,6 +972,16 @@ class TextReader {
     for (const cell of all) delete cell.lines;
     const block = normaliseTable({ id: undefined, kind: 'table', style: 'body', align: 'left', rows, widths, borders });
     delete block.id;
+    // A table may start a page, numbered afresh or not, or a column.
+    const tableStyle = attr(node, NS.table, 'style-name');
+    const props = this.styles.resolve('table', tableStyle, 'table');
+    const master = this.styles.chain('table', tableStyle).find((s) => s.masterPage)?.masterPage ?? null;
+    if (this.blocks.length > 0 && (props['break-before'] === 'page' || master)) {
+      block.breakBefore = true;
+      const restart = master ? Math.trunc(Number(props['page-number'])) : 0;
+      if (restart >= 1 && restart <= 9999) block.pageNumber = restart;
+    } else if (props['break-before'] === 'column') block.breakBefore = 'column';
+    if (master === TITLE_MASTER) block.titlePage = true;
     this.blocks.push(block);
   }
 
@@ -829,6 +996,11 @@ class TextReader {
       const repeat = Math.min(64, Number(attr(cell, NS.table, 'number-columns-repeated') ?? 1));
       const out = this.cellContent(cell, context);
       const props = this.styles.resolve('table-cell', attr(cell, NS.table, 'style-name'), 'cell');
+      // A cell's number, formula and format, and whether it is protected.
+      const dataName = this.styles.chain('table-cell', attr(cell, NS.table, 'style-name')).find((s) => s.dataStyle)?.dataStyle ?? null;
+      Object.assign(out, readCellNumber(cell, dataName ? this.styles.dataStyles.get(dataName) : null));
+      if (out.formula) out.shown = out.runs.map((run) => (run.object ? '' : run.text)).join('');
+      if (props['cell-protect'] === 'protected' || props['cell-protect'] === 'protected formula-hidden') out.protect = true;
       const bg = props['background-color'];
       if (bg && bg !== 'transparent') out.bg = bg.toLowerCase();
       if (['top', 'middle', 'bottom'].includes(props['vertical-align'])) out.valign = props['vertical-align'];
@@ -857,8 +1029,8 @@ class TextReader {
     let align = null;
     for (const block of inner) {
       if (block.kind === 'table') {
-        this.losses.add('Tables inside tables, kept as text');
-        lines.push([{ text: block.rows.map((r) => r.cells.map((c) => c.runs.map((run) => run.text).join('')).join('\t')).join('\n') }]);
+        // A table inside the cell stands on a line of its own, as an object of the cell's text.
+        lines.push([{ text: OBJECT, object: { type: 'table', rows: block.rows, widths: block.widths, borders: block.borders } }]);
       } else if (block.kind === 'list') {
         for (const item of block.items) lines.push(item.runs);
       } else if (block.kind === 'image') {
@@ -868,6 +1040,8 @@ class TextReader {
         align ??= block.align && block.align !== 'left' ? block.align : null;
       }
     }
+    // The empty paragraph LibreOffice keeps after a table at the end of a cell is not text.
+    if (lines.length > 1 && lines[lines.length - 1].every((run) => run.text === '') && lines[lines.length - 2][0]?.object?.type === 'table') lines.pop();
     const runs = normaliseRuns(lines.flatMap((runs, i) => (i ? [{ text: '\n' }, ...runs] : runs)));
     return align ? { runs, align } : { runs };
   }
@@ -893,8 +1067,14 @@ class TextReader {
       if (picture) {
         const clone = box.cloneNode(true);
         for (const nested of clone.getElementsByTagNameNS(NS.draw, 'frame')) nested.remove();
-        const caption = clone.textContent.replace(/\s+/g, ' ').trim();
-        return [{ ...picture, align: frameAlign(this.styles, frame, align), caption: caption ? [{ text: caption }] : [] }];
+        const runs = kids(clone).filter((p) => is(p, NS.text, 'p')).flatMap((p, i) => [
+          ...(i ? [{ text: '\n' }] : []),
+          ...this.inline(p, this.styles.resolve('paragraph', attr(p, NS.text, 'style-name'), 'text'), textLook(this.styles.resolve('paragraph', attr(p, NS.text, 'style-name'), 'text'), this.styles), { listLevel: -1, align: 'left' }).flatMap((s) => s.runs ?? []),
+        ]);
+        // The line break between the picture and its caption is the file's, not the caption's.
+        while (runs[0] && !runs[0].object && !runs[0].text.trim()) runs.shift();
+        if (runs[0] && !runs[0].object) runs[0] = { ...runs[0], text: runs[0].text.replace(/^\s+/, '') };
+        return [{ ...picture, align: frameAlign(this.styles, frame, align), caption: normaliseRuns(runs) }];
       }
       this.losses.add('Text boxes, their text kept as paragraphs');
       const saved = this.blocks;
@@ -930,7 +1110,9 @@ class TextReader {
     if (!text || !/<(\w+:)?math[\s>]/.test(text)) return null;
     try {
       const root = parseXml(text, `${folder}/content.xml`).documentElement;
-      return readMathElement(root.localName === 'math' ? root : root.getElementsByTagNameNS(MATHML, 'math')[0]);
+      const formula = readMathElement(root.localName === 'math' ? root : root.getElementsByTagNameNS(MATHML, 'math')[0]);
+      const format = formula ? formulaFormatIn(this.pkg, folder) : null;
+      return formula && format ? { ...formula, format } : formula;
     } catch {
       return null;
     }
@@ -961,7 +1143,7 @@ class TextReader {
       const href = internalHref(attr(image, NS.xlink, 'href'));
       const data = kid(image, NS.office, 'binary-data');
       const ext = href ? extensionOf(href) : sniffExtension(data ? fromBase64(data.textContent) : null);
-      if (!DRAWABLE.has(ext)) continue;
+      if (!KEPT_PICTURES.has(ext)) continue;
       if (data) {
         bytes = fromBase64(data.textContent);
         name = `image.${ext}`;
@@ -991,6 +1173,8 @@ class TextReader {
       h: Math.max(1, Math.round((height ?? 75) * PX_PER_MM)),
       align: 'center',
       caption: [],
+      ...altTextOf(frame),
+      ...((map) => (map.length ? { imageMap: map } : {}))(readImageMap(frame, (text) => { const mm = parseLength(text); return mm === null ? null : mm * PX_PER_MM; })),
     };
   }
 
@@ -1027,6 +1211,7 @@ class TextReader {
         + (parseLength(attr(bandProps, NS.fo, which === 'header' ? 'margin-bottom' : 'margin-top')) ?? 0);
     };
     const running = this.running(master);
+    const watermark = this.watermark(master);
     const hasHeader = ['default', 'first', 'even'].some((w) => running.header[w]);
     const hasFooter = ['default', 'first', 'even'].some((w) => running.footer[w]);
     const margin = (name) => parseLength(props[name]) ?? 20;
@@ -1042,7 +1227,26 @@ class TextReader {
         right: clamp(margin('margin-right')),
       },
       running,
+      ...(watermark ? { watermark } : {}),
     };
+  }
+
+  /** Writer's watermark, the Fontwork shape it puts in the header, as the page's watermark. */
+  watermark(master) {
+    const header = kid(master, NS.style, 'header');
+    const shape = header ? [...header.getElementsByTagNameNS(NS.draw, 'custom-shape')].find((d) => String(attr(d, NS.draw, 'name') ?? '').startsWith('PowerPlusWaterMarkObject')) : null;
+    if (!shape) return null;
+    const look = this.masterStyles.resolve('graphic', attr(shape, NS.draw, 'style-name'), 'graphic');
+    const text = this.masterStyles.resolve('graphic', attr(shape, NS.draw, 'style-name'), 'text');
+    const turn = Number(/rotate \(([-\d.e]+)\)/.exec(attr(shape, NS.draw, 'transform') ?? '')?.[1] ?? 0);
+    const opacity = parseFloat(look.opacity ?? '100');
+    return cleanWatermark({
+      text: [...shape.getElementsByTagNameNS(NS.text, 'p')].map((p) => p.textContent).join(' '),
+      font: (text['font-family'] ?? text['font-name'] ?? '').replace(/^['"]|['"]$/g, '') || null,
+      angle: Math.round((turn * 180) / Math.PI),
+      transparency: Number.isFinite(opacity) ? 100 - opacity : 50,
+      color: look['fill-color'],
+    });
   }
 
   masterPage() {
@@ -1060,6 +1264,8 @@ class TextReader {
         if (kids(element).length > 0) this.losses.add('Headers and footers laid out as tables or frames, dropped');
         return null;
       }
+      const shapes = paragraphs.flatMap((p) => [...p.getElementsByTagNameNS(NS.draw, '*')].filter((d) => d.parentNode === p));
+      if (shapes.some((d) => !String(attr(d, NS.draw, 'name') ?? '').startsWith('PowerPlusWaterMarkObject'))) this.losses.add('Drawings in headers and footers, dropped');
       const lines = paragraphs.map((p) => fieldText(p).replace(/\s+/g, ' ').trim()).filter(Boolean);
       if (lines.length === 0) return null;
       if (lines.length > 1) this.losses.add('Headers and footers of several lines, joined into one');
@@ -1185,6 +1391,13 @@ class TextReader {
 
 // Helpers
 
+/** A frame's text alternative and description, as Writer keeps them in svg:title and svg:desc. */
+function altTextOf(frame) {
+  const alt = kid(frame, NS.svg, 'title')?.textContent.trim() ?? '';
+  const description = kid(frame, NS.svg, 'desc')?.textContent.trim() ?? '';
+  return { ...(alt ? { alt } : {}), ...(description ? { description } : {}) };
+}
+
 function paragraph(style, align, runs) {
   return { kind: 'paragraph', style, align, runs: normaliseRuns(runs) };
 }
@@ -1242,6 +1455,7 @@ function directPara(props) {
   if (props['margin-top'] !== undefined) para.spaceBefore = points(props['margin-top']);
   if (props['margin-bottom'] !== undefined) para.spaceAfter = points(props['margin-bottom']);
   if (props['margin-left'] !== undefined) para.indent = points(props['margin-left']);
+  if (props['text-indent'] !== undefined) para.firstLine = points(props['text-indent']);
   return normalisePara(para);
 }
 
@@ -1262,7 +1476,7 @@ function fieldText(element) {
     else if (is(child, NS.text, 'page-count')) out += '{pages}';
     else if (is(child, NS.text, 's')) out += ' '.repeat(Number(attr(child, NS.text, 'c') ?? 1));
     else if (is(child, NS.text, 'tab')) out += ' ';
-    else if (child.nodeType === 1) out += fieldText(child);
+    else if (child.nodeType === 1 && child.namespaceURI !== NS.draw) out += fieldText(child);
   }
   return out;
 }
@@ -1274,5 +1488,18 @@ function sniffExtension(bytes) {
   if (bytes[0] === 0x47 && bytes[1] === 0x49) return 'gif';
   if (bytes[0] === 0x42 && bytes[1] === 0x4D) return 'bmp';
   if (bytes[0] === 0x3C) return 'svg';
-  return '';
+  const kind = metafileKind(bytes);
+  return kind && kind !== 'gzip' ? kind : '';
+}
+
+/** Tools › Protect Document: whether LibreOffice's settings protect fields and bookmarks. */
+function readProtection(pkg) {
+  const text = typeof pkg?.text === 'function' && pkg.has?.('settings.xml') ? pkg.text('settings.xml') : null;
+  if (!text) return null;
+  let doc;
+  try { doc = parseXml(text, 'settings.xml'); } catch { return null; }
+  const CONFIG = 'urn:oasis:names:tc:opendocument:xmlns:config:1.0';
+  const on = (name) => [...doc.getElementsByTagNameNS(CONFIG, 'config-item')].some((item) => item.getAttributeNS(CONFIG, 'name') === name && item.textContent.trim() === 'true');
+  const out = { ...(on('ProtectFields') ? { fields: true } : {}), ...(on('ProtectBookmarks') ? { bookmarks: true } : {}) };
+  return Object.keys(out).length ? out : null;
 }

@@ -3,9 +3,10 @@
 import * as pdfjs from '../vendor/pdf.mjs';
 import { folderUrl } from './assets.js';
 import { commonPairs } from './core/editor/compare.js';
+import { textOf } from './text.js';
 
 const open = (bytes) => pdfjs.getDocument({
-  data: bytes.slice(0), disableAutoFetch: true, disableStream: true, isEvalSupported: false,
+  data: bytes.slice(0), disableAutoFetch: true, disableStream: true, isEvalSupported: false, isOffscreenCanvasSupported: false,
   wasmUrl: folderUrl('../vendor/wasm/'), enableXfa: false,
   cMapUrl: folderUrl('../vendor/cmaps/'), cMapPacked: true, standardFontDataUrl: folderUrl('../vendor/standard_fonts/'),
 });
@@ -37,8 +38,7 @@ export function diffWords(before, after) {
 
 async function pageText(doc, number) {
   const page = await doc.getPage(number);
-  const content = await page.getTextContent();
-  return content.items.map((item) => item.str ?? '').join(' ');
+  return textOf(await page.getTextContent());
 }
 
 /** The share of a page's pixels that differ, both drawn at the same small scale; 1 when the pages differ in size. */
@@ -50,9 +50,18 @@ async function drawnDifference(docA, numberA, docB, numberB) {
     canvas.width = Math.ceil(viewport.width);
     canvas.height = Math.ceil(viewport.height);
     await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+    page.cleanup();
     return canvas;
   };
   const [a, b] = await Promise.all([draw(docA, numberA), draw(docB, numberB)]);
+  try {
+    return difference(a, b);
+  } finally {
+    for (const canvas of [a, b]) { canvas.width = 0; canvas.height = 0; }
+  }
+}
+
+function difference(a, b) {
   if (Math.abs(a.width - b.width) > 1 || Math.abs(a.height - b.height) > 1) return 1;
   const width = Math.min(a.width, b.width);
   const height = Math.min(a.height, b.height);

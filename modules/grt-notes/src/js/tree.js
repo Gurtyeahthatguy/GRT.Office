@@ -58,10 +58,10 @@ export function baseName(path) {
   return String(path).split(/[/\\]/).pop() ?? '';
 }
 
+/** The folder a path lies in, written as the path is, so it can be compared with the folders the archive names on every system. */
 export function parentOf(path) {
-  const pieces = String(path).split(/[/\\]/);
-  pieces.pop();
-  return pieces.join('/');
+  const text = String(path);
+  return text.slice(0, Math.max(text.lastIndexOf('/'), text.lastIndexOf('\\'), 0));
 }
 
 /** Flattens the archive the backend reported into a list ready to draw. */

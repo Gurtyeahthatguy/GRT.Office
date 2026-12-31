@@ -29,6 +29,7 @@ function fakeBackend() {
   const writes = [];
   const packages = new Map();
   const messages = [];
+  const clipboard = [];
 
   const invoke = vi.fn(async (command, payload, options) => {
     calls.push({ command, payload, options });
@@ -90,9 +91,11 @@ function fakeBackend() {
       }
       case 'read_file': {
         if (!vault.has(payload.path)) throw new Error(`no file at ${payload.path}`);
-        return new TextEncoder().encode(vault.get(payload.path));
+        const held = vault.get(payload.path);
+        return held instanceof Uint8Array ? held : new TextEncoder().encode(held);
       }
       case 'file_exists': return false;
+      case 'clipboard_write': clipboard.push(payload.text); return undefined;
       case 'set_close_guard': case 'close_ack': case 'close_window': return null;
       case 'print_page': return null;
       case 'write_package': packages.set(decodeURIComponent(options.headers['x-grt-path']), payload); return undefined;
@@ -136,7 +139,7 @@ function fakeBackend() {
     return () => {};
   });
 
-  return { invoke, listen, listeners, notes, index, calls, folders, vault, writes, packages, messages };
+  return { invoke, listen, listeners, notes, index, calls, folders, vault, writes, packages, messages, clipboard };
 }
 
 /** Puts the caret at an offset inside a block, as clicking would. */
@@ -494,5 +497,231 @@ describe('an Obsidian vault', () => {
     await until(() => backend.calls.some((c) => c.command === 'print_page'));
     document.querySelector('#print-view [data-print="close"]').click();
     await until(() => !document.getElementById('print-view'));
+  });
+});
+
+describe('block references in a vault', () => {
+  const ROOT = '/home/me/Documents/Refs';
+  const KANT = `${ROOT}/Kant.md`;
+  const ESSAY = `${ROOT}/Essay.md`;
+  const surface = () => document.getElementById('surface');
+  const title = () => document.getElementById('note-title').value;
+
+  async function openVault(essay = 'See [[Kant#^a1]] and [[Kant#^gone]].\n\n![[Kant#^a1]]\n') {
+    backend.vault.set(`${ROOT}/Essay.md`, essay);
+    backend.vault.set(KANT, 'Pure reason. ^a1\n\nPractical reason.\n');
+    window.__PICK__ = { open: ROOT };
+    document.getElementById('btn-vault').click();
+    await until(() => document.getElementById('btn-vault').textContent === 'Close vault');
+    await until(() => title() !== '');
+  }
+
+  async function open(path, name) {
+    document.querySelector(`.tree-row[data-path="${path}"]`).click();
+    await until(() => title() === name);
+  }
+
+  /** Puts the caret in a block as a click does: the surface has the focus and the page hears the selection change. */
+  function clickInto(blockId, offset) {
+    surface().focus();
+    caretAt(surface(), blockId, offset);
+    document.dispatchEvent(new window.Event('selectionchange'));
+  }
+
+  /** Runs a command from Ctrl+K; the programs of earlier tests hear the keys too, and the newest palette is this program's. */
+  async function runCommand(label) {
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+    await until(() => document.querySelector('.grt-palette li'));
+    const mine = [...document.querySelectorAll('.grt-palette')].pop();
+    const item = [...mine.querySelectorAll('li')].find((li) => li.firstChild?.textContent === label);
+    item.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  }
+
+  it('shows the block another note embeds, its id left out, and marks a link to a block that is gone', async () => {
+    await openVault();
+    await open(ESSAY, 'Essay');
+    await until(() => surface().querySelector('.embed-shown p'));
+    expect(surface().querySelector('.embed-shown p').textContent).toBe('Pure reason.');
+    const [good, gone] = surface().querySelectorAll('.note-link');
+    expect(good.className).toBe('note-link');
+    expect(gone.className).toBe('note-link broken');
+    expect(backend.writes).toEqual([]);
+  });
+
+  it('counts the block references in what links to the note', async () => {
+    await openVault();
+    await open(KANT, 'Kant');
+    await until(() => document.querySelector('#backlink-list .backlink-blocks'));
+    expect(document.querySelector('#backlink-list .backlink').textContent).toBe('Essay 2 blocks');
+  });
+
+  it('goes to the block a link names, and to the original of an embed', async () => {
+    await openVault();
+    await open(ESSAY, 'Essay');
+    await until(() => surface().querySelector('.embed-shown p'));
+    surface().querySelector('.note-link').click();
+    await until(() => title() === 'Kant' && surface().querySelector('.block-reached'));
+    expect(surface().querySelector('.block-reached').textContent).toBe('Pure reason. ^a1');
+
+    await open(ESSAY, 'Essay');
+    await until(() => surface().querySelector('.embed-head[data-action]'));
+    surface().querySelector('.embed-head').click();
+    await until(() => title() === 'Kant' && surface().querySelector('.block-reached'));
+    expect(surface().querySelector('.block-reached').textContent).toBe('Pure reason. ^a1');
+  });
+
+  it('copies a reference to the block at the caret, giving it an id written into the file', async () => {
+    await openVault();
+    await open(KANT, 'Kant');
+    const second = [...surface().querySelectorAll('[data-block]')].find((n) => n.textContent === 'Practical reason.');
+    clickInto(second.dataset.block, 3);
+    expect(document.activeElement).toBe(surface());
+    await runCommand('Copy a reference to this block');
+    await until(() => backend.clipboard.length > 0);
+    const [reference] = backend.clipboard;
+    expect(reference).toMatch(/^\[\[Kant#\^[a-z0-9]{6}\]\]$/);
+    const id = reference.slice('[[Kant#^'.length, -2);
+    await until(() => backend.writes.includes(KANT));
+    expect(backend.vault.get(KANT)).toBe(`Pure reason. ^a1\n\nPractical reason. ^${id}\n`);
+
+    // The same block asked again keeps its id, and an embed is copied as Obsidian writes it.
+    clickInto(second.dataset.block, 1);
+    await runCommand('Copy an embed of this block');
+    await until(() => backend.clipboard.length > 1);
+    expect(backend.clipboard[1]).toBe(`![[Kant#^${id}]]`);
+  });
+
+  it('shows the new text of a block once its note is changed and saved', async () => {
+    await openVault();
+    await open(KANT, 'Kant');
+    const first = [...surface().querySelectorAll('[data-block]')].find((n) => n.textContent === 'Pure reason. ^a1');
+    caretAt(surface(), first.dataset.block, 4);
+    type(surface(), 'X');
+    await settle();
+    await open(ESSAY, 'Essay');
+    await until(() => surface().querySelector('.embed-shown p')?.textContent === 'PureX reason.');
+    expect(backend.vault.get(KANT)).toContain('PureX reason. ^a1');
+  });
+
+  it('reads the notes it shows again when the window comes back, as another program may have changed them', async () => {
+    await openVault();
+    await open(ESSAY, 'Essay');
+    await until(() => surface().querySelector('.embed-shown p'));
+    backend.vault.set(KANT, 'Pure reason, revised. ^a1\n');
+    window.dispatchEvent(new window.Event('focus'));
+    await until(() => surface().querySelector('.embed-shown p')?.textContent === 'Pure reason, revised.');
+    expect(backend.writes).toEqual([]);
+  });
+
+  it('shows a note that embeds itself once, and says so', async () => {
+    await openVault('Loop ^me\n\n![[Essay]]\n\n![[#^me]]\n');
+    await open(ESSAY, 'Essay');
+    await until(() => surface().querySelectorAll('.embed-shown').length === 2);
+    const [whole, block] = surface().querySelectorAll('.embed-shown');
+    expect(whole.textContent).toBe('Essay (shown inside itself, so not again)');
+    expect(block.querySelector('p').textContent).toBe('Loop');
+  });
+
+  describe('highlights of a PDF', () => {
+    const PDF = '/home/me/Downloads/kant.pdf';
+
+    async function kantPdf({ annotate = true } = {}) {
+      const { PDFDocument, StandardFonts, PDFName, PDFHexString } = await import('../src/vendor/pdf-lib.esm.js');
+      const doc = await PDFDocument.create();
+      doc.setTitle('Critique of Practical Reason');
+      const font = await doc.embedFont(StandardFonts.Helvetica);
+      const page = doc.addPage([400, 400]);
+      const line = 'The categorical imperative is a rule.';
+      page.drawText(line, { x: 50, y: 300, size: 12, font });
+      if (annotate) {
+        const x0 = 50 + font.widthOfTextAtSize('The ', 12);
+        const x1 = x0 + font.widthOfTextAtSize('categorical imperative', 12);
+        const ref = doc.context.register(doc.context.obj({
+          Type: 'Annot', Subtype: 'Highlight', Rect: [x0, 297, x1, 311], QuadPoints: [x0, 311, x1, 311, x0, 297, x1, 297], Contents: PDFHexString.fromText('Kant’s main idea'),
+        }));
+        page.node.set(PDFName.of('Annots'), doc.context.obj([ref]));
+      }
+      return doc.save({ useObjectStreams: false });
+    }
+
+    it('makes a note of them beside the note open, a quote and its page for each', async () => {
+      await openVault();
+      await open(KANT, 'Kant');
+      backend.vault.set(PDF, await kantPdf());
+      window.__PICK__ = { open: PDF };
+      await runCommand('Import Highlights from PDF…');
+      const made = `${ROOT}/Critique of Practical Reason.md`;
+      await until(() => backend.writes.includes(made), 10_000);
+      expect(backend.vault.get(made)).toBe('> categorical imperative (kant.pdf, p. 1)\n\nKant’s main idea\n');
+      await until(() => title() === 'Critique of Practical Reason');
+      expect(document.getElementById('toast').textContent).toBe('1 highlight or note from kant.pdf');
+      const dialog = backend.calls.find((c) => c.command === 'plugin:dialog|open' && c.payload.options.title === 'Import Highlights from PDF');
+      expect(dialog.payload.options.filters).toEqual([{ name: 'PDF', extensions: ['pdf', 'PDF'] }]);
+    });
+
+    it('says so when the PDF keeps none, or is no PDF, and makes no note', async () => {
+      await openVault();
+      backend.vault.set(PDF, await kantPdf({ annotate: false }));
+      window.__PICK__ = { open: PDF };
+      await runCommand('Import Highlights from PDF…');
+      await until(() => backend.messages.length > 0, 10_000);
+      expect(backend.messages.pop()).toMatch(/^kant\.pdf keeps no highlights or notes as annotations\./);
+      backend.vault.set(PDF, new TextEncoder().encode('just text'));
+      await runCommand('Import Highlights from PDF…');
+      await until(() => backend.messages.length > 0, 10_000);
+      expect(backend.messages.pop()).toBe('kant.pdf: This file is not a PDF.');
+      expect(backend.writes).toEqual([]);
+    });
+  });
+});
+
+describe('writing mode', () => {
+  const surface = () => document.getElementById('surface');
+
+  /**
+   * Runs a command from Ctrl+K in the newest palette, this program's. The palettes of earlier tests' programs are closed
+   * with Escape before, not after, which would close the dialog the command opens.
+   */
+  async function runCommand(label) {
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+    await until(() => document.querySelector('.grt-palette li'));
+    const mine = [...document.querySelectorAll('.grt-palette')].pop();
+    const item = [...mine.querySelectorAll('li')].find((li) => li.firstChild?.textContent === label);
+    item.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+  }
+
+  it('shows the note alone, counts the words of the session against a goal, and keeps the goal out of the note', async () => {
+    const block = surface().querySelector('[data-block]');
+    caretAt(surface(), block.dataset.block, 0);
+    type(surface(), 'three words here');
+    await settle();
+    expect(document.getElementById('writing-goal').textContent).toBe('');
+
+    await runCommand('Word goal…');
+    await until(() => !document.getElementById('overlay').classList.contains('hidden'));
+    document.querySelector('[data-field="goal"]').value = '5';
+    document.getElementById('panel-confirm').click();
+    await until(() => document.getElementById('writing-goal').textContent !== '');
+    expect(document.getElementById('writing-goal').textContent).toBe('3 of 5 words this session');
+    const stored = backend.calls.filter((c) => c.command === 'write_settings').at(-1).payload.settings;
+    expect(stored.writing).toMatchObject({ goal: 5, goalOf: 'session' });
+
+    await runCommand('Writing mode');
+    expect(document.body.classList.contains('writing-mode')).toBe(true);
+    expect(document.querySelector('.writing-strip')).not.toBeNull();
+    caretAt(surface(), surface().querySelector('[data-block]').dataset.block, 0);
+    type(surface(), 'and two ');
+    await settle();
+    expect(document.getElementById('writing-goal').textContent).toBe('5 of 5 words this session, goal reached');
+
+    surface().focus();
+    surface().dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(document.body.classList.contains('writing-mode')).toBe(false);
+
+    await new Promise((resolve) => { setTimeout(resolve, 900); });
+    const written = [...backend.notes.values()].pop();
+    expect(JSON.stringify(written.parts)).not.toMatch(/goal|writing/);
   });
 });

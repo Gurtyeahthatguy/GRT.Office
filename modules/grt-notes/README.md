@@ -15,6 +15,14 @@ Part of [GRT Suite](../../README.md). Design document:
 - **Search across everything**, by words or by regular expression
 - **`[[links]]` between notes**, with completion while typing and a panel
   showing what points here
+- **Block references**, as Obsidian writes them: `^id` ends a paragraph,
+  `[[note#^id]]` links to it and `![[note#^id]]` shows its text, read again
+  when the original changes. Copy a reference to this block, in the `Ctrl+K`
+  palette, gives the paragraph an id and copies the link
+- **Highlights from a PDF**: Import Highlights from PDF, in the `Ctrl+K`
+  palette, makes a note of a PDF's highlights, underlines, strike-outs and
+  notes, each with the text it marks and its page. Highlights drawn into the
+  page, as GRT Read saves them, are part of the page and cannot be read back
 - **Quick note** for writing something down without deciding where it goes
 - **An Obsidian vault**, opened in place of the archive when it is in Documents
   or Downloads, the folders this program may write in; anywhere else, Notes
@@ -122,7 +130,7 @@ system library to install and nothing to find at runtime.
 npm test
 ```
 
-173 tests. The ones worth knowing about:
+The ones worth knowing about:
 
 - **the program boots and a character is typed into it**: `boot.test.js`
   starts `main.js` against this module's real `index.html` with a faked

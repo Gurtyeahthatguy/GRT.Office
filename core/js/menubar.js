@@ -8,9 +8,9 @@ const CSS = `
 .grt-menubar > button[aria-expanded="true"], .grt-menubar > button:focus-visible { background: color-mix(in srgb, var(--accent, #1f6feb) 18%, transparent); outline: none; }
 .grt-menu { position: fixed; z-index: 40; min-width: 220px; max-height: 80vh; overflow-y: auto; padding: 4px; background: var(--bg-raised, #fff); color: var(--text, #111); border: 1px solid var(--border, #ccc); border-radius: 6px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3); font: 13px system-ui, sans-serif; }
 .grt-menu [role="menuitem"], .grt-menu [role="menuitemcheckbox"] { display: flex; justify-content: space-between; gap: 24px; padding: 5px 10px; border-radius: 4px; white-space: nowrap; cursor: default; }
-.grt-menu [aria-disabled="true"] { opacity: 0.45; }
-.grt-menu .active { background: var(--accent, #1f6feb); color: #fff; }
-.grt-menu .active .grt-menu-hint { color: rgba(255, 255, 255, 0.85); }
+.grt-menu [aria-disabled="true"] { opacity: 0.6; }
+.grt-menu .active { background: var(--accent, #1f6feb); color: var(--accent-text, #fff); }
+.grt-menu .active .grt-menu-hint { color: inherit; }
 .grt-menu-hint { color: var(--text-dim, #777); font-size: 12px; }
 .grt-menu hr { border: none; border-top: 1px solid var(--border, #ccc); margin: 4px 2px; }
 .grt-menu [aria-checked="true"]::before { content: "✓ "; }
@@ -82,7 +82,7 @@ export function createMenubar(host, menus) {
       row.append(label, hint);
       const entry = { row, item, enabled };
       row.addEventListener('mouseenter', () => {
-        markAt(depth, levelOf(depth).entries.indexOf(entry));
+        markAt(depth, levelOf(depth).entries.indexOf(entry), false);
         if (item.items) openSub(entry, depth);
         else closeSubs(depth);
       });
@@ -137,8 +137,28 @@ export function createMenubar(host, menus) {
     if (focusFirst) markAt(depth + 1, sub.entries.findIndex((e) => e.enabled));
   }
 
+  /** Tells a screen reader the row the keys reached: the focus stays in the document, so its selection is kept. */
+  function say(level) {
+    const entry = level.entries[level.at];
+    if (!entry) return;
+    let voice = doc.getElementById('grt-menu-voice');
+    if (!voice) {
+      voice = doc.createElement('div');
+      voice.id = 'grt-menu-voice';
+      voice.setAttribute('role', 'status');
+      voice.setAttribute('aria-live', 'assertive');
+      Object.assign(voice.style, { position: 'fixed', width: '1px', height: '1px', overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap' });
+      doc.body.append(voice);
+    }
+    const { item, enabled } = entry;
+    const menu = level.element.getAttribute('aria-label');
+    voice.textContent = [level.said ? null : `${menu} menu`, item.label, item.shortcut ?? item.keys, item.items ? 'submenu' : null,
+      item.checked === undefined ? null : isOn(item.checked) ? 'checked' : 'not checked', enabled ? null : 'unavailable'].filter(Boolean).join(', ');
+    level.said = true;
+  }
+
   /** Marks a row of a level, closing what was open below another row of it. */
-  function markAt(depth, at) {
+  function markAt(depth, at, spoken = true) {
     if (!open) return;
     const level = levelOf(depth);
     if (!level) return;
@@ -146,6 +166,7 @@ export function createMenubar(host, menus) {
     level.entries.forEach((e, i) => e.row.classList.toggle('active', i === at));
     level.at = at;
     level.entries[at]?.row.scrollIntoView?.({ block: 'nearest' });
+    if (spoken) say(level);
   }
 
   function close() {
@@ -235,11 +256,12 @@ export function createMenubar(host, menus) {
     event.stopPropagation();
   }
 
-  // F10 and Alt open the first menu, as desktop programs do.
+  // F10 alone and Alt open the first menu, as desktop programs do; Ctrl+F10 and the like are shortcuts.
   doc.addEventListener('keydown', (event) => {
     if (open) return;
-    if (event.key === 'F10' || (event.altKey && !event.ctrlKey && event.key.length === 1)) {
-      const index = event.key === 'F10' ? 0 : menus.findIndex((m) => m.label.toLowerCase().startsWith(event.key.toLowerCase()));
+    const f10 = event.key === 'F10' && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey;
+    if (f10 || (event.altKey && !event.ctrlKey && event.key.length === 1)) {
+      const index = f10 ? 0 : menus.findIndex((m) => m.label.toLowerCase().startsWith(event.key.toLowerCase()));
       if (index === -1) return;
       event.preventDefault();
       show(index, true);
@@ -356,6 +378,18 @@ export function showContextMenu(event, items) {
   return { close };
 }
 
+/** The menus and submenus listing fewer than two commands, by their path: a menu so thin belongs inside another. */
+export function thinMenus(menus) {
+  const out = [];
+  const walk = (items, path) => {
+    const real = (items ?? []).filter((item) => item !== 'separator');
+    if (real.length < 2) out.push(path.join(' › '));
+    for (const item of real) if (item.items) walk(item.items, [...path, item.label]);
+  };
+  for (const menu of menus) walk(menu.items, [menu.label]);
+  return out;
+}
+
 /** A shortcut as written in a menu, such as Ctrl+Alt+F or F11; plain keys are left to the program. */
 export function chordOf(text) {
   const parts = String(text).split('+');
@@ -375,7 +409,7 @@ function matches(chord, event) {
   const key = chord.key;
   if (/^[A-Za-z]$/.test(key)) return chord.shift === event.shiftKey && event.code === `Key${key.toUpperCase()}`;
   if (/^\d$/.test(key)) return chord.shift === event.shiftKey && event.code === `Digit${key}`;
-  if (/^F\d{1,2}$/.test(key) || key === 'Enter' || key === 'Delete' || key === 'Insert') return chord.shift === event.shiftKey && event.key === key;
+  if (/^F\d{1,2}$/.test(key) || ['Enter', 'Delete', 'Insert', 'Tab', 'PageUp', 'PageDown', 'Home', 'End', 'Backspace'].includes(key)) return chord.shift === event.shiftKey && event.key === key;
   // Arrows are written as Left, Right, Up and Down, as menus show them.
   if (['Left', 'Right', 'Up', 'Down'].includes(key)) return chord.shift === event.shiftKey && event.key === `Arrow${key}`;
   // Punctuation is read as typed, so Shift is whatever the layout needs for it.

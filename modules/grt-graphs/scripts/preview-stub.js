@@ -39,7 +39,8 @@ window.__TAURI__ = {
         case 'recovery_begin':
           return { id: '0123456789abcdef', path: `/recovery/0123456789abcdef.${payload.extension}` };
         case 'recovery_list': return window.__TAURI_ORPHANS__ ?? [];
-        default: return null;
+        // What a test wants a command to answer, such as the dictionaries.
+        default: return window.__TAURI_ANSWERS__?.[command]?.(payload) ?? null;
       }
     },
   },

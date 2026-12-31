@@ -1,5 +1,34 @@
 import { clipboardItems } from './core/clipboard.js';
+import { whatsThis } from './core/whats-this.js';
+import { showTip } from './core/tips.js';
+import { FILTER_MENU } from './core/draw/image-filters.js';
 /** Paper's menus, in the order and with the names of LibreOffice Writer's; Word's names and GRT's older ones are aliases. */
+
+const PAPER_TIPS = [
+  'Ctrl+F10 shows spaces, tabs and paragraph ends as marks; they never print.',
+  'Shift+Enter starts a new line without starting a new paragraph.',
+  'Ctrl+G goes to a page by its number.',
+  'Tools › Calculate works out a formula typed in the text, such as 12*3+4, and copies the result.',
+  'Ctrl+F9 shows each field by its name instead of its value.',
+];
+
+/** Format › Image, its commands acting on the chosen picture or on the one in the text at the cursor, the filters in a submenu of their own. */
+function imageMenu(d) {
+  const base = d.commands.menus.image({ filters: true });
+  const filters = new Set(FILTER_MENU.map(([label]) => label));
+  const onPicture = (item) => ({ ...item, run: () => d.onPicture(item.run) });
+  const items = [];
+  const filterItems = [];
+  for (const item of base.items) {
+    if (typeof item !== 'object') { if (items.at(-1) !== 'separator') items.push(item); continue; }
+    if (filters.has(item.label)) filterItems.push(onPicture(item));
+    else if (item.label === 'Graphic Size Check…') items.push({ ...item, run: d.sizeCheck, aliases: ['Image resolution', 'DPI check'] });
+    else if (['Replace…', 'Compress…', 'Save…'].includes(item.label)) items.push(onPicture(item));
+    else items.push(item);
+    if (item.label === 'Save…') items.push('separator', { label: 'Filter', items: filterItems });
+  }
+  return { ...base, items: [...items, { label: 'Properties…', run: d.anchorDialog, aliases: ['Image properties'] }] };
+}
 
 /**
  * @param {{actions: Object, inTable: () => boolean}} app
@@ -9,6 +38,18 @@ export function paperMenus({ actions: a, inTable }) {
   const r = a.review;
   const d = a.drawing;
   const dc = d.commands;
+  const v = a.views;
+  const w = a.writing;
+  const e = a.tools;
+  const f = d.forms;
+  const fd = a.formTools;
+  // A control put in, its properties asked at once when the wizards are on, as Writer's wizards ask; a group box asks for its option buttons.
+  const formItem = (type, label) => ({ label, run: () => {
+    if (type === 'group' && f.wizards()) { fd.groupWizard(); return; }
+    if (!f.insert(type)) return;
+    if (f.wizards() && ['list', 'combo', 'checkbox', 'radio', 'spin', 'scroll', 'text', 'label', 'button', 'imagebutton'].includes(type)) fd.controlProperties();
+  }, aliases: [`Insert ${label}`, `${label} control`, `Form ${label}`] });
+  const contentItem = (kind, label) => ({ label, run: () => fd.insertContent(kind), aliases: [`${label} content control`, `Insert ${label} content control`] });
   return [
     {
       label: 'File',
@@ -16,6 +57,13 @@ export function paperMenus({ actions: a, inTable }) {
         { label: 'New', shortcut: 'Ctrl+N', run: a.newFile, aliases: ['New document'] },
         { label: 'Start Center…', run: a.startCenter, aliases: ['Start Center', 'Start screen', 'Home'] },
         { label: 'Open…', shortcut: 'Ctrl+O', run: a.open },
+        { label: 'Wizards', items: [
+          { label: 'Letter…', run: a.wizards.letter, aliases: ['Letter Wizard', 'Write a letter', 'Business letter'] },
+          { label: 'Fax…', run: a.wizards.fax, aliases: ['Fax Wizard', 'Fax cover'] },
+          { label: 'Agenda…', run: a.wizards.agenda, aliases: ['Agenda Wizard', 'Meeting agenda'] },
+          'separator',
+          { label: 'Document Converter…', run: a.wizards.converter, aliases: ['Convert documents', 'Batch convert', 'Convert to ODT', 'Convert to DOCX'] },
+        ] },
         { label: 'Templates', items: [
           { label: 'Manage Templates…', shortcut: 'Ctrl+Shift+N', run: a.templates, aliases: ['Templates…', 'Templates', 'New from template'] },
           { label: 'Save as Template…', run: a.saveTemplate, aliases: ['Save as template…', 'Edit Template'] },
@@ -23,6 +71,7 @@ export function paperMenus({ actions: a, inTable }) {
         { label: 'Compare Document…', run: a.compare, aliases: ['Compare documents', 'Compare versions'] },
         { label: 'Merge Document…', run: a.merge, aliases: ['Merge documents', 'Combine'] },
         { label: 'Reload', run: a.reload, aliases: ['Revert'] },
+        { label: 'Versions…', run: a.versions, aliases: ['Versions', 'Save new version', 'Version history', 'Restore version'] },
         'separator',
         { label: 'Save', shortcut: 'Ctrl+S', run: a.save },
         { label: 'Save As…', shortcut: 'Ctrl+Shift+S', run: a.saveAs, aliases: ['Save as…'] },
@@ -33,14 +82,28 @@ export function paperMenus({ actions: a, inTable }) {
           { label: 'Export Directly as PDF', run: a.exportPdf, aliases: ['Export as PDF…', 'PDF'] },
           { label: 'Export as EPUB…', run: a.exportEpub, aliases: ['EPUB', 'E-book', 'Ebook'] },
           { label: 'Export Directly as EPUB', run: () => a.exportEpub({ direct: true }), aliases: ['EPUB without questions'] },
+          { label: 'Export as Image…', run: a.exportImage, aliases: ['PNG', 'JPEG', 'WebP', 'Page as picture', 'Export page as image'] },
           { label: 'Redacted Export…', run: a.redactedExport, aliases: ['Redacted Export (Black)', 'Export redacted', 'Share a redacted copy'] },
+        ] },
+        { label: 'Send', items: [
+          { label: 'Create Master Document…', run: a.send.createMaster, aliases: ['Master document', 'Split into sub-documents', 'odm'] },
+          { label: 'Create HTML Document…', run: a.send.createHtml, aliases: ['Split into web pages', 'HTML pages'] },
+          'separator',
+          { label: 'Outline to Presentation', run: a.send.outlineToPresentation, aliases: ['Headings to slides', 'Send outline to Impress'] },
+          { label: 'Outline to Clipboard', run: e.outlineToClipboard, aliases: ['Copy outline', 'Copy headings'] },
+          'separator',
+          { label: 'Create AutoAbstract…', run: a.send.createAbstract, aliases: ['AutoAbstract', 'Summary of headings', 'Abstract'] },
+          { label: 'AutoAbstract to Presentation…', run: a.send.abstractToPresentation, aliases: ['Abstract to slides'] },
         ] },
         'separator',
         { label: 'Print…', shortcut: 'Ctrl+P', run: a.print, aliases: ['Print preview', 'Print Preview'] },
         'separator',
         { label: 'Properties…', run: a.properties, aliases: ['Document properties', 'Statistics', 'Word count'] },
         { label: 'Inspect Document…', run: a.inspect, aliases: ['Document inspector', 'Remove personal information', 'Clean copy', 'Prepare for sharing'] },
-        { label: 'Digital Signatures…', run: a.signatures, aliases: ['Digital signatures', 'Signatures', 'Verify signature', 'Signed document'] },
+        { label: 'Digital Signatures', items: [
+          { label: 'Digital Signatures…', run: a.signatures, aliases: ['Digital signatures', 'Signatures', 'Verify signature', 'Signed document'] },
+          { label: 'Sign Existing PDF…', run: a.signPdf, aliases: ['Sign PDF', 'Sign a PDF', 'Sign with certificate', 'Sign with .p12', 'PAdES signature'] },
+        ] },
         { label: 'Printer Settings…', run: a.pageSetup, aliases: ['Page setup…'] },
       ],
     },
@@ -49,13 +112,30 @@ export function paperMenus({ actions: a, inTable }) {
       items: [
         { label: 'Undo', shortcut: 'Ctrl+Z', run: a.undo },
         { label: 'Redo', shortcut: 'Ctrl+Y', run: a.redo },
+        { label: 'Repeat', shortcut: 'Ctrl+Shift+Y', run: a.repeat, aliases: ['Repeat last command', 'Do again'] },
         'separator',
         ...clipboardItems(),
+        { label: 'Paste Special', items: [
+          { label: 'Paste Unformatted Text', shortcut: 'Ctrl+Alt+Shift+V', run: a.pasteUnformatted, aliases: ['Paste unformatted text', 'Paste as plain text', 'Paste without formatting'] },
+          { label: 'Paste Special…', shortcut: 'Ctrl+Shift+V', run: a.pasteSpecial, aliases: ['Paste special…'] },
+          'separator',
+          { label: 'Paste as Rows Above', run: a.pasteRows, enabled: inTable, aliases: ['Insert copied rows', 'Paste rows above'] },
+          { label: 'Paste as Columns Before', run: a.pasteColumns, enabled: inTable, aliases: ['Insert copied columns', 'Paste columns before'] },
+          { label: 'Paste as Nested Table', run: a.pasteNested, enabled: inTable, aliases: ['Paste table in cell', 'Table inside a table'] },
+        ] },
         'separator',
         dc.menus.selectFirst(),
+        { label: 'Selection Mode', items: [
+          { label: 'Standard', run: () => e.setSelectionMode('standard'), checked: () => e.selectionMode() === 'standard', aliases: ['Normal selection', 'Standard selection'] },
+          { label: 'Extending Selection', shortcut: 'F8', run: () => e.setSelectionMode(e.selectionMode() === 'extend' ? 'standard' : 'extend'), checked: () => e.selectionMode() === 'extend', aliases: ['Extend selection', 'Extension mode'] },
+          { label: 'Adding Selection', shortcut: 'Shift+F8', run: () => e.setSelectionMode(e.selectionMode() === 'add' ? 'standard' : 'add'), checked: () => e.selectionMode() === 'add', aliases: ['Add selection', 'Multiple selection'] },
+          { label: 'Block Area', shortcut: 'Alt+Shift+F8', run: () => e.setSelectionMode(e.selectionMode() === 'block' ? 'standard' : 'block'), checked: () => e.selectionMode() === 'block', aliases: ['Block selection', 'Column selection', 'Rectangular selection'] },
+        ] },
+        { label: 'Select Text', shortcut: 'Ctrl+Shift+F10', run: e.toggleSelectText, checked: e.selectTextOn, enabled: e.readOnly, aliases: ['Selection cursor', 'Text selection in read-only'] },
         'separator',
         { label: 'Search Everywhere…', run: a.everywhere, aliases: ['Search everywhere', 'Search in files', 'Find in folder', 'Search all documents'] },
         { label: 'Find and Replace…', shortcut: 'Ctrl+H', run: a.find, aliases: ['Find and replace…', 'Find & Replace', 'Search', 'Replace', 'Find'] },
+        { label: 'Go to Page…', shortcut: 'Ctrl+G', run: e.goToPage, aliases: ['Go to page', 'Jump to page', 'Page number'] },
         'separator',
         { label: 'Track Changes', items: [
           { label: 'Record', shortcut: 'Ctrl+Shift+C', run: r.record, checked: r.recording, aliases: ['Record changes', 'Track changes'] },
@@ -92,27 +172,46 @@ export function paperMenus({ actions: a, inTable }) {
           { label: 'Delete All Comments', run: r.deleteAll, aliases: ['Delete All Comments by This Author'] },
         ] },
         'separator',
+        { label: 'Hyperlink…', run: a.long.editLink, aliases: ['Edit hyperlink', 'Edit link', 'Change link'] },
         { label: 'Reference', items: [
           { label: 'Footnote or Endnote…', run: () => a.long.insertNote('foot'), aliases: ['Edit footnote'] },
           { label: 'Index Entry…', run: a.long.insertIndexEntry },
+          { label: 'Citation…', run: a.long.editCitation, aliases: ['Edit citation', 'Edit bibliography entry'] },
         ] },
+        { label: 'Fields…', run: a.fields.edit, aliases: ['Edit fields', 'Edit field', 'Change field'] },
+        { label: 'Exchange Database…', run: a.exchangeDatabase, aliases: ['Exchange database', 'Change data source', 'Mail merge source'] },
+        { label: 'Direct Cursor Mode', run: e.toggleDirectCursor, checked: e.directCursorOn, aliases: ['Direct cursor', 'Click anywhere to type', 'Free cursor'] },
+        'separator',
+        { label: 'Edit Mode', shortcut: 'Ctrl+Shift+M', run: e.toggleEditMode, checked: () => !e.readOnly(), aliases: ['Read-only', 'Edit document', 'Make editable'] },
       ],
     },
     {
       label: 'View',
       items: [
+        v.menus.normal(),
+        v.menus.web(),
+        'separator',
         { label: 'Sidebar', run: a.toggleSidebar, aliases: ['Properties sidebar', 'Properties'] },
         { label: 'Styles', shortcut: 'F11', run: () => a.styleTools.stylesDialog(), aliases: ['Sidebar Styles'] },
-        { label: 'Navigator', shortcut: 'F5', run: a.outline, aliases: ['Contents panel', 'Outline', 'Document map'] },
+        { label: 'Gallery', run: () => a.deck('gallery'), checked: () => a.deckOn('gallery'), aliases: ['Clip art', 'Shapes gallery'] },
+        { label: 'Navigator', shortcut: 'F5', run: () => a.deck('navigator'), checked: () => a.deckOn('navigator'), aliases: ['Document map', 'Go to table', 'Go to bookmark', 'Go to picture'] },
+        { label: 'Outline', run: a.outline, aliases: ['Contents panel', 'Headings panel'] },
+        'separator',
+        ...v.menus.marks(),
+        { label: 'Boundaries', run: a.view.margins, checked: a.view.marginsShown, aliases: ['Text Boundaries', 'Text boundaries', 'Show margins'] },
         'separator',
         { label: 'Show Tracked Changes', run: r.showChanges, checked: r.changesShown },
         { label: 'Comments', run: r.showComments, checked: r.commentsShown, aliases: ['Show comments'] },
         { label: 'Resolved Comments', run: r.showResolved, checked: r.resolvedShown },
         'separator',
+        ...v.menus.fields(),
+        v.menus.spotlight(),
+        'separator',
         { label: 'Rulers', items: [
           { label: 'Rulers', shortcut: 'Ctrl+Shift+R', run: a.view.ruler, checked: a.view.rulerShown, aliases: ['Ruler', 'Show ruler'] },
           { label: 'Vertical Ruler', run: a.view.verticalRuler, checked: a.view.verticalRulerShown },
         ] },
+        v.menus.scrollbars(),
         { label: 'Grid and Helplines', items: [
           { label: 'Display Grid', run: a.view.grid, checked: a.view.gridShown, aliases: ['Grid', 'Show grid'] },
           { label: 'Snap to Grid', run: a.view.snap, checked: a.view.snapOn },
@@ -133,19 +232,42 @@ export function paperMenus({ actions: a, inTable }) {
           'separator',
           { label: 'Zoom…', run: t.zoomDialog, aliases: ['Zoom and View Layout'] },
         ] },
+        v.menus.fullScreen(),
+        { label: 'Writing Mode', shortcut: 'Ctrl+Alt+W', run: w.toggle, checked: w.on, aliases: ['Distraction-free mode', 'Focus mode', 'Zen mode', 'Hide menus and toolbars', 'Clean screen'] },
+        { label: 'Writing Mode Options', items: [
+          { label: 'Typewriter Scrolling', run: w.toggleTypewriter, checked: w.typewriterOn, aliases: ['Typewriter mode', 'Keep the line in the middle', 'Centre the current line'] },
+          { label: 'Dim Other Paragraphs', run: w.toggleDim, checked: w.dimOn, aliases: ['Focus paragraph', 'Fade other paragraphs', 'Highlight current paragraph'] },
+          'separator',
+          { label: 'Word Goal…', run: w.goalDialog, aliases: ['Word target', 'Writing goal', 'Session goal', 'Word count goal'] },
+          { label: 'Restart Session Count', run: w.restartSession, aliases: ['Reset session words', 'New writing session'] },
+          'separator',
+          { label: 'Readability…', run: w.readabilityDialog, aliases: ['Readability index', 'Flesch reading ease', 'Gulpease', 'Reading level'] },
+        ] },
       ],
     },
     {
       label: 'Insert',
       items: [
-        { label: 'Page Break', shortcut: 'Ctrl+Enter', run: a.pageBreak, aliases: ['Page break', 'Insert Page Break', 'Manual break'] },
+        { label: 'Page Break', shortcut: 'Ctrl+Enter', run: () => e.breakHere('page'), aliases: ['Page break', 'Insert Page Break'] },
+        { label: 'More Breaks', items: [
+          { label: 'Insert Manual Row Break', shortcut: 'Shift+Enter', run: () => e.breakHere('line'), aliases: ['Line break', 'Manual line break', 'Soft return'] },
+          { label: 'Column Break', shortcut: 'Ctrl+Shift+Enter', run: () => e.breakHere('column'), aliases: ['Insert Column Break', 'Next column'] },
+          { label: 'Manual Break…', run: e.manualBreak, aliases: ['Manual break', 'Insert Break…', 'Change page number'] },
+        ] },
         { label: 'Comment', shortcut: 'Ctrl+Alt+C', run: r.insertComment, aliases: ['Insert Comment', 'Note', 'Annotation'] },
         'separator',
         { label: 'Image…', run: a.insertImage, aliases: ['Insert Image', 'Picture'] },
         { label: 'Floating Image…', run: d.insert.floatingImage, aliases: ['Image with text wrap', 'Anchored image'] },
         { label: 'Chart…', run: () => a.charts.chartDialog(), aliases: ['Insert Chart', 'Graph'] },
+        { label: 'Media', items: [
+          { label: 'Gallery', run: () => a.deck('gallery'), checked: () => a.deckOn('gallery'), aliases: ['Insert from gallery', 'Media gallery'] },
+          { label: 'Audio or Video…', run: d.insert.media, aliases: ['Insert audio', 'Insert video', 'Sound', 'Movie', 'Media file'] },
+          { label: 'Save Audio or Video…', run: d.insert.saveMedia, aliases: ['Export media', 'Save sound', 'Save video'] },
+        ] },
         { label: 'OLE Object', items: [
           { label: 'Formula Object…', run: a.long.insertFormula, aliases: ['Formula…', 'Insert Formula', 'Equation', 'Math', 'LibreOffice Math'] },
+          { label: 'Chart…', run: () => a.charts.chartDialog(), aliases: ['Chart Object', 'Object chart'] },
+          { label: 'QR and Barcode…', run: d.insert.barcode, aliases: ['QR Code', 'Barcode', 'Insert QR code', 'Code 128'] },
         ] },
         { label: 'Text Box', run: d.insert.textBox, aliases: ['Insert Text Box', 'Draw text box'] },
         { label: 'Frame', items: [
@@ -153,9 +275,11 @@ export function paperMenus({ actions: a, inTable }) {
           { label: 'Frame…', run: d.insert.frame, aliases: ['Insert Frame', 'Text frame'] },
         ] },
         dc.menus.shape(),
+        { label: 'Fontwork…', run: d.insert.fontwork, aliases: ['Fontwork', 'WordArt', 'Text along curve', 'Insert Fontwork'] },
         { label: 'Signature Line…', run: d.insert.signatureLine, aliases: ['Insert signature line'] },
         'separator',
         { label: 'Section…', run: a.columns, aliases: ['Columns…', 'Sections', 'Insert Section'] },
+        { label: 'Content from Document…', run: a.contentFromDocument, aliases: ['Text from File…', 'Insert document', 'Insert file', 'Merge another document in'] },
         { label: 'Caption…', run: a.long.insertCaption, aliases: ['Insert Caption', 'Numbered caption'] },
         { label: 'Hyperlink…', run: a.long.insertLink, aliases: ['Hyperlink', 'Insert Hyperlink', 'Link'] },
         { label: 'Bookmark…', run: a.long.insertBookmark, aliases: ['Insert Bookmark'] },
@@ -181,10 +305,13 @@ export function paperMenus({ actions: a, inTable }) {
           { label: 'Page Count', run: () => a.long.insertField('pages'), aliases: ['Page count', 'Number of pages'] },
           { label: 'Date', run: () => a.long.insertField('date'), aliases: ['Insert Date Field'] },
           { label: 'Time', run: () => a.long.insertField('time'), aliases: ['Insert Time Field'] },
+          { label: 'File Name', run: () => a.long.insertField('filename'), aliases: ['Insert file name'] },
+          { label: 'Word Count', run: () => a.long.insertField('words'), aliases: ['Statistics field', 'Number of words'] },
+          'separator',
+          { label: 'More Fields…', run: a.fields.insert, aliases: ['Fields…', 'Other fields', 'Input field', 'Placeholder', 'Input list', 'Conditional text', 'Hidden text', 'Hidden paragraph', 'User field', 'Variables'] },
         ] },
-        { label: 'Header and Footer', items: [
-          { label: 'Header and Footer…', run: a.pageSetup, aliases: ['Header', 'Footer', 'Use header/footer menu'] },
-        ] },
+        { label: 'Header and Footer…', run: a.pageSetup, aliases: ['Header and Footer', 'Header', 'Footer', 'Use header/footer menu'] },
+        { label: 'Envelope…', run: a.envelope, aliases: ['Envelope', 'Address an envelope', 'Print envelope'] },
       ],
     },
     {
@@ -213,6 +340,10 @@ export function paperMenus({ actions: a, inTable }) {
           { label: 'Sentence case', run: () => t.textCase('sentence') },
           { label: 'Capitalize Every Word', run: () => t.textCase('title'), aliases: ['Title case'] },
           { label: 'tOGGLE cASE', run: () => t.textCase('toggle'), aliases: ['Toggle case'] },
+          { label: 'Half-width', run: () => t.textCase('halfwidth'), aliases: ['Half width', 'Hankaku'] },
+          { label: 'Full-width', run: () => t.textCase('fullwidth'), aliases: ['Full width', 'Zenkaku'] },
+          { label: 'Hiragana', run: () => t.textCase('hiragana'), aliases: ['To hiragana'] },
+          { label: 'Katakana', run: () => t.textCase('katakana'), aliases: ['To katakana'] },
           'separator',
           { label: 'Small capitals', shortcut: 'Ctrl+Shift+K', run: () => a.mark('smallcaps'), checked: () => a.markOn('smallcaps'), aliases: ['Small caps'] },
         ] },
@@ -270,15 +401,22 @@ export function paperMenus({ actions: a, inTable }) {
         'separator',
         { label: 'Page Style…', run: a.pageSetup, aliases: ['Page…', 'Page format', 'Margins', 'Page orientation', 'Page setup…'] },
         { label: 'Columns…', run: a.columns, aliases: ['Format Columns'] },
+        { label: 'Watermark…', run: a.watermark, aliases: ['Watermark', 'Draft stamp', 'Background text'] },
+        { label: 'Asian Phonetic Guide…', run: a.phonetic, aliases: ['Ruby', 'Furigana', 'Phonetic guide', 'Reading guide'] },
+        { label: 'Title Page…', run: a.titlePage, aliases: ['Title pages', 'Cover page', 'First page style'] },
+        { label: 'Theme…', run: a.theme, aliases: ['Theme', 'Colour theme', 'Color theme', 'Document theme'] },
         'separator',
         { label: 'Format All Comments', run: r.formatAll, aliases: ['Comment size'] },
         'separator',
-        { ...dc.menus.image({ filters: true }), items: [...dc.menus.image({ filters: true }).items, { label: 'Properties…', run: d.anchorDialog, aliases: ['Image properties'] }] },
+        imageMenu(d),
         { ...dc.menus.textBoxAndShape({ points: true, textPath: true }), items: [...dc.menus.textBoxAndShape({ points: true, textPath: true }).items, 'separator', ...dc.menus.nameItems()] },
         { label: 'Frame and Object', items: [
-          { label: 'Properties…', run: d.anchorDialog, aliases: ['Frame properties', 'Object properties', 'Position and Size of frame'] },
+          { label: 'Link Frames', run: d.linkFrames, aliases: ['Chain frames', 'Link text frames'] },
+          { label: 'Unlink Frames', run: d.unlinkFrames, aliases: ['Unchain frames'] },
+          'separator',
+          { label: 'Properties…', run: d.anchorDialog, aliases: ['Frame and Object Properties…', 'Frame properties', 'Object properties', 'Position and Size of frame'] },
         ] },
-        ...dc.menus.nameItems(),
+        ...dc.menus.nameItems().map((item) => (item.label === 'Description…' ? { ...item, run: () => d.altText() } : item)),
         dc.menus.rotateOrFlip(),
         d.menus.wrap(),
         d.menus.anchor(),
@@ -335,6 +473,14 @@ export function paperMenus({ actions: a, inTable }) {
         { label: 'Merge Table', run: () => a.table('mergeTables'), enabled: inTable, aliases: ['Join with the next table'] },
         { label: 'Split Table…', run: () => a.table('splitTable'), enabled: inTable, aliases: ['Split table'] },
         'separator',
+        { label: 'Protect Cells', run: () => a.table('protect'), enabled: inTable, aliases: ['Protect Sheet…', 'Protect cells', 'Lock cells'] },
+        { label: 'Unprotect Cells', run: () => a.table('unprotect'), enabled: inTable, aliases: ['Unlock cells'] },
+        'separator',
+        { label: 'AutoFormat Styles…', run: () => a.table('autoFormat'), enabled: inTable, aliases: ['AutoFormat', 'Table styles', 'Table style'] },
+        { label: 'Number Format…', run: () => a.table('numberFormat'), enabled: inTable, aliases: ['Number format', 'Format cells', 'Currency'] },
+        { label: 'Number Recognition', run: a.numberRecognition, checked: a.numberRecognitionOn, aliases: ['Recognise numbers', 'Recognize numbers'] },
+        { label: 'Edit Formula', shortcut: 'F2', run: () => a.table('formula'), enabled: inTable, aliases: ['Formula', 'Sum', 'Table formula', 'Insert formula'] },
+        'separator',
         { label: 'Header Rows Repeat Across Pages', run: () => a.table('header'), enabled: inTable, aliases: ['Repeat heading rows', 'Repeat Heading', 'Heading row'] },
         'separator',
         { label: 'Convert', items: [
@@ -347,12 +493,42 @@ export function paperMenus({ actions: a, inTable }) {
       ],
     },
     {
+      label: 'Form',
+      items: [
+        { label: 'Design Mode', run: () => f.toggleDesign(), checked: () => f.design(), aliases: ['Design mode', 'Form design mode', 'Edit form'] },
+        { label: 'Control Wizards', run: () => f.toggleWizards(), checked: () => f.wizards(), aliases: ['Control wizards', 'Form wizards'] },
+        'separator',
+        formItem('label', 'Label'), formItem('text', 'Text Box'), formItem('checkbox', 'Check Box'), formItem('radio', 'Option Button'),
+        formItem('list', 'List Box'), formItem('combo', 'Combo Box'), formItem('button', 'Push Button'), formItem('imagebutton', 'Image Button'), formItem('formatted', 'Formatted Field'),
+        { label: 'More Fields', items: [formItem('date', 'Date Field'), formItem('time', 'Time Field'), formItem('number', 'Numerical Field'), formItem('currency', 'Currency Field'), formItem('pattern', 'Pattern Field')] },
+        formItem('group', 'Group Box'), formItem('image', 'Image Control'), formItem('file', 'File Selection'), formItem('table', 'Table Control'), formItem('navigation', 'Navigation Bar'),
+        formItem('spin', 'Spin Button'), formItem('scroll', 'Scrollbar'),
+        'separator',
+        { label: 'Control Properties…', run: () => fd.controlProperties(), enabled: () => Boolean(f.chosen()), aliases: ['Control properties', 'Form control properties'] },
+        { label: 'Form Properties…', run: () => fd.formProperties(), aliases: ['Form properties', 'Rename form', 'Submission', 'Form submission'] },
+        { label: 'Form Navigator…', run: () => fd.navigator(), aliases: ['Form navigator', 'Form controls list', 'New form', 'Hidden control'] },
+        { label: 'Tab Order…', run: () => fd.activationOrder(), aliases: ['Activation Order', 'Activation order', 'Tab order'] },
+        'separator',
+        { label: 'Open in Design Mode', run: () => a.formOption('openInDesign'), checked: () => a.formOptionOn('openInDesign'), aliases: ['Open in design mode'] },
+        { label: 'Automatic Control Focus', run: () => a.formOption('autoFocus'), checked: () => a.formOptionOn('autoFocus'), aliases: ['Automatic control focus', 'Focus first control'] },
+        'separator',
+        { label: 'Content Controls', items: [
+          contentItem('rich', 'Rich Text'), contentItem('checkbox', 'Check Box'), contentItem('dropdown', 'Drop-Down List'), contentItem('picture', 'Picture'),
+          contentItem('date', 'Date Control'), contentItem('plain', 'Plain Text'), contentItem('combo', 'Combo Box'),
+          'separator',
+          { label: 'Properties', run: () => fd.contentProperties(), aliases: ['Content control properties', 'Content Control Properties'] },
+        ] },
+      ],
+    },
+    {
       label: 'Tools',
       items: [
         { label: 'Spelling…', shortcut: 'F7', run: a.spelling, aliases: ['Spelling and Grammar', 'Spellcheck', 'Check spelling', 'Grammar'] },
         { label: 'Automatic Spell Checking', shortcut: 'Shift+F7', run: a.toggleAutoSpelling, checked: a.autoSpelling, aliases: ['Spell check as you type', 'Online spelling'] },
         { label: 'Thesaurus…', shortcut: 'Ctrl+F7', run: a.thesaurus, aliases: ['Synonyms', 'Thesaurus'] },
         { label: 'Word Count…', run: a.wordCount, aliases: ['Word count', 'Word and Character Count', 'Statistics'] },
+        { label: 'Accessibility Check…', run: a.a11y.check, aliases: ['Accessibility', 'Check accessibility', 'Alt text check', 'Screen reader check'] },
+        { label: 'Automatic Accessibility Checking', run: a.a11y.toggleAuto, checked: a.a11y.autoOn, aliases: ['Accessibility as you type'] },
         'separator',
         { label: 'Language', items: [
           { label: 'For Selection…', run: () => a.language('selection'), aliases: ['Set language for selection', 'Text language'] },
@@ -375,6 +551,8 @@ export function paperMenus({ actions: a, inTable }) {
         'separator',
         { label: 'Heading Numbering…', run: a.long.headingNumbering, aliases: ['Heading numbering…', 'Chapter Numbering', 'Outline Numbering'] },
         { label: 'Footnote/Endnote Settings…', run: a.long.noteSettings, aliases: ['Footnotes and endnotes…', 'Footnote settings'] },
+        { label: 'Line Numbering…', run: a.long.lineNumbering, aliases: ['Line numbers', 'Number lines', 'Show line numbers'] },
+        { label: 'Bibliography Database', run: a.long.bibliographyDatabase, aliases: ['Bibliography', 'Sources', 'Reference library'] },
         'separator',
         { label: 'Update', items: [
           { label: 'Update All', shortcut: 'F9', run: a.updateAll, aliases: ['Update all', 'Update Fields', 'Fields', 'Indexes and Tables', 'Current Index', 'Update Selected Field'] },
@@ -382,11 +560,18 @@ export function paperMenus({ actions: a, inTable }) {
           { label: 'Charts', run: () => a.charts.updateLinked(), aliases: ['Update chart data', 'Update Links', 'Edit Links', 'Refresh chart', 'Links'] },
         ] },
         { label: 'Sort…', run: a.sortParagraphs, aliases: ['Sort paragraphs…', 'Sort Lines'] },
+        { label: 'Calculate', shortcut: 'Ctrl++', run: e.calculateSelection, aliases: ['Calculate selection', 'Work out formula'] },
         { label: 'Mail Merge…', run: a.mailMerge, aliases: ['Mail Merge Wizard…', 'Mail merge', 'Form letters', 'Print merge'] },
+        'separator',
+        { label: 'ImageMap', run: () => d.imageMap.edit(), enabled: () => Boolean(d.imageMap.chosen()), aliases: ['Image map', 'ImageMap Editor', 'Hotspots', 'Clickable areas'] },
         'separator',
         { label: 'Redact', run: a.redact, aliases: ['Cover text', 'Black out'] },
         { label: 'Auto-Redact…', run: a.autoRedact, aliases: ['Auto-Redact', 'Find sensitive data', 'Redact automatically'] },
-        { label: 'Export Formula…', run: a.exportFormula, aliases: ['Export formula…', 'Save formula', 'MathML', 'ODF Formula'] },
+        { label: 'Export Formula…', run: a.exportFormula, aliases: ['Export formula…', 'Save formula', 'MathML', 'ODF Formula', 'MathType'] },
+        { label: 'Protect Document', items: [
+          { label: 'Protect Fields', run: a.protectFields, checked: a.fieldsProtected, aliases: ['Lock fields'] },
+          { label: 'Protect Bookmarks', run: a.protectBookmarks, checked: a.bookmarksProtected, aliases: ['Lock bookmarks'] },
+        ] },
         'separator',
         { label: 'Customize…', run: a.customize, aliases: ['Customize', 'Keyboard shortcuts', 'Shortcut keys', 'Key bindings'] },
         { label: 'Options…', shortcut: 'Ctrl+,', run: a.settings, aliases: ['Settings…', 'Preferences'] },
@@ -395,6 +580,10 @@ export function paperMenus({ actions: a, inTable }) {
     {
       label: 'Help',
       items: [
+        { label: 'GRT Paper Help', shortcut: 'F1', run: a.help, aliases: ['Help', 'LibreOffice Help', '%PRODUCTNAME Help', 'Guide', 'Manual'] },
+        { label: 'What\'s This?', shortcut: 'Shift+F1', run: () => whatsThis(), aliases: ['What is this', 'Explain button', 'Context help'] },
+        { label: 'Show Tip of the Day', run: () => showTip('paper', PAPER_TIPS), aliases: ['Tip of the Day', 'Tips', 'Hint'] },
+        'separator',
         { label: 'Search Commands', shortcut: 'Ctrl+K', run: a.palette, aliases: ['Commands…', 'Command palette'] },
         'separator',
         { label: 'License Information', run: a.licences, aliases: ['Licences', 'Licenses'] },

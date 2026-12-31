@@ -246,3 +246,16 @@ describe('writing PowerPoint', () => {
     expect(losses.lines()).toContain('Pictures in formats PowerPoint does not show (SVG, WebP), left out');
   });
 });
+
+describe('a click on an object of a master', () => {
+  it('that goes to a slide does not stop the file being written, and is kept', () => {
+    const model = new SlidesModel();
+    const second = model.addSlide();
+    const master = model.addMaster('Marks');
+    const button = model.addElement(master.id, { kind: 'shape', x: 10, y: 10, w: 100, h: 100 });
+    button.action = { type: 'slide', target: second.id };
+    for (const slide of model.slides) slide.master = master.id;
+    const back = readPptx(decodeBlock(encodeBlock(writePptx(model.toJSON()).entries))).document;
+    expect(new SlidesModel(back).masters[0].elements[0].action).toEqual({ type: 'slide', target: back.slides[1].id });
+  });
+});

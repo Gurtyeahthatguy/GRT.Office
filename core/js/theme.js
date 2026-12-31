@@ -7,6 +7,8 @@ export const THEMES = [
   { id: 'dark', label: 'Dark' },
   { id: 'gold', label: 'Gold' },
   { id: 'purple', label: 'Purple' },
+  { id: 'contrast', label: 'High Contrast' },
+  { id: 'solarized', label: 'Solarized' },
 ];
 
 export const THEME_IDS = THEMES.map((theme) => theme.id);

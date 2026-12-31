@@ -1,7 +1,10 @@
 /** A cell's look as Grid keeps it, and its borders in the words ODF and OOXML use. */
 
-/** The fields of a look that describe the cell; `name` and `parent` only say where it came from. */
-export const LOOK_FIELDS = ['bold', 'italic', 'underline', 'double', 'strike', 'overline', 'shadow', 'outline', 'color', 'font', 'size', 'bg', 'align', 'valign', 'wrap', 'indent', 'rotate', 'borders', 'format'];
+/**
+ * The fields of a look that describe the cell; `name` and `parent` only say where it came from.
+ * `unlocked` lets a cell change while its sheet is protected, and `hideFormula` keeps its formula out of sight then.
+ */
+export const LOOK_FIELDS = ['bold', 'italic', 'underline', 'double', 'strike', 'overline', 'shadow', 'outline', 'color', 'font', 'size', 'bg', 'align', 'valign', 'wrap', 'indent', 'rotate', 'borders', 'format', 'unlocked', 'hideFormula', 'hyphenate'];
 
 export const SIDES = ['top', 'right', 'bottom', 'left'];
 

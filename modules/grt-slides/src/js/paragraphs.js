@@ -1,6 +1,7 @@
 /** Paragraphs of a text box: lists at nine levels, spacing, and the runs inside each, as Impress keeps them. */
 
-import { normaliseRuns, formatRuns, splitRuns, MARKS } from './core/editor/model.js';
+import { normaliseRuns, formatRuns, splitRuns, MARKS, OBJECT } from './core/editor/model.js';
+import { SLIDE_FIELD_LABELS } from './core/formats/slide-fields.js';
 
 export const LEVELS = 9;
 const BULLETS = ['•', '–', '▪', '◦', '•', '–', '▪', '◦', '•'];
@@ -135,17 +136,31 @@ export function runCss(run, units = 'px') {
 const runData = (run) => {
   const own = {};
   for (const mark of MARKS) if (run[mark]) own[mark] = true;
-  for (const key of ['color', 'highlight', 'size', 'link', 'redact']) if (run[key]) own[key] = run[key];
+  for (const key of ['color', 'highlight', 'size', 'link', 'redact', 'object']) if (run[key]) own[key] = run[key];
   return JSON.stringify(own);
 };
 
+/** A field while its box is edited: one character of the text, its value drawn beside it and not typed over. */
+const fieldMarkup = (run, shown) => `<span class="field" contenteditable="false" data-run="${escape(runData(run))}" data-shown="${escape(shown(run.object))}" style="${escape(runCss(run))}"><span class="field-char">${OBJECT}</span></span>`;
+
+const ROOM = '\u200B';
+const caretRoom = (run) => `<span data-run="${escape(runData({ ...run, object: undefined }))}" style="${escape(runCss(run))}">${ROOM}</span>`;
+const withoutRoom = (text) => text.replaceAll(ROOM, '');
+
+/** What a field is called, for a box edited where its value is not known. */
+const fieldLabel = (object) => `<${SLIDE_FIELD_LABELS[object.field] ?? 'Field'}>`;
+
 /** A box's content as the markup it is edited in: one block per paragraph, each run a span. */
-export function editMarkup(element) {
+export function editMarkup(element, shown = fieldLabel) {
   const paras = parasFor(element);
   const numbers = numbersFor(paras);
   return splitParagraphs(element.content).map((runs, i) => {
     const para = paras[i];
-    const inner = runs.map((run) => `<span data-run="${escape(runData(run))}" style="${escape(runCss(run))}">${escape(run.text)}</span>`).join('') || '<br>';
+    let inner = runs.map((run) => (run.object ? fieldMarkup(run, shown) : `<span data-run="${escape(runData(run))}" style="${escape(runCss(run))}">${escape(run.text)}</span>`)).join('');
+    // A field first or last in its paragraph gets room beside it, where the caret can stand and what is typed takes the field's look.
+    if (runs.at(-1)?.object) inner += caretRoom(runs.at(-1));
+    if (runs[0]?.object) inner = caretRoom(runs[0]) + inner;
+    inner ||= '<br>';
     const label = labelFor(para, numbers[i]);
     return `<div class="para" data-level="${para.level}"${para.list ? ` data-list="${para.list}"` : ''}${label ? ` data-label="${escape(label)}"` : ''} style="margin-left:${indentOf(para.level, element) + (para.list ? 28 : 0)}px">${inner}</div>`;
   }).join('');
@@ -162,7 +177,8 @@ export function readEdit(node) {
   const walk = (child, format) => {
     if (child.nodeType === 3) {
       if (!current) begin(null);
-      if (child.nodeValue !== '') current.runs.push({ ...format, text: child.nodeValue });
+      const text = withoutRoom(child.nodeValue);
+      if (text !== '') current.runs.push({ ...format, text });
       return;
     }
     if (child.nodeType !== 1) return;
@@ -171,6 +187,12 @@ export function readEdit(node) {
     let own = format;
     if (child.dataset?.run) {
       try { own = { ...format, ...JSON.parse(child.dataset.run) }; } catch { own = format; }
+    }
+    // A field is its one character, whatever the editor did around it.
+    if (own.object) {
+      if (!current) begin(null);
+      current.runs.push({ ...own, text: OBJECT });
+      return;
     }
     if (tag === 'b' || tag === 'strong') own = { ...own, bold: true };
     if (tag === 'i' || tag === 'em') own = { ...own, italic: true };
@@ -198,10 +220,17 @@ export function offsetIn(node, container, offset) {
   range.setEnd(container, offset);
   const part = range.cloneContents();
   const blocks = [...part.childNodes].filter((n) => n.nodeType === 1 && (n.nodeName === 'DIV' || n.nodeName === 'P')).length;
-  return part.textContent.length + Math.max(0, blocks - 1);
+  return withoutRoom(part.textContent).length + Math.max(0, blocks - 1);
 }
 
 /** Puts the DOM selection back over a range of the box's text. */
+/** Where the nth character of a text that may hold caret room falls. */
+function realOffset(text, wanted) {
+  let k = 0;
+  for (let seen = 0; k < text.length && seen < wanted; k += 1) if (text[k] !== ROOM) seen += 1;
+  return k;
+}
+
 export function selectIn(node, from, to) {
   const place = (target) => {
     let total = 0;
@@ -211,8 +240,11 @@ export function selectIn(node, from, to) {
       const walker = document.createTreeWalker(blocks[b], NodeFilter.SHOW_TEXT);
       let last = null;
       for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-        if (target <= total + n.nodeValue.length) return [n, target - total];
-        total += n.nodeValue.length;
+        const length = withoutRoom(n.nodeValue).length;
+        // The caret goes beside a field, never into the character hidden inside it.
+        const inField = Boolean(n.parentNode?.closest?.('.field'));
+        if (inField ? target < total + length : target <= total + length) return [n, realOffset(n.nodeValue, target - total)];
+        total += length;
         last = n;
       }
       if (target <= total) return last ? [last, last.nodeValue.length] : [blocks[b], 0];

@@ -1,9 +1,7 @@
 //! Rust backend for GRT Slides.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -19,14 +17,15 @@ fn is_ephemeral() -> bool {
 
 /// Reads a file and hands the bytes back as a raw ArrayBuffer.
 #[tauri::command(async)]
-fn read_file(path: String) -> Result<Response, String> {
-    let bytes = fs::read(&path).map_err(|e| format!("Cannot read {path}: {e}"))?;
+fn read_file(webview: tauri::Webview, path: String) -> Result<Response, String> {
+    let bytes = grt_app::disk::read_whole(&path)?;
+    grt_app::disk::opened(webview.label(), Path::new(&path));
     Ok(Response::new(bytes))
 }
 
 /// Writes a file atomically.
 #[tauri::command(async)]
-fn write_file_atomic(request: Request<'_>) -> Result<(), String> {
+fn write_file_atomic(webview: tauri::Webview, request: Request<'_>) -> Result<(), String> {
     let encoded = request
         .headers()
         .get("x-grt-path")
@@ -46,7 +45,11 @@ fn write_file_atomic(request: Request<'_>) -> Result<(), String> {
         }
     };
 
-    atomic_write(Path::new(&decoded), bytes)
+    let target = Path::new(&decoded);
+    grt_app::disk::before_write(webview.label(), target, grt_app::disk::overwrite_asked(&request))?;
+    atomic_write(target, bytes)?;
+    grt_app::disk::written(webview.label(), target);
+    Ok(())
 }
 
 /// Reports whether the file exists, so the UI can warn before overwriting.
@@ -57,11 +60,11 @@ fn file_exists(path: String) -> bool {
 
 /// Startup facts the frontend needs.
 #[tauri::command]
-fn runtime_info() -> serde_json::Value {
+fn runtime_info(webview: tauri::Webview) -> serde_json::Value {
     serde_json::json!({
         "ephemeral": is_ephemeral(),
         "version": env!("CARGO_PKG_VERSION"),
-        "initialFile": initial_file(),
+        "initialFile": grt_app::commands::start_file(&webview, initial_file),
     })
 }
 
@@ -88,11 +91,7 @@ fn read_settings(app: AppHandle) -> serde_json::Value {
         return serde_json::json!({});
     }
 
-    settings_path(&app)
-        .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+    settings_path(&app).map(|path| grt_app::settings::read(&path)).unwrap_or_else(|_| serde_json::json!({}))
 }
 
 /// Stores the preferences.
@@ -102,17 +101,7 @@ fn write_settings(app: AppHandle, settings: serde_json::Value) -> Result<bool, S
         return Ok(false);
     }
 
-    let path = settings_path(&app)?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    }
-
-    let text = serde_json::to_string_pretty(&settings)
-        .map_err(|e| format!("Cannot serialise settings: {e}"))?;
-
-    atomic_write(&path, text.as_bytes())?;
-    Ok(true)
+    grt_app::settings::write(&settings_path(&app)?, settings)
 }
 
 /// Deletes the settings file, returning the program to its first-run state.
@@ -127,69 +116,19 @@ fn forget_settings(app: AppHandle) -> Result<(), String> {
     }
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Builds a temporary name next to the target file.
-fn temp_path_beside(target: &Path) -> PathBuf {
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = format!(".grt-write-{}-{}", std::process::id(), n);
-    match target.parent() {
-        Some(dir) => dir.join(name),
-        None => PathBuf::from(name),
-    }
-}
-
+/// Replaces a file whole or not at all, through the one writer every GRT program shares.
 fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let temp = temp_path_beside(target);
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(bytes)?;
-        // Force the data out before the rename.
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("Cannot write {}: {e}", target.display()));
-    }
-
-    // Overwriting an existing file must not silently widen its permissions,
-    // so the original mode is carried over to the replacement.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(target) {
-            let mode = meta.permissions().mode();
-            let _ = fs::set_permissions(&temp, fs::Permissions::from_mode(mode));
-        }
-    }
-
-    if let Err(e) = fs::rename(&temp, target) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("Cannot replace {}: {e}", target.display()));
-    }
-
-    // Syncing the directory makes the rename itself durable, not just the
-    // file contents.
-    #[cfg(unix)]
-    if let Some(dir) = target.parent() {
-        if let Ok(handle) = fs::File::open(dir) {
-            let _ = handle.sync_all();
-        }
-    }
-
-    Ok(())
+    grt_app::package::write_atomically(target, bytes).map_err(|e| format!("Cannot write {}: {e}", target.display()))
 }
 
 /// Binary parts waiting to be written into the next document.
 #[derive(Default)]
-struct Staged(Mutex<HashMap<String, Vec<u8>>>);
+/// Kept for each tab, so two documents saving at once never mix their parts.
+struct Staged(Mutex<HashMap<String, HashMap<String, Vec<u8>>>>);
 
 /// Holds one binary part for the next `write_grt`.
 #[tauri::command]
-fn stage_part(request: Request<'_>, staged: tauri::State<'_, Staged>) -> Result<(), String> {
+fn stage_part(webview: tauri::Webview, request: Request<'_>, staged: tauri::State<'_, Staged>) -> Result<(), String> {
     let encoded = request
         .headers()
         .get("x-grt-name")
@@ -211,6 +150,8 @@ fn stage_part(request: Request<'_>, staged: tauri::State<'_, Staged>) -> Result<
         .0
         .lock()
         .map_err(|_| "Staging area unavailable".to_string())?
+        .entry(webview.label().to_string())
+        .or_default()
         .insert(name, bytes);
 
     Ok(())
@@ -218,19 +159,20 @@ fn stage_part(request: Request<'_>, staged: tauri::State<'_, Staged>) -> Result<
 
 /// Forgets everything staged.
 #[tauri::command]
-fn clear_staged(staged: tauri::State<'_, Staged>) -> Result<(), String> {
+fn clear_staged(webview: tauri::Webview, staged: tauri::State<'_, Staged>) -> Result<(), String> {
     staged
         .0
         .lock()
         .map_err(|_| "Staging area unavailable".to_string())?
-        .clear();
+        .remove(webview.label());
     Ok(())
 }
 
 /// Reads the text parts of a `.grt` document.
 #[tauri::command(async)]
-fn read_grt(path: String, password: Option<String>) -> Result<serde_json::Value, String> {
+fn read_grt(webview: tauri::Webview, path: String, password: Option<String>) -> Result<serde_json::Value, String> {
     let entries = grt_app::package::read_document(Path::new(&path), password.as_deref())?;
+    grt_app::disk::opened(webview.label(), Path::new(&path));
 
     let mut parts = serde_json::Map::new();
     let mut resources = Vec::new();
@@ -265,6 +207,8 @@ fn write_grt(
     path: String,
     parts: serde_json::Value,
     password: Option<String>,
+    overwrite: Option<bool>,
+    webview: tauri::Webview,
     staged: tauri::State<'_, Staged>,
 ) -> Result<(), String> {
     let map = parts
@@ -288,14 +232,18 @@ fn write_grt(
             .0
             .lock()
             .map_err(|_| "Staging area unavailable".to_string())?;
-        for (name, bytes) in held.iter() {
+        for (name, bytes) in held.get(webview.label()).into_iter().flatten() {
             entries.push(grt_container::Entry::new(name.clone(), bytes.clone()));
         }
     }
 
     let bytes = grt_app::package::seal_document(entries, password.as_deref())?;
 
-    atomic_write(Path::new(&path), &bytes)
+    let target = Path::new(&path);
+    grt_app::disk::before_write(webview.label(), target, overwrite.unwrap_or(false))?;
+    atomic_write(target, &bytes)?;
+    grt_app::disk::written(webview.label(), target);
+    Ok(())
 }
 
 /// Opens the presenter window on a second screen.
@@ -340,6 +288,13 @@ pub fn run() {
         .manage(grt_app::everywhere::Everywhere::default())
         .manage(grt_app::spelling::Spelling::default())
         .invoke_handler(tauri::generate_handler![
+            grt_app::commands::close_stay,
+            grt_app::commands::tab_open,
+            grt_app::commands::tab_show,
+            grt_app::commands::tab_step,
+            grt_app::commands::tab_close,
+            grt_app::commands::tab_title,
+            grt_app::commands::tab_list,
             grt_app::spelling::spell_check,
             grt_app::spelling::spell_suggest,
             grt_app::spelling::spell_languages,
@@ -361,9 +316,12 @@ pub fn run() {
             grt_app::commands::recovery_list,
             grt_app::commands::recovery_remove,
             grt_app::commands::read_package,
+            grt_app::commands::unzip_block,
+            grt_app::commands::zip_block,
             grt_app::commands::list_templates,
             grt_app::commands::templates_folder,
             grt_app::commands::write_package,
+            grt_app::clipboard::clipboard_write,
             read_file,
             write_file_atomic,
             file_exists,

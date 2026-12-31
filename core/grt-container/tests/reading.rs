@@ -1,6 +1,8 @@
 //! Reading archives that other programs wrote, and refusing damaged ones.
 
-use grt_container::{read_archive, write_archive, write_zip, Entry, Item};
+use std::io::{Read, Write};
+
+use grt_container::{read_archive, read_archive_packed, write_archive, write_zip, Entry, Item};
 
 const TEXT: &[u8] = b"The quick brown fox jumps over the lazy dog.\n";
 
@@ -234,4 +236,68 @@ fn recovery_stops_at_a_damaged_entry() {
     let damage = read_archive(&bytes).unwrap_err();
     let recovered = recover_archive(&bytes, &damage).unwrap();
     assert_eq!(names(&recovered.entries), ["a.txt"]);
+}
+
+#[test]
+fn a_deflated_entry_notes_where_its_data_lies_and_a_stored_one_does_not() {
+    let long = TEXT.repeat(1000);
+    let bytes = write_zip(&[
+        Item { name: "mimetype", data: b"application/x-test", store: true },
+        Item { name: "long.txt", data: &long, store: false },
+    ])
+    .unwrap();
+    let parts = read_archive_packed(&bytes).unwrap();
+    assert!(parts[0].deflated.is_none());
+    let range = parts[1].deflated.clone().expect("a deflated entry");
+    let mut back = Vec::new();
+    flate2::read::DeflateDecoder::new(&bytes[range]).read_to_end(&mut back).unwrap();
+    assert_eq!(back, long);
+    assert_eq!(parts[1].entry.data, long);
+}
+
+/// An archive of one deflated entry whose data is the given bytes, the sizes and checksum those of `text`.
+fn one_deflated(name: &str, payload: &[u8], text: &[u8]) -> Vec<u8> {
+    let mut crc = flate2::Crc::new();
+    crc.update(text);
+    let (crc, packed, size, name_len) = (crc.sum(), payload.len() as u32, text.len() as u32, name.len() as u16);
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0x21, 0]);
+    for value in [crc, packed, size] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(payload);
+    let directory = out.len() as u32;
+    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0x21, 0]);
+    for value in [crc, packed, size] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&[0; 12]);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    let directory_size = out.len() as u32 - directory;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+    out.extend_from_slice(&directory_size.to_le_bytes());
+    out.extend_from_slice(&directory.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+#[test]
+fn deflated_data_with_bytes_past_its_end_is_read_but_not_noted() {
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(TEXT).unwrap();
+    let deflated = encoder.finish().unwrap();
+    let exact = read_archive_packed(&one_deflated("a.txt", &deflated, TEXT)).unwrap();
+    assert!(exact[0].deflated.is_some());
+    let trailing = [deflated.as_slice(), b"junk"].concat();
+    let parts = read_archive_packed(&one_deflated("a.txt", &trailing, TEXT)).unwrap();
+    assert_eq!(parts[0].entry.data, TEXT);
+    assert!(parts[0].deflated.is_none());
 }

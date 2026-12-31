@@ -62,7 +62,7 @@ function columnIndex(letters) {
   return n - 1;
 }
 
-function columnLetters(index) {
+export function columnLetters(index) {
   let n = index + 1;
   let out = '';
   while (n > 0) {

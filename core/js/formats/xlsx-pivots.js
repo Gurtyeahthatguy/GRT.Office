@@ -3,6 +3,7 @@
 import { NS, kids, kid, tag, xmlDocument } from '../xml.js';
 import { relationships, readPart } from './ooxml.js';
 import { least, greatest } from '../extent.js';
+import { areaOf, parseSource, block, keeps, itemText } from './pivot-items.js';
 
 export const REL_PIVOT_TABLE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable';
 export const REL_PIVOT_CACHE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition';
@@ -14,21 +15,11 @@ const MAX_ITEMS = 5000;
 const FUNCTIONS_FROM = { sum: 'sum', count: 'count', average: 'average', max: 'max', min: 'min', product: 'product', countNums: 'countNums', stdDev: 'stdev', stdDevp: 'stdevp', var: 'var', varp: 'varp' };
 const FUNCTIONS_TO = Object.fromEntries(Object.entries(FUNCTIONS_FROM).map(([a, b]) => [b, a]));
 
-const column = (letters) => [...letters.toUpperCase()].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
 const letters = (index) => {
   let out = '';
   for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) out = String.fromCharCode(65 + ((n - 1) % 26)) + out;
   return out;
 };
-
-/** A block `A1:E6` as numbers. */
-function areaOf(ref) {
-  const m = /^\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$/i.exec(String(ref ?? '').trim());
-  if (!m) return null;
-  const a = { col: column(m[1]), row: Number(m[2]) - 1 };
-  const b = m[3] ? { col: column(m[3]), row: Number(m[4]) - 1 } : a;
-  return { top: Math.min(a.row, b.row), left: Math.min(a.col, b.col), bottom: Math.max(a.row, b.row), right: Math.max(a.col, b.col) };
-}
 
 const sheetRef = (name, area) => `${/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `'${name.replace(/'/g, "''")}'`}!$${letters(area.left)}$${area.top + 1}:$${letters(area.right)}$${area.bottom + 1}`;
 
@@ -65,31 +56,24 @@ export function readXlsxPivots(pkg, sheetPart, sheet, losses, workbookCaches) {
       // Excel's location leaves out the rows of the page fields above it, which Grid counts in.
       area: kid(root, S, 'pageFields') ? { ...location, top: Math.max(0, location.top - kids(kid(root, S, 'pageFields'), S, 'pageField').length - 1) } : location,
     };
-    // A page field that shows one item names it by its index among the cache's items.
+    // A page field that shows one item names it by its index among the cache's items; one that shows several hides the others.
+    const pivotFields = kids(kid(root, S, 'pivotFields'), S, 'pivotField');
     kids(kid(root, S, 'pageFields'), S, 'pageField').forEach((p, i) => {
       const item = p.getAttribute('item');
       const field = kids(kid(cache, S, 'cacheFields'), S, 'cacheField')[Number(p.getAttribute('fld'))];
-      const shared = kids(kid(field, S, 'sharedItems'))[Number(item)];
-      if (item !== null && shared && pivot.filters[i]) pivot.filters[i].values = [shared.getAttribute('v') ?? ''];
+      const shared = kids(kid(field, S, 'sharedItems'));
+      const text = (node) => (node?.localName === 'm' ? '(empty)' : node?.getAttribute('v') ?? '');
+      if (!pivot.filters[i]) return;
+      if (item !== null && shared[Number(item)]) {
+        pivot.filters[i].values = [text(shared[Number(item)])];
+        return;
+      }
+      const items = kids(kid(pivotFields[Number(p.getAttribute('fld'))], S, 'items'), S, 'item').filter((it) => it.getAttribute('x') !== null);
+      const hidden = new Set(items.filter((it) => it.getAttribute('h') === '1').map((it) => Number(it.getAttribute('x'))));
+      if (hidden.size && hidden.size < shared.length) pivot.filters[i].values = shared.filter((_, k) => !hidden.has(k)).map(text);
     });
     sheet.pivots = [...(sheet.pivots ?? []), pivot];
   }
-}
-
-/** The values of a block of a sheet in Grid's JSON, row by row. */
-function block(sheet, area) {
-  const out = [];
-  for (let r = area.top; r <= area.bottom && out.length < 200000; r += 1) {
-    const row = [];
-    for (let c = area.left; c <= area.right; c += 1) row.push(sheet.cells?.[`${r},${c}`]?.v ?? null);
-    out.push(row);
-  }
-  return out;
-}
-
-function parseSource(ref) {
-  const m = /^(?:'((?:[^']|'')+)'|([^!]+))!(.+)$/.exec(ref ?? '');
-  return m ? { sheet: (m[1] ?? m[2]).replace(/''/g, "'"), area: areaOf(m[3]) } : null;
 }
 
 const sharedItem = (v) => (typeof v === 'number' ? tag('n', { v: String(v) }) : typeof v === 'boolean' ? tag('b', { v: v ? '1' : '0' }) : v === null ? tag('m', {}) : tag('s', { v: String(v) }));
@@ -138,18 +122,25 @@ export function writeXlsxPivots(document, losses) {
       const values = (pivot.values ?? []).filter((v) => !v.formula && index(v.field) !== -1);
       if ((pivot.values ?? []).some((v) => v.formula)) losses.add('Calculated fields of pivot tables, kept as their results');
       if (Object.keys(pivot.groups ?? {}).length) losses.add('Grouped items of pivot tables, kept as their results');
+      // A filter of several items, or of a timeline's span, keeps the others as hidden items, as Excel does.
+      const several = (f) => f.range || f.values?.length > 1;
+      const hiddenOf = (i) => {
+        const filter = (pivot.filters ?? []).find((f) => index(f.field) === i);
+        return filter && several(filter) && !pivot.groups?.[filter.field] ? filter : null;
+      };
       const pivotFields = fields.map((_, i) => {
         const axis = axisOf(i);
         const isData = values.some((v) => index(v.field) === i);
+        const hiding = hiddenOf(i);
         return tag('pivotField', {
-          axis, dataField: isData ? '1' : null, showAll: '0', defaultSubtotal: axis && pivot.subtotals === false ? '0' : null,
+          axis, dataField: isData ? '1' : null, multipleItemSelectionAllowed: hiding ? '1' : null, showAll: '0', defaultSubtotal: axis && pivot.subtotals === false ? '0' : null,
         }, axis ? tag('items', { count: String(items[i].length + (pivot.subtotals === false ? 0 : 1)) },
-          items[i].map((_, k) => tag('item', { x: String(k) })), pivot.subtotals === false ? null : tag('item', { t: 'default' })) : null);
+          items[i].map((v, k) => tag('item', { h: hiding && !keeps(hiding, v) ? '1' : null, x: String(k) })), pivot.subtotals === false ? null : tag('item', { t: 'default' })) : null);
       });
       const fieldList = (names) => names.map(index).filter((i) => i !== -1);
       const rowFields = fieldList(pivot.rows ?? []);
       const colFields = [...fieldList(pivot.cols ?? []), ...(values.length > 1 ? [-2] : [])];
-      const pageFields = (pivot.filters ?? []).map((f) => ({ fld: index(f.field), item: f.values?.length === 1 ? items[index(f.field)]?.findIndex((v) => String(v) === f.values[0]) : -1 })).filter((p) => p.fld !== -1);
+      const pageFields = (pivot.filters ?? []).map((f) => ({ fld: index(f.field), item: f.values?.length === 1 && !f.range ? items[index(f.field)]?.findIndex((v) => itemText(v) === f.values[0]) : -1 })).filter((p) => p.fld !== -1);
       const area = pivot.area;
       const pageRows = pageFields.length ? pageFields.length + 1 : 0;
       const location = { ...area, top: area.top + pageRows };

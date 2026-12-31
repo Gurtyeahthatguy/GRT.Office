@@ -93,10 +93,10 @@ export function listToMap(text) {
     const id = `n${i + 1}`;
     nodes.push({ id, text: line.text.slice(0, 500), shape: 'round-rectangle', w: widthFor(line.text), h: 40, x: 0, y: 0, data: {} });
     const depth = line.depth - base;
-    stack.length = Math.min(stack.length, depth);
-    const parent = stack[stack.length - 1] ?? rootId;
+    while (stack.length && stack[stack.length - 1].depth >= depth) stack.pop();
+    const parent = stack[stack.length - 1]?.id ?? rootId;
     if (parent) edges.push({ id: `e${edges.length + 1}`, from: parent, to: id, fromPort: 'auto', toPort: 'auto', routing: 'curved', label: '', waypoints: [], data: {} });
-    stack.push(id);
+    stack.push({ id, depth });
   });
   const doc = { version: 1, type: 'graphs', nodes, edges, meta: { gridSize: 10, snapToGrid: false } };
   // Laid out here, from its one root, so the map arrives arranged.

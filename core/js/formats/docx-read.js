@@ -1,8 +1,10 @@
 /** A Word document into the editor's document model. */
 
+import { cleanContentControl } from '../editor/content-controls.js';
 import { NS, kids, kid, attr, is, dig } from '../xml.js';
+import { cleanLineNumbering } from '../editor/line-numbers.js';
 import { toMm } from '../units.js';
-import { normaliseRuns, pageSizeFields, normaliseTable, TABLE_LIMITS, OBJECT, styleKey, BULLETS, normalisePara } from '../editor/model.js';
+import { normaliseRuns, pageSizeFields, normaliseTable, TABLE_LIMITS, OBJECT, styleKey, BULLETS, normalisePara, cleanRuby } from '../editor/model.js';
 
 /** Bullets written in the Symbol or Wingdings fonts, as Office and LibreOffice write them, as the characters they show. */
 const SYMBOL_BULLETS = { '\uF0B7': '•', '\uF02D': '–', '\uF0A7': '▪', '\uF06F': '◦', '\uF0FC': '✓', '\uF0D8': '➢', o: '◦', '-': '–' };
@@ -24,6 +26,11 @@ function fieldObject(instr) {
     case 'NUMPAGES': case 'SECTIONPAGES': return { type: 'field', field: 'pages' };
     case 'DATE': return { type: 'field', field: 'date' };
     case 'TIME': return { type: 'field', field: 'time' };
+    case 'FILENAME': return { type: 'field', field: 'filename' };
+    case 'NUMWORDS': return { type: 'field', field: 'words' };
+    case 'NUMCHARS': return { type: 'field', field: 'characters' };
+    // FILLIN "prompt" \d "default": an input field holding its default.
+    case 'FILLIN': return { type: 'field', field: 'input', hint: quoted ?? '', text: /\\d\s+"([^"]*)"/.exec(text)?.[1] ?? '' };
     case 'SEQ': return rest[0] ? { type: 'seq', name: rest[0].replace(/_/g, ' ') } : null;
     case 'REF': return rest[0] ? { type: 'ref', target: rest[0], show: 'number' } : null;
     case 'PAGEREF': return rest[0] ? { type: 'ref', target: rest[0], show: 'page' } : null;
@@ -45,7 +52,8 @@ function fieldObject(instr) {
 }
 import { Losses } from '../losses.js';
 import { relationships, mainPart, readPart, relIs, EMU_PER_PX } from './ooxml.js';
-import { fontKind, extensionOf, DRAWABLE } from './odf.js';
+import { fontKind, extensionOf, KEPT_PICTURES } from './odf.js';
+import { readMathType } from './mathtype.js';
 import { declareExternal } from './external.js';
 import { drawingKind, wrapsText, readDocxDrawing, stackDrawings } from './docx-drawings.js';
 import { readDrawingTheme } from './drawingml.js';
@@ -272,6 +280,16 @@ class WordReader {
     }
   }
 
+  /** Word's line numbering, from the first section that numbers its lines; Word's own start is not kept, as GRT counts from 1. */
+  lineNumbers() {
+    const pr = this.sections.map((s) => kid(s, W, 'lnNumType')).find(Boolean);
+    if (!pr) return null;
+    const every = Math.trunc(Number(wAttr(pr, 'countBy') ?? 1));
+    if (!(every >= 1)) return null;
+    const distance = wAttr(pr, 'distance');
+    return cleanLineNumbering({ every, distance: distance === null ? 5 : toMm(Number(distance), 'twip'), position: 'left', countBlank: true, restart: wAttr(pr, 'restart') === 'newPage' });
+  }
+
   /** How footnotes and endnotes count, from the document's settings. */
   noteSettings(section) {
     const settings = this.part('settings') ? readPart(this.pkg, this.part('settings')) : null;
@@ -385,6 +403,15 @@ class WordReader {
     // A document with several bodies is malformed, but Word shows them all.
     const bodies = kids(this.document.documentElement, W, 'body');
     this.geometry = pageGeometry(bodies[bodies.length - 1] ?? null);
+    // Every section's properties in order, the last one the body's own.
+    this.sections = bodies.flatMap((b) => [...b.getElementsByTagNameNS(W, 'sectPr')]);
+    this.lastSection = this.sections[this.sections.length - 1] ?? null;
+    this.sectionIndex = 0;
+    const first = Math.trunc(Number(wAttr(kid(this.sections[0] ?? null, W, 'pgNumType'), 'start')));
+    if (first > 1 && first <= 9999) {
+      this.pendingBreak = true;
+      this.pendingNumber = first;
+    }
     for (const body of bodies) this.walk(body);
     const body = bodies[bodies.length - 1] ?? null;
     if (kid(body, W, 'sectPr')) this.endSection(kid(body, W, 'sectPr'));
@@ -410,6 +437,7 @@ class WordReader {
         version: 1, type: 'paper', page: this.page(body), styles: this.paperStyles(), charStyles: this.charStyles(), fonts: [], blocks,
         ...(drawings.length ? { drawings } : {}),
         headingNumbers: this.headingNumbers ?? null, noteSettings: this.noteSettings(kid(body, W, 'sectPr')),
+        ...(this.lineNumbers() ? { lineNumbering: this.lineNumbers() } : {}),
       },
       images: this.images,
       losses: this.losses,
@@ -467,9 +495,9 @@ class WordReader {
     const markChange = kid(kid(pPr, W, 'rPr'), W, 'ins') ?? kid(kid(pPr, W, 'rPr'), W, 'del');
     if (markChange) this.losses.add('Paragraph breaks put in or taken out by recorded changes, shown as made');
     if (p.getElementsByTagNameNS(W, 'rPrChange').length || kid(pPr, W, 'pPrChange')) this.losses.add('Recorded changes of formatting, shown as made');
-    // A paragraph there only to end a section with a continuous break is not text.
+    // A paragraph there only to end a section is not text.
     const sectPr = kid(pPr, W, 'sectPr');
-    if (sectPr && kids(p).every((child) => is(child, W, 'pPr')) && (wAttr(kid(sectPr, W, 'type'), 'val') === 'continuous')) {
+    if (sectPr && kids(p).every((child) => is(child, W, 'pPr'))) {
       this.endSection(sectPr);
       return;
     }
@@ -526,13 +554,16 @@ class WordReader {
       if (segment.image || segment.block) {
         this.currentList = null;
         const block = segment.image ?? segment.block;
-        if (this.pendingBreak || (index === 0 && breakBefore)) block.breakBefore = true;
-        this.pendingBreak = false;
+        this.takeBreak(block, index === 0 && breakBefore);
         this.blocks.push(block);
         return;
       }
       if (segment.pageBreak) {
         this.pendingBreak = true;
+        return;
+      }
+      if (segment.columnBreak) {
+        if (this.pendingBreak !== true) this.pendingBreak = 'column';
         return;
       }
       const runs = normaliseRuns(segment.runs);
@@ -556,8 +587,7 @@ class WordReader {
           if (listType === 'number' && counted) this.currentList.format = counted;
           const bullet = SYMBOL_BULLETS[levels.text] ?? levels.text;
           if (listType === 'bullet' && BULLETS.includes(bullet) && bullet !== '•') this.currentList.bullet = bullet;
-          if (this.pendingBreak || (index === 0 && breakBefore)) this.currentList.breakBefore = true;
-          this.pendingBreak = false;
+          this.takeBreak(this.currentList, index === 0 && breakBefore);
           this.blocks.push(this.currentList);
         } else if (listType !== this.currentList.listType) {
           this.losses.add('Lists mixing bullets and numbers, shown with one kind');
@@ -592,26 +622,37 @@ class WordReader {
         block.id = makeId('b');
         for (const name of marks) this.headingMarks.set(name, block.id);
       }
-      if ((index === 0 && breakBefore) || this.pendingBreak) block.breakBefore = true;
-      this.pendingBreak = false;
+      this.takeBreak(block, index === 0 && breakBefore);
       this.blocks.push(block);
     });
     // Drawings anchored to this paragraph hang on the first block it made, or on the list it joined.
     if (this.pendingDrawings.length) this.anchorPending(this.blocks[firstBlock] ?? this.blocks[this.blocks.length - 1]);
 
-    // A paragraph ending a section starts the next one on a new page.
-    if (kid(pPr, W, 'sectPr')) {
-      const type = wAttr(kid(kid(pPr, W, 'sectPr'), W, 'type'), 'val') ?? 'nextPage';
-      if (type !== 'continuous') {
-        this.pendingBreak = true;
-        this.losses.add('Sections with a page setup of their own, set up like the last one');
-      }
-      this.endSection(kid(pPr, W, 'sectPr'));
-    }
+    if (sectPr) this.endSection(sectPr);
+  }
+
+  /** A block takes the break before it: its own page break, or the page or column break pending; a new section may number its pages afresh. */
+  takeBreak(block, own) {
+    const pending = own ? true : this.pendingBreak;
+    if (pending === true) {
+      block.breakBefore = true;
+      if (this.pendingNumber) block.pageNumber = this.pendingNumber;
+    } else if (pending === 'column') block.breakBefore = 'column';
+    this.pendingBreak = false;
+    if (pending) this.pendingNumber = null;
   }
 
   /** A section ends here: when it had several columns, marks go where it started and here. */
   endSection(sectPr) {
+    if (!sameGeometry(sectPr, this.lastSection)) this.losses.add('Sections with a page setup of their own, set up like the last one');
+    // The section after this one says how it starts, on a new page or column or straight on, and may number its pages afresh.
+    this.sectionIndex = (this.sectionIndex ?? 0) + 1;
+    const next = this.sections?.[this.sectionIndex] ?? null;
+    const type = wAttr(kid(next, W, 'type'), 'val') ?? 'nextPage';
+    if (next && type === 'nextColumn' && this.pendingBreak !== true) this.pendingBreak = 'column';
+    else if (next && type !== 'continuous' && type !== 'nextColumn') this.pendingBreak = true;
+    const start = Math.trunc(Number(wAttr(kid(next, W, 'pgNumType'), 'start')));
+    this.pendingNumber = this.pendingBreak === true && start >= 1 && start <= 9999 ? start : null;
     const columns = Math.max(1, Math.min(4, Number(wAttr(kid(sectPr, W, 'cols'), 'num') ?? 1)));
     if (columns > 1 && this.blocks.length > this.sectionStart) {
       this.blocks.splice(this.sectionStart, 0, { kind: 'section', style: 'body', align: 'left', columns });
@@ -679,10 +720,8 @@ class WordReader {
             case 'br': case 'cr': {
               const type = wAttr(child, 'type');
               if (type === 'page') segments.push({ pageBreak: true }, { runs: [] });
-              else if (type !== 'column') {
-                this.losses.add('Line breaks inside a paragraph, made into new paragraphs');
-                segments.push({ runs: [] });
-              }
+              else if (type === 'column') segments.push({ columnBreak: true }, { runs: [] });
+              else emit('\n', look);
               continue;
             }
             case 'fldChar': {
@@ -731,10 +770,17 @@ class WordReader {
             case 'drawing': case 'pict': case 'object':
               this.drawing(child, segments, align);
               continue;
-            case 'ruby':
-              this.losses.add('Reading guides above characters (ruby), kept as the base text');
-              walk(kid(child, W, 'rubyBase'));
+            case 'ruby': {
+              const textOf = (part) => [...(part?.getElementsByTagNameNS(W, 't') ?? [])].map((t) => t.textContent).join('');
+              const align = wAttr(kid(kid(child, W, 'rubyPr'), W, 'rubyAlign'), 'val');
+              const object = cleanRuby({
+                type: 'ruby', base: textOf(kid(child, W, 'rubyBase')), text: textOf(kid(child, W, 'rt')),
+                align: { left: 'left', right: 'right', distributeLetter: 'distribute-letter', distributeSpace: 'distribute-space' }[align] ?? 'center',
+              });
+              if (object) emit(OBJECT, look, object);
+              else walk(kid(child, W, 'rubyBase'));
               continue;
+            }
             default:
               continue;
           }
@@ -816,9 +862,15 @@ class WordReader {
             case 'smartTag': case 'customXml': case 'dir': case 'bdo':
               walk(child);
               continue;
-            case 'sdt':
-              walk(kid(child, W, 'sdtContent'));
+            case 'sdt': {
+              // A content control in the line becomes one of Paper's; one holding formatted words stays those words.
+              const object = this.contentControl(child);
+              if (!object) { walk(kid(child, W, 'sdtContent')); continue; }
+              const first = child.getElementsByTagNameNS(W, 'r')[0];
+              const rPr = first ? kid(first, W, 'rPr') : null;
+              emit(OBJECT, this.look([...this.styleRuns(styleId), rPr]), object);
               continue;
+            }
             default:
               continue;
           }
@@ -884,6 +936,19 @@ class WordReader {
       } else if (o.anchor.type !== 'page') this.pendingDrawings.push(o);
       return;
     }
+    // A formula of Equation Editor 3, kept as an OLE object, is read as a formula; its picture is only a preview.
+    if (element.localName === 'object') {
+      const ole = [...element.getElementsByTagName('*')].find((node) => node.localName === 'OLEObject' && /^Equation\./.test(node.getAttribute('ProgID') ?? ''));
+      const target = ole ? this.rels.get(ole.getAttributeNS(NS.r, 'id')) : null;
+      const bytes = target && !target.external ? this.pkg.bytes(target.target) : null;
+      let mathml = null;
+      try { mathml = bytes ? readMathType(bytes) : null; } catch { this.losses.add('Formulas of MathType 5, kept as their picture'); }
+      if (mathml) {
+        if (!segments[segments.length - 1]?.runs) segments.push({ runs: [] });
+        segments[segments.length - 1].runs.push({ text: OBJECT, object: { type: 'math', mathml } });
+        return;
+      }
+    }
     const blip = textBox ? null : element.getElementsByTagNameNS(NS.a, 'blip')[0];
     const imageData = textBox ? null : [...element.getElementsByTagName('*')].find((node) => node.localName === 'imagedata');
     const id = blip?.getAttributeNS(NS.r, 'embed') ?? imageData?.getAttributeNS(NS.r, 'id') ?? null;
@@ -912,7 +977,7 @@ class WordReader {
       return;
     }
     const ext = extensionOf(rel.target);
-    if (!DRAWABLE.has(ext)) {
+    if (!KEPT_PICTURES.has(ext)) {
       this.losses.add('Pictures in a format the program cannot show, such as WMF or EMF');
       return;
     }
@@ -926,8 +991,14 @@ class WordReader {
     else if (this.images.get(resource) !== bytes) resource = this.uniqueResource(rel.target, bytes);
 
     const extent = element.getElementsByTagNameNS(NS.wp, 'extent')[0];
-    const width = extent ? Number(extent.getAttribute('cx')) / EMU_PER_PX : 400;
-    const height = extent ? Number(extent.getAttribute('cy')) / EMU_PER_PX : 260;
+    // Older pictures keep their size in the shape's style, in points, inches or millimetres.
+    const style = imageData?.parentNode?.getAttribute?.('style') ?? '';
+    const fromStyle = (name) => {
+      const [, n, unit] = new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([\\d.]+)(pt|in|cm|mm|px)`, 'i').exec(style) ?? [];
+      return n ? Number(n) * { pt: 96 / 72, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, px: 1 }[unit.toLowerCase()] : null;
+    };
+    const width = extent ? Number(extent.getAttribute('cx')) / EMU_PER_PX : fromStyle('width') ?? 400;
+    const height = extent ? Number(extent.getAttribute('cy')) / EMU_PER_PX : fromStyle('height') ?? 260;
     if (element.getElementsByTagNameNS(NS.wp, 'anchor').length > 0) {
       this.losses.add('Pictures placed freely on the page, put in line with the text');
     }
@@ -936,15 +1007,64 @@ class WordReader {
         kind: 'image', style: 'body', resource,
         w: Math.max(1, Math.round(width)), h: Math.max(1, Math.round(height)),
         align: align === 'justify' ? 'left' : align, caption: [],
+        ...((pr) => {
+          // Word keeps the alternative text in descr and a short title beside it; GRT's text alternative is the title when there is one.
+          const title = (pr?.getAttribute('title') ?? '').trim();
+          const descr = (pr?.getAttribute('descr') ?? '').trim();
+          const alt = title || descr;
+          return { ...(alt ? { alt } : {}), ...(descr && descr !== alt ? { description: descr } : {}) };
+        })(element.getElementsByTagNameNS(NS.wp, 'docPr')[0]),
       },
     }, { runs: [] });
+  }
+
+  /** Word's content control as Paper's, or null for one that is better read as its words: a citation, a gallery, formatted text. */
+  contentControl(sdt) {
+    const pr = kid(sdt, W, 'sdtPr');
+    const content = kid(sdt, W, 'sdtContent');
+    if (!pr || !content || ['citation', 'bibliography', 'docPartObj', 'docPartList', 'equation', 'group'].some((n) => kid(pr, W, n))) return null;
+    if (kids(content).some((c) => is(c, W, 'p') || is(c, W, 'tbl'))) return null;
+    const W14 = 'http://schemas.microsoft.com/office/word/2010/wordml';
+    const box = kid(pr, W14, 'checkbox');
+    const kind = box ? 'checkbox' : kid(pr, W, 'picture') ? 'picture' : kid(pr, W, 'date') ? 'date' : kid(pr, W, 'text') ? 'plain'
+      : kid(pr, W, 'comboBox') ? 'combo' : kid(pr, W, 'dropDownList') ? 'dropdown' : 'rich';
+    const runs = [...content.getElementsByTagNameNS(W, 'r')];
+    // Rich text whose runs differ in look keeps its look as ordinary text.
+    const lookOf = (r) => kids(kid(r, W, 'rPr')).map((c) => `${c.localName}=${[...c.attributes].map((x) => `${x.localName}:${x.value}`).join(',')}`).join(';');
+    if (kind === 'rich' && new Set(runs.map(lookOf)).size > 1) return null;
+    const words = runs.map((r) => kids(r).map((c) => (is(c, W, 't') ? c.textContent : is(c, W, 'tab') ? '\t' : is(c, W, 'br') ? '\n' : '')).join('')).join('');
+    const state = (name) => { const v = wAttr(kid(box, W14, name), 'val') ?? kid(box, W14, name)?.getAttributeNS(W14, 'val'); return v ? String.fromCodePoint(parseInt(v, 16)) : undefined; };
+    const list = kid(pr, W, 'comboBox') ?? kid(pr, W, 'dropDownList');
+    const date = kid(pr, W, 'date');
+    const out = {
+      type: 'content', kind, text: words, placeholder: Boolean(kid(pr, W, 'showingPlcHdr')),
+      alias: wAttr(kid(pr, W, 'alias'), 'val') ?? '', tag: wAttr(kid(pr, W, 'tag'), 'val') ?? '',
+      checked: box ? ['1', 'true'].includes(kid(box, W14, 'checked')?.getAttributeNS(W14, 'val')) : false,
+      checkedChar: box ? state('checkedState') : undefined, uncheckedChar: box ? state('uncheckedState') : undefined,
+      items: list ? kids(list, W, 'listItem').map((item) => ({ display: wAttr(item, 'displayText') ?? wAttr(item, 'value') ?? '', value: wAttr(item, 'value') ?? '' })) : [],
+      date: (wAttr(date, 'fullDate') ?? '').slice(0, 10), format: wAttr(kid(date, W, 'dateFormat'), 'val') ?? undefined,
+    };
+    if (kind === 'picture') {
+      const blip = content.getElementsByTagNameNS(NS.a, 'blip')[0];
+      const rel = this.rels.get(blip?.getAttributeNS(NS.r, 'embed'));
+      const bytes = rel && !rel.external && KEPT_PICTURES.has(extensionOf(rel.target)) ? this.pkg.bytes(rel.target) : null;
+      if (bytes) {
+        let resource = this.resourceFor(rel.target);
+        if (!this.images.has(resource)) this.images.set(resource, bytes);
+        else if (this.images.get(resource) !== bytes) resource = this.uniqueResource(rel.target, bytes);
+        out.resource = resource;
+      }
+      const extent = content.getElementsByTagNameNS(NS.wp, 'extent')[0];
+      if (extent) { out.w = Number(extent.getAttribute('cx')) / EMU_PER_PX; out.h = Number(extent.getAttribute('cy')) / EMU_PER_PX; }
+    }
+    return cleanContentControl(out);
   }
 
   /** A picture a drawing shows, added to the document's resources. */
   drawingPicture(relId) {
     const rel = this.rels.get(relId);
     if (!rel || rel.external) { this.losses.add('Pictures linked from outside the file'); return null; }
-    if (!DRAWABLE.has(extensionOf(rel.target))) { this.losses.add('Pictures in a format the program cannot show, such as WMF or EMF'); return null; }
+    if (!KEPT_PICTURES.has(extensionOf(rel.target))) { this.losses.add('Pictures in a format the program cannot show, such as WMF or EMF'); return null; }
     const bytes = this.pkg.bytes(rel.target);
     if (!bytes) { this.losses.add('Pictures whose file was missing'); return null; }
     let resource = this.resourceFor(rel.target);
@@ -991,6 +1111,10 @@ class WordReader {
   /** A table: its grid, spans and merges as Word writes them, each cell's paragraphs as lines of its text. */
   table(tbl) {
     this.currentList = null;
+    // A break pending before the table is the table's, not its first cell's.
+    const pending = { pendingBreak: this.pendingBreak, pendingNumber: this.pendingNumber };
+    this.pendingBreak = false;
+    this.pendingNumber = null;
     const grid = wrapped(kid(tbl, W, 'tblGrid'), 'gridCol').map((col) => Number(wAttr(col, 'w')) || 1);
     const width = Math.min(TABLE_LIMITS.cols, Math.max(grid.length, ...wrapped(tbl, 'tr').map((tr) => wrapped(tr, 'tc')
       .reduce((n, tc) => n + (Number(wAttr(kid(kid(tc, W, 'tcPr'), W, 'gridSpan'), 'val')) || 1), 0))));
@@ -1038,7 +1162,10 @@ class WordReader {
       else if (has('top') || has('left')) style = 'outer';
       else style = 'none';
     } else if (!wAttr(kid(kid(tbl, W, 'tblPr'), W, 'tblStyle'), 'val')) style = 'none';
-    this.blocks.push(normaliseTable({ kind: 'table', style: 'body', align: 'left', rows, widths: grid.length === width ? grid : [], borders: style }));
+    const table = normaliseTable({ kind: 'table', style: 'body', align: 'left', rows, widths: grid.length === width ? grid : [], borders: style });
+    Object.assign(this, pending);
+    this.takeBreak(table, false);
+    this.blocks.push(table);
   }
 
   /** The text of a cell, a line per paragraph. */
@@ -1054,8 +1181,8 @@ class WordReader {
     let align = null;
     for (const block of inner) {
       if (block.kind === 'table') {
-        this.losses.add('Tables inside tables, kept as text');
-        lines.push([{ text: block.rows.map((r) => r.cells.map((c) => c.runs.map((run) => run.text).join('')).join('\t')).join('\n') }]);
+        // A table inside the cell stands on a line of its own, as an object of the cell's text.
+        lines.push([{ text: OBJECT, object: { type: 'table', rows: block.rows, widths: block.widths, borders: block.borders } }]);
       } else if (block.kind === 'list') {
         for (const item of block.items) lines.push(item.runs);
       } else if (block.kind === 'image') {
@@ -1341,14 +1468,18 @@ function directPara(spacing, indent) {
     const line = wAttr(spacing, 'line');
     if (line && (wAttr(spacing, 'lineRule') ?? 'auto') === 'auto') para.lineHeight = Math.round((Number(line) / 240) * 1.15 * 100) / 100;
   }
-  if (indent) para.indent = pt(indent, 'left') ?? pt(indent, 'start');
+  if (indent) {
+    para.indent = pt(indent, 'left') ?? pt(indent, 'start');
+    const hanging = pt(indent, 'hanging');
+    para.firstLine = hanging !== undefined ? -hanging : pt(indent, 'firstLine');
+  }
   return normalisePara(para);
 }
 
 /** A paragraph's own spacing less what its style already gives. */
 function withoutSame(para, base) {
   if (!para) return null;
-  const defaults = { spaceBefore: 0, spaceAfter: 0, indent: 0 };
+  const defaults = { spaceBefore: 0, spaceAfter: 0, indent: 0, firstLine: 0 };
   const out = Object.fromEntries(Object.entries(para).filter(([field, value]) => value !== (base?.[field] ?? defaults[field])));
   return Object.keys(out).length ? out : null;
 }
@@ -1371,6 +1502,15 @@ function headingNumbersFrom(levels) {
 }
 
 /** The text column and the margins of the last section, in CSS pixels, for placing drawings. */
+/** Whether two sections set up their pages alike: the same size, orientation and margins. */
+function sameGeometry(a, b) {
+  const look = (s) => ['pgSz', 'pgMar'].map((name) => {
+    const element = kid(s, W, name);
+    return ['w', 'h', 'orient', 'top', 'right', 'bottom', 'left'].map((key) => element?.getAttributeNS(W, key) ?? '').join(',');
+  }).join('|');
+  return Boolean(a && b) && look(a) === look(b);
+}
+
 function pageGeometry(body) {
   const section = kid(body, W, 'sectPr');
   const twips = (element, name, fallback) => {

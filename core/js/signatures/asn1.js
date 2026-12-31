@@ -24,14 +24,18 @@ export function parseDer(bytes, start = 0, end = bytes.length, depth = 0, count 
   }
   if (at >= end) throw new Error('A damaged signature');
   let length = bytes[at++];
+  let indefinite = false;
   if (length & 0x80) {
     const size = length & 0x7f;
-    if (size === 0 || size > 4) throw new Error('A signature with a length GRT does not read');
+    // BER, as NSS and so LibreOffice write signatures: a constructed value ended by two zero bytes.
+    if (size === 0 && constructed) indefinite = true;
+    else if (size === 0 || size > 4) throw new Error('A signature with a length GRT does not read');
     if (at + size > end) throw new Error('A damaged signature');
     length = 0;
     for (let i = 0; i < size; i += 1) length = length * 256 + bytes[at++];
   }
   const header = at - start;
+  if (indefinite) return indefiniteNode(bytes, start, at, end, { tag, cls, depth, count });
   if (at + length > end) throw new Error('A damaged signature');
   const node = { tag, cls, constructed, start, header, length, end: at + length, children: null, bytes: bytes.subarray(start, at + length) };
   if (constructed) {
@@ -46,8 +50,32 @@ export function parseDer(bytes, start = 0, end = bytes.length, depth = 0, count 
   return node;
 }
 
-/** The content bytes of a value, without its tag and length. */
-export const content = (node) => node.bytes.subarray(node.header);
+/** A constructed value of unknown length: its children up to the two zero bytes that end it. */
+function indefiniteNode(bytes, start, at, end, { tag, cls, depth, count }) {
+  const children = [];
+  let p = at;
+  for (;;) {
+    if (p + 2 > end) throw new Error('A damaged signature');
+    if (bytes[p] === 0 && bytes[p + 1] === 0) break;
+    const child = parseDer(bytes, p, end, depth + 1, count);
+    children.push(child);
+    p = child.end;
+  }
+  return { tag, cls, constructed: true, start, header: at - start, length: p - at, end: p + 2, children, bytes: bytes.subarray(start, p + 2) };
+}
+
+/** The content bytes of a value, without its tag, length and any end marker. */
+export const content = (node) => node.bytes.subarray(node.header, node.header + node.length);
+
+/** The bytes of an octet string, joined from its pieces when BER splits it. */
+export function octets(node) {
+  if (!node.constructed) return content(node);
+  const parts = node.children.map(octets);
+  const out = new Uint8Array(parts.reduce((n, b) => n + b.length, 0));
+  let at = 0;
+  for (const b of parts) { out.set(b, at); at += b.length; }
+  return out;
+}
 
 /** An object identifier as dotted text. */
 export function oid(node) {

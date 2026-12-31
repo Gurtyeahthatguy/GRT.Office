@@ -8,10 +8,10 @@ use std::sync::{Mutex, OnceLock};
 use spellbook::Dictionary;
 use tauri::{AppHandle, Manager, Runtime, State};
 
-use crate::{gz, is_ephemeral, lock};
+use crate::{br, is_ephemeral, lock};
 
-const ITALIAN: (&[u8], &[u8]) = (include_bytes!("../../dictionaries/it_IT.aff.gz"), include_bytes!("../../dictionaries/it_IT.dic.gz"));
-const ENGLISH: (&[u8], &[u8]) = (include_bytes!("../../dictionaries/en_US.aff.gz"), include_bytes!("../../dictionaries/en_US.dic.gz"));
+const ITALIAN: (&[u8], &[u8]) = (include_bytes!("../../dictionaries/it_IT.aff.br"), include_bytes!("../../dictionaries/it_IT.dic.br"));
+const ENGLISH: (&[u8], &[u8]) = (include_bytes!("../../dictionaries/en_US.aff.br"), include_bytes!("../../dictionaries/en_US.dic.br"));
 
 /// The most words one call checks, the longest word looked at, and the most words a person adds.
 pub const MAX_WORDS: usize = 20_000;
@@ -36,8 +36,8 @@ fn load(name: &str) -> Result<&'static Dictionary, String> {
         _ => return Err("No dictionary for that language".to_string()),
     };
     cell.get_or_init(|| {
-        let aff = gz::text(aff)?;
-        let dic = gz::text(dic)?;
+        let aff = br::text(aff)?;
+        let dic = br::text(dic)?;
         Dictionary::new(&aff, &dic).map_err(|e| format!("A dictionary could not be read: {e}"))
     })
     .as_ref()
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn checks_italian_and_english_and_leaves_other_languages() {
         let none = BTreeSet::new();
-        assert_eq!(check("it-IT", &words(&["perché", "perchè", "dell’albero", "Bologna", "2026", "qzx"]), &none).unwrap(), vec![true, false, true, true, true, false]);
+        assert_eq!(check("it-IT", &words(&["perché", "perchè", "dell’albero", "Torino", "2026", "qzx"]), &none).unwrap(), vec![true, false, true, true, true, false]);
         assert_eq!(check("en-GB", &words(&["receive", "recieve", "don’t"]), &none).unwrap(), vec![true, false, true]);
         assert_eq!(check("fr-FR", &words(&["bonjourr"]), &none).unwrap(), vec![true]);
         assert_eq!(check("it", &words(&[&"a".repeat(200)]), &none).unwrap(), vec![true]);

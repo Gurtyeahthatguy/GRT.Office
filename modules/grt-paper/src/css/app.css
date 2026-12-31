@@ -43,6 +43,18 @@
   --ink: #111111;
 }
 
+:root[data-theme="contrast"] {
+  --page-shadow: rgba(255, 255, 255, 0.25);
+  --paper: #ffffff;
+  --ink: #111111;
+}
+
+:root[data-theme="solarized"] {
+  --page-shadow: rgba(0, 0, 0, 0.5);
+  --paper: #ffffff;
+  --ink: #111111;
+}
+
 html, body {
   margin: 0;
   height: 100%;
@@ -97,14 +109,14 @@ button {
 button:active:not(:disabled) { transform: translateY(1px); }
 
 button:disabled {
-  opacity: 0.4;
+  opacity: 0.6;
   cursor: default;
 }
 
 button.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--accent-text);
 }
 
 input[type="search"] {
@@ -243,7 +255,7 @@ input[type="search"] {
 .segmented button[aria-pressed="true"] {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--accent-text);
 }
 
 .form-grid {
@@ -331,7 +343,7 @@ input[type="search"] {
 .segmented button[aria-pressed="true"] {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--accent-text);
 }
 
 .form-grid {
@@ -525,6 +537,21 @@ input[type="search"] {
 .block.table.borders-outer { border: 1px solid #000; }
 .block.table.borders-rows tr + tr td, .block.table.borders-rows tr + tr th { border-top: 1px solid #000; }
 .block.table.borders-none td, .block.table.borders-none th { outline: 1px dashed rgba(127, 127, 127, 0.35); outline-offset: -1px; }
+/* A table inside a cell takes the cell's width, on a line of its own after the line break before it. */
+.object-table { display: inline-block; width: 100%; vertical-align: top; }
+.object-table > .object-char { position: absolute; }
+.nested-table-holder { display: block; }
+.nested-table { width: 100%; border-collapse: collapse; table-layout: fixed; margin: 2px 0; }
+.nested-table td, .nested-table th { padding: 1px 4px; vertical-align: top; white-space: pre-wrap; text-align: inherit; font-weight: inherit; height: 1.4em; }
+.nested-table th { font-weight: 700; }
+.nested-table.borders-all td, .nested-table.borders-all th { border: 1px solid #000; }
+.nested-table.borders-outer { border: 1px solid #000; }
+.nested-table.borders-rows tr + tr td, .nested-table.borders-rows tr + tr th { border-top: 1px solid #000; }
+.nested-table.borders-none td, .nested-table.borders-none th { outline: 1px dashed rgba(127, 127, 127, 0.35); outline-offset: -1px; }
+.nested-edit-grid { max-height: 50vh; overflow: auto; margin-top: 8px; }
+.nested-edit { border-collapse: collapse; }
+.nested-edit td { padding: 1px; }
+.nested-edit input { width: 9em; }
 
 /* Objects in the text */
 .object-char { font-size: 0; }
@@ -615,3 +642,155 @@ input[type="search"] {
 .sheet:focus { outline: none; }
 
 .font-picker { width: 11em; }
+
+/* Text keeps its spaces, tabs and line breaks as typed, as Writer shows them. */
+.surface .block, .surface li, .surface td, .surface th, .surface figcaption { white-space: pre-wrap; tab-size: 1.25cm; }
+
+/* View › Formatting Marks: each mark drawn over its character, which keeps its width; nothing of it prints. */
+.show-marks .fm { position: relative; }
+.show-marks .fm-space::after { content: "·"; position: absolute; left: 0; right: 0; text-align: center; color: #3c78d8; pointer-events: none; }
+.show-marks .fm-tab::after { content: "→"; position: absolute; left: 0; color: #3c78d8; pointer-events: none; }
+.show-marks .fm-break::before { content: "↵"; position: absolute; color: #3c78d8; pointer-events: none; }
+.show-marks .fm-nbsp, .show-marks .fm-shy { background: rgba(127, 127, 127, 0.35); }
+.show-marks .surface p.block::after, .show-marks .surface .block.heading::after, .show-marks .surface li::after,
+.show-marks .surface blockquote.block::after, .show-marks .surface pre.block::after { content: "¶"; color: #3c78d8; font-weight: 400; font-style: normal; }
+.show-marks .surface td::after, .show-marks .surface th::after { content: "¤"; color: #3c78d8; font-weight: 400; }
+.show-marks .surface .column-break::before { content: "column break"; display: block; font: 9px system-ui, sans-serif; color: #3c78d8; border-top: 1px dashed #3c78d8; }
+
+/* A column break starts the block in the next column. */
+.surface .column-break { break-before: column; -webkit-column-break-before: always; }
+
+/* View › Field Shadings off, and Field Names: the name in place of the value. */
+.no-field-shadings .object-ref span, .no-field-shadings .object-seq span, .no-field-shadings .object-field span, .no-field-shadings .merge-field { background: none; }
+.field-names .object[data-field-name] > span:last-child { display: none; }
+.field-names .object[data-field-name]::after { content: attr(data-field-name); background: rgba(127, 127, 127, 0.22); border-radius: 2px; padding: 0 2px; font: 0.85em system-ui, sans-serif; }
+.no-field-shadings.field-names .object[data-field-name]::after { background: none; }
+
+/* A paragraph a hidden paragraph field hides: gone from print, shown with a dashed edge under View › Field Hidden Paragraphs. */
+.surface .field-hidden { display: none; }
+.show-hidden-paragraphs .surface .field-hidden { display: revert; outline: 1px dashed #999; outline-offset: 2px; }
+/* An input field still empty shows its hint, greyed; a placeholder shows its prompt in angle brackets. */
+.surface .field-empty, .surface .field-placeholder { color: #777; font-style: italic; }
+
+/* View › Spotlight: each paragraph style and character style tinted its own hue, and text formatted by hand marked. */
+.spot-paragraph .surface .block[data-style] { box-shadow: inset 4px 0 hsl(var(--spot, 210) 65% 50%); background-color: hsl(var(--spot, 210) 65% 50% / 0.08); }
+.spot-char .surface .char-style { background-color: hsl(var(--spot, 30) 70% 50% / 0.25); outline: 1px dotted hsl(var(--spot, 30) 70% 35%); }
+.spot-direct .surface .direct-format { background-color: rgba(255, 170, 0, 0.32); }
+
+/* View › Images and Charts off: each keeps its place as an empty frame. */
+.hide-images .surface .block.image img, .hide-images .surface .chart-holder > *, .hide-images .text-drawing image, .hide-images .object-math svg { visibility: hidden; }
+.hide-images .surface .block.image, .hide-images .surface .chart-holder { outline: 1px solid #999; outline-offset: -1px; }
+
+/* View › Whitespace off: no gap and no margin between pages, a line where one ends. */
+.sheet.hide-whitespace { --mt: 6mm !important; --mb: 6mm !important; }
+.hide-whitespace .page-break { height: 0; margin-top: 6mm; margin-bottom: 6mm; box-shadow: none; border-top: 1px solid #999; background: none; }
+.hide-whitespace .page-break::after { top: -12px; }
+
+/* View › Web: the text across the window, without pages. */
+.sheet.web-view { --mt: 8mm !important; --mr: 8mm !important; --mb: 8mm !important; --ml: 8mm !important; width: auto; min-height: calc(100% - 24px); margin: 0 12px; box-shadow: none; }
+.web-view .page-break { display: none; }
+
+/* View › Scrollbars. */
+.scroll.no-hscroll { overflow-x: hidden; }
+.scroll.no-vscroll { scrollbar-width: none; }
+.scroll.no-vscroll::-webkit-scrollbar:vertical { width: 0; display: none; }
+.scroll.no-hscroll::-webkit-scrollbar:horizontal { height: 0; display: none; }
+
+/* Edit › Edit Mode off: the text cannot change, and says so. */
+.surface.read-only { caret-color: transparent; }
+.surface.read-only[contenteditable="true"] { caret-color: #111111; }
+
+/* A picture in the text chosen by a click, for Format › Image. */
+.surface figure.picked img { outline: 2px solid #3c78d8; outline-offset: 1px; }
+
+/* Format › Theme: each colour set as a row of swatches. */
+.theme-list { display: grid; gap: 6px; }
+.theme-row { align-items: center; gap: 6px; }
+.theme-swatch { display: inline-block; width: 16px; height: 14px; border: 1px solid rgba(0, 0, 0, 0.3); vertical-align: middle; }
+
+/* Format › Asian Phonetic Guide: the guide over its base text, or under it. */
+.surface ruby rt { font-size: 0.5em; line-height: 1; }
+.surface ruby.ruby-below { ruby-position: under; -webkit-ruby-position: after; }
+.surface ruby.ruby-align-left { ruby-align: start; }
+.surface ruby.ruby-align-right { ruby-align: end; }
+.surface ruby.ruby-align-distribute-letter { ruby-align: space-between; }
+.surface ruby.ruby-align-distribute-space { ruby-align: space-around; }
+.phonetic-rows { display: grid; gap: 4px; max-height: 260px; overflow: auto; margin-bottom: 8px; }
+.phonetic-row, .phonetic-head { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.phonetic-head { font-weight: 600; }
+
+/* Format › Watermark: a layer under the text and over the paper, a mark in the middle of each page. */
+.page-watermarks { position: absolute; left: var(--ml); top: var(--mt); width: 0; height: 0; overflow: visible; z-index: -1; pointer-events: none; }
+
+/* Form: each control fills its box; in design mode it is drawn but not used. */
+.text-drawing.control { cursor: default; user-select: text; -webkit-user-select: text; }
+.form-control { box-sizing: border-box; width: 100%; height: 100%; display: flex; align-items: center; gap: 4px; font: 12px system-ui, sans-serif; color: #000; overflow: hidden; }
+.form-control input[type="text"], .form-control input[type="number"], .form-control input[type="date"], .form-control input[type="time"], .form-control input[type="password"], .form-control input:not([type]), .form-control select, .form-control textarea { flex: 1; min-width: 0; height: 100%; box-sizing: border-box; font: inherit; }
+.form-control select[size] { height: 100%; }
+.form-control textarea { resize: none; }
+.form-control fieldset { box-sizing: border-box; width: 100%; height: 100%; margin: 0; border: 1px solid #808080; }
+.form-control input[type="range"] { width: 100%; }
+.form-control input[type="range"].vertical { writing-mode: vertical-lr; height: 100%; width: auto; }
+.form-spin { display: flex; flex-direction: column; height: 100%; }
+.form-spin button { flex: 1; padding: 0 2px; font-size: 8px; line-height: 1; }
+.form-image img { width: 100%; height: 100%; object-fit: contain; }
+.form-empty { margin: auto; color: #808080; }
+.form-table { align-items: stretch; overflow: auto; background: #fff; border: 1px solid #808080; }
+.form-table table { border-collapse: collapse; font-size: 11px; }
+.form-table th, .form-table td { border: 1px solid #ccc; padding: 1px 4px; }
+.form-navigation { background: #f2f2f2; border: 1px solid #c0c0c0; padding: 0 4px; }
+.form-navigation span { flex: 1; text-align: center; }
+.text-drawing.control .form-control [disabled] { pointer-events: none; }
+.form-tree, .form-tree ul { list-style: none; padding-left: 12px; }
+.form-push { width: 100%; height: 100%; padding: 0 6px; font: inherit; overflow: hidden; }
+.form-push img { width: 100%; height: 100%; object-fit: contain; }
+.form-data { border-collapse: collapse; font-size: 12px; }
+.form-data th, .form-data td { border: 1px solid var(--border, #ccc); padding: 2px 6px; text-align: left; }
+
+/* Form > Content Controls: a shaded box round what is to be filled in, its placeholder greyed. */
+.content-control { background: rgba(128, 128, 128, 0.12); border-bottom: 1px dotted #808080; cursor: pointer; padding: 0 1px; }
+.content-control.placeholder { color: #808080; }
+.content-picture img { vertical-align: bottom; }
+@media print { .content-control { background: none; border: none; } .content-control.placeholder { color: inherit; } }
+
+/* View > Navigator: the document's parts by kind, each kind folded but the headings. */
+.nav-group summary { cursor: pointer; padding: 4px 6px; font-weight: 600; }
+.nav-group .nav-count { color: var(--muted, #777); font-weight: normal; margin-left: 4px; }
+.nav-group .deck-list { margin: 2px 0 6px; }
+.direct-cursor, .direct-cursor + * { cursor: text; }
+/* Tools > Line Numbering: the numbers' layer over the text area; each number sits outside it. */
+.screen-line-numbers { position: absolute; left: var(--ml); right: var(--mr); top: var(--mt); height: 0; pointer-events: none; z-index: 1; font-size: 12px; }
+/* Tools > Accessibility Check: each issue with its buttons under it. */
+.a11y-sum { margin: 6px 8px; color: var(--muted, #666); }
+.a11y-list { list-style: none; margin: 2px 0 6px; padding: 0 6px; }
+.a11y-list li { padding: 5px 4px 5px 8px; border-left: 3px solid #d08700; margin-bottom: 4px; }
+.a11y-list li.a11y-error { border-left-color: #c62828; }
+.a11y-text { display: block; }
+.a11y-actions { display: flex; gap: 6px; margin-top: 3px; }
+.a11y-actions button { padding: 2px 8px; }
+/* Edit > Selection Mode > Block Area: the rectangle chosen. */
+.block-area { position: absolute; z-index: 3; pointer-events: none; background: color-mix(in srgb, var(--accent, #3a7bd5) 22%, transparent); border: 1px solid var(--accent, #3a7bd5); }
+.surface.block-mode { cursor: crosshair; }
+/* Overwrite shows a block caret where the engine draws one. */
+.surface.overwrite { caret-shape: block; }
+/* Block selection made with the keys shows its rectangle, not the run of text behind it; Adding selection shades the parts chosen before. */
+.surface.block-chosen ::selection { background: transparent; }
+.selection-parts { position: absolute; left: 0; top: 0; width: 0; height: 0; z-index: 3; pointer-events: none; }
+.selection-part { position: absolute; background: color-mix(in srgb, var(--accent, #3a7bd5) 30%, transparent); }
+/* Tools > Bibliography Database: the sources in a table that scrolls. */
+.bib-table { max-height: 320px; overflow: auto; border: 1px solid var(--border, #ccc); }
+.bib-table table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.bib-table th, .bib-table td { padding: 3px 6px; text-align: left; border-bottom: 1px solid var(--border, #e2e2e2); }
+/* Text Import: the first lines of a text file in the character set chosen. */
+.text-preview { max-height: 10em; overflow: auto; padding: 6px 8px; margin: 8px 0; border: 1px solid var(--border); border-radius: 4px; font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; }
+
+/* View › Writing Mode: the pages alone, the bars and panels back with Escape. */
+body.writing-mode > #menubar,
+body.writing-mode > .toolbars,
+body.writing-mode > #statusbar,
+body.writing-mode > .grt-tabs,
+body.writing-mode #outline-panel,
+body.writing-mode #properties,
+body.writing-mode .ruler,
+body.writing-mode .comment-margin { display: none !important; }
+body.writing-mode .scroll.with-comments { padding-right: 0; }

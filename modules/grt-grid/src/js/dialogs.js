@@ -433,7 +433,7 @@ const NUMBER_FORMATS = [
 const FONTS = ['', 'Liberation Sans', 'Liberation Serif', 'Liberation Mono', 'DejaVu Sans', 'DejaVu Serif', 'DejaVu Sans Mono', 'Noto Sans', 'Noto Serif'];
 
 /** Format cells: numbers, font, alignment, borders and fill in one panel, with the active cell shown as it will look. */
-export async function formatCellsDialog(sheet) {
+export async function formatCellsDialog(sheet, tab = null) {
   const { row, col } = sheet.active;
   const look = sheet.styleAt(row, col);
   const value = sheet.sheet.valueAt(row, col) ?? 1234.5;
@@ -471,7 +471,13 @@ export async function formatCellsDialog(sheet) {
     <div class="row">
       <label class="inline"><input type="checkbox" data-field="fill"${look.bg ? ' checked' : ''}> Fill</label>
       <label>Fill colour<input type="color" data-field="bg" value="${look.bg ?? '#ffff00'}"></label>
-    </div>`), 'Apply');
+    </div>
+    <h3 class="form-heading">Protection</h3>
+    <div class="row">
+      <label class="inline"><input type="checkbox" data-field="locked"${look.unlocked ? '' : ' checked'}${sheet.sheet.protection ? ' disabled' : ''}> Protected</label>
+      <label class="inline"><input type="checkbox" data-field="hideFormula"${look.hideFormula ? ' checked' : ''}${sheet.sheet.protection ? ' disabled' : ''}> Hide formula</label>
+    </div>
+    <p class="hint">These count once the sheet is protected, with Tools › Protect Sheet.</p>`), 'Apply');
   const body = document.getElementById('panel-body');
   const sample = () => document.getElementById('format-sample');
   const read = () => {
@@ -481,6 +487,7 @@ export async function formatCellsDialog(sheet) {
       ...look, format: format || null, font: f.font || null, size: f.size || null, color: f.color === '#000000' ? null : f.color,
       bold: f.bold, italic: f.italic, underline: f.underline, strike: f.strike, align: f.align || null, valign: f.valign || null,
       indent: f.indent || 0, rotate: f.rotate || 0, wrap: f.wrap, bg: f.fill ? f.bg : null,
+      unlocked: !f.locked || null, hideFormula: f.hideFormula || null,
     };
   };
   // Live preview while the panel is open; the change itself waits for Apply.
@@ -495,6 +502,8 @@ export async function formatCellsDialog(sheet) {
   body.addEventListener('input', preview);
   body.addEventListener('change', preview);
   preview();
+  // Format › Character and Paragraph open the dialog at their tab.
+  if (tab) [...body.querySelectorAll('.grt-tabs [role="tab"]')].find((t) => t.textContent.trim() === tab)?.click();
   const confirmed = await answer;
   body.removeEventListener('input', preview);
   body.removeEventListener('change', preview);
@@ -523,6 +532,15 @@ export async function stylesDialog(sheet) {
   if (choice === 'apply') sheet.applyStyle(f.style);
   if (choice === 'update') sheet.updateStyle(f.style);
   if (choice === 'new' && f.name.trim()) sheet.newStyle(f.name.trim());
+}
+
+/** A new named style with the active cell's look, applied to the selection. */
+export async function newStyleDialog(sheet) {
+  const confirmed = await showPanel('New Style from Selection', `
+    <label>Name<input data-field="name" placeholder="Total"></label>
+    <p class="hint">The style takes the active cell's look and is applied to the cells selected.</p>`, 'OK');
+  const name = confirmed ? String(readFields().name ?? '').trim() : '';
+  return name ? sheet.newStyle(name) : null;
 }
 
 const CHART_KINDS = [['column', 'Column'], ['bar', 'Bar'], ['line', 'Line'], ['area', 'Area'], ['pie', 'Pie'], ['doughnut', 'Doughnut'], ['scatter', 'Points (XY)'], ['combo', 'Columns and lines']];
@@ -654,7 +672,14 @@ export async function pivotDialog(sheet, existing = null) {
   if (!confirmed) return null;
   const pivot = build();
   const where = readFields().where;
-  if (existing) return sheet.updatePivot(existing.id, pivot);
+  if (existing) {
+    const done = sheet.updatePivot(existing.id, pivot);
+    if (!done.covers) return done;
+    const choice = await showChoice('Pivot table', '<p>The table has grown over cells that are not empty. Write over them?</p>', [
+      { id: 'cancel', label: 'Cancel' }, { id: 'over', label: 'Write over them', primary: true },
+    ]);
+    return choice === 'over' ? sheet.updatePivot(existing.id, pivot, { over: true }) : null;
+  }
   if (where === 'here') {
     const corner = { row: area.top, col: area.right + 2 };
     if (sheet.pivotCovers(computePivot(pivot, source), corner)) {
@@ -837,4 +862,21 @@ export async function solverDialog(sheet, toast) {
     { id: 'restore', label: 'Restore Previous' }, { id: 'keep', label: 'Keep Result', primary: true },
   ]);
   if (answer === 'keep') sheet.keepValues(result.variables.map((cell, j) => ({ ...cell, value: result.x[j] })));
+}
+
+/** Groups or ungroups rows or columns: whole rows or columns go as they are, otherwise the person says which, as Calc asks. */
+export async function groupDialog(sheet, action, toast) {
+  const { top, bottom, left, right } = sheet.selection;
+  let axis = left === 0 && right >= 999 ? 'rows' : top === 0 && bottom >= 999 ? 'cols' : null;
+  if (!axis) {
+    const confirmed = await showPanel(action === 'group' ? 'Group' : 'Ungroup', `
+      <label class="inline"><input type="radio" name="group-axis" data-field="rows" checked> Rows</label>
+      <label class="inline"><input type="radio" name="group-axis" data-field="cols"> Columns</label>`, 'OK');
+    if (!confirmed) return;
+    axis = readFields().cols ? 'cols' : 'rows';
+  }
+  if (action === 'group') {
+    const why = sheet.group(axis);
+    if (why) toast(why);
+  } else if (!sheet.ungroup(axis)) toast('No group holds the selection');
 }

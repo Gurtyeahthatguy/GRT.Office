@@ -68,6 +68,9 @@ window.__TAURI__ = {
           rows.set(rowid, { ...payload.values });
           return rowid;
         }
+        case 'import_rows':
+          tables = [...tables, { name: payload.table, kind: 'table' }];
+          return payload.rows.length;
         case 'update_row':
           Object.assign(rows.get(payload.rowid) ?? {}, payload.values);
           return 1;

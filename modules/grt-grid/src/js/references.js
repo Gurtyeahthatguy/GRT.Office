@@ -64,8 +64,10 @@ export function key(row, col) {
 }
 
 export function parseKey(text) {
-  const [row, col] = String(text).split(',').map(Number);
-  return { row, col };
+  const s = String(text);
+  const comma = s.indexOf(',');
+  if (comma === -1) return { row: Number(s), col: NaN };
+  return { row: Number(s.slice(0, comma)), col: Number(s.slice(comma + 1)) };
 }
 
 /** `A1` from a row and a column, for display. */

@@ -35,6 +35,16 @@
   --rule: #332948;
 }
 
+:root[data-theme="contrast"] {
+  --mark: #0037c8;
+  --rule: #9a9a9a;
+}
+
+:root[data-theme="solarized"] {
+  --mark: #5c4b00;
+  --rule: #0b4250;
+}
+
 body {
   display: flex;
   flex-direction: column;
@@ -80,8 +90,8 @@ button {
 }
 
 button:hover { background: var(--bg-sunken); }
-button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.active { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 
 input[type="search"], input[type="text"], input[type="date"], input[type="time"],
 textarea, select, input:not([type]) {
@@ -225,7 +235,7 @@ main {
   flex: 1;
   padding: 14px 40px 200px;
   max-width: 760px;
-  width: 100%;
+  width: calc(100% - 24px);
   margin: 0 auto;
   outline: none;
   user-select: text;
@@ -233,6 +243,11 @@ main {
   font-size: 15px;
   line-height: 1.6;
   min-height: 300px;
+  /* A faint outline shows where the writing goes. */
+  box-sizing: border-box;
+  margin-block: 14px 24px;
+  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  border-radius: 6px;
 }
 
 .surface .block { margin: 0 0 0.6em; }
@@ -479,7 +494,7 @@ main {
 .surface pre.raw { border-left: 3px solid var(--border); opacity: 0.85; }
 .callout-body { flex: 1; min-width: 0; }
 .callout-title { font-weight: 600; margin-bottom: 2px; user-select: none; }
-.note-comment { color: var(--text-dim); opacity: 0.7; }
+.note-comment { color: var(--text-dim); }
 
 /* A printed note: dark ink on white, whatever the theme on screen. */
 .notes-print { color: #111111; --text: #111111; --text-dim: #555555; --bg-sunken: #f2f2f2; --border: #cccccc; --accent: #1f6feb; }
@@ -506,7 +521,7 @@ main {
 .base-head h2 { margin: 0; font-size: 18px; }
 .base-tabs { display: flex; gap: 4px; }
 .base-tab { padding: 3px 10px; border: 1px solid var(--border); border-radius: 12px; background: none; color: inherit; cursor: pointer; }
-.base-tab.current { background: var(--accent); border-color: var(--accent); color: #fff; }
+.base-tab.current { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 .base-table { border-collapse: collapse; width: 100%; font-size: 13px; }
 .base-table th, .base-table td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
 .base-table tbody tr { cursor: pointer; }
@@ -520,6 +535,19 @@ main {
 .block.embed.transclusion > * { margin-left: 0; }
 .embed-head { font-size: 12px; color: var(--text-dim); cursor: pointer; margin-bottom: 4px; }
 .embed-head::before { content: "↳ "; }
+.embed-shown.broken .embed-head, .embed-shown.loading .embed-head { margin-bottom: 0; font-style: italic; }
+.embed-shown.broken .embed-head:not([data-action]) { cursor: default; }
+.embed-preview { margin: 4px 0 2px; padding: 6px 12px 8px; border-left: 3px solid var(--accent); border-radius: 4px; background: color-mix(in srgb, var(--accent) 5%, transparent); white-space: normal; font-size: 1rem; }
+.embed-preview.broken, .embed-preview.loading { border-left-style: dashed; border-left-color: var(--border); background: none; }
+.embed-more { font-size: 12px; color: var(--text-dim); }
+
+/* Block references: the id that ends a block, a link to a block that is gone, the block a link reached. */
+.block-id { color: var(--text-dim); font-size: 0.85em; }
+.note-link.broken { color: var(--danger); border-bottom-style: dashed; }
+.block-reached { animation: block-reached 1.6s ease-out; }
+@keyframes block-reached { from { background: color-mix(in srgb, var(--accent) 22%, transparent); } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .block-reached { animation: none; outline: 2px solid color-mix(in srgb, var(--accent) 40%, transparent); } }
+.backlink-blocks { color: var(--text-dim); font-size: 11px; }
 
 .mentions-heading { font-size: 11px; font-weight: 600; color: var(--text-dim); margin: 10px 6px 4px; text-transform: uppercase; letter-spacing: 0.04em; }
 .mention { display: grid; grid-template-columns: 1fr auto; gap: 2px 6px; align-items: center; margin-bottom: 4px; }
@@ -546,3 +574,14 @@ main {
 .surface .drawing-page .text-drawing { position: absolute; display: block; transform-origin: center; }
 .surface .drawing-page .text-drawing svg { position: absolute; left: 0; top: 0; }
 .surface .drawing-page .drawing-text { position: absolute; inset: 0; display: flex; flex-direction: column; padding: 4px 6px; box-sizing: border-box; overflow: hidden; font-size: 14.67px; line-height: 1.3; color: #000; white-space: pre-wrap; }
+
+/* Writing mode: the note's text alone, the bars and panels back with Escape. */
+body.writing-mode > .toolbar,
+body.writing-mode > .statusbar,
+body.writing-mode > .grt-tabs,
+body.writing-mode .sidebar,
+body.writing-mode .note-head,
+body.writing-mode .results { display: none !important; }
+body.writing-mode main { grid-template-columns: minmax(0, 1fr); }
+/* The text takes all its height, so the space kept below it for the line in the middle is not lost behind it. */
+body.writing-mode .surface { flex: 0 0 auto; margin-block: 0; border-color: transparent; }

@@ -147,6 +147,12 @@ function colorOf(styleName, styles) {
 export function writeCanvas(document) {
   const losses = new Losses();
   const styles = document.styles ?? {};
+  const pages = document.pages ?? [];
+  losses.add('Pages after the first, which a canvas does not have', pages.length - 1);
+  losses.add('Drawings, tables and pictures, which a canvas does not have', (pages[0]?.objects ?? []).length);
+  losses.add('Comments', (pages[0]?.comments ?? []).length);
+  losses.add('Links on nodes', (document.nodes ?? []).filter((n) => n.link).length);
+  losses.add('Data of nodes and connectors, test mode and durations among it', [...(document.nodes ?? []), ...(document.edges ?? [])].filter((x) => Object.keys(x.data ?? {}).length).length);
   const nodes = (document.nodes ?? []).map((node) => {
     const original = node.canvas;
     let card = original ? { ...original } : { id: node.id, type: node.container ? 'group' : 'text' };
@@ -167,7 +173,7 @@ export function writeCanvas(document) {
     number('height', node.collapsed ? node.expandedSize?.h ?? node.h : node.h);
     const color = colorOf(node.style, styles);
     if (!(original && original.color === color) && !(color === undefined && !('color' in card))) set('color', color);
-    if (!original && !node.container && node.shape !== 'rounded' && node.shape !== 'rect') losses.add('Shapes, which canvas cards do not have');
+    if (!original && !node.container && !['rounded', 'round-rectangle', 'rect', 'rectangle'].includes(node.shape)) losses.add('Shapes, which canvas cards do not have');
     return card;
   });
   const edges = (document.edges ?? []).map((edge) => {

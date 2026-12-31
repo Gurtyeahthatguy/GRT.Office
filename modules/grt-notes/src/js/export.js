@@ -7,6 +7,8 @@ const escapeMarkdown = (text) => String(text ?? '').replace(/([\\`*_[\]])/g, '\\
 
 function runsToMarkdown(runs, lost) {
   return (runs ?? []).map((run) => {
+    if (run.object?.type === 'math') return run.object.display ? `$$${run.object.tex ?? ''}$$` : `$${run.object.tex ?? ''}$`;
+    if (run.object) { lost.add('objects inside the text'); return ''; }
     let text = escapeMarkdown(run.text);
     if (run.italic) text = `*${text}*`;
     if (run.bold) text = `**${text}**`;
@@ -17,6 +19,8 @@ function runsToMarkdown(runs, lost) {
     return text;
   }).join('');
 }
+
+const quoted = (text) => text.split('\n').map((line) => (line ? `> ${line}` : '>')).join('\n');
 
 /**
  * One note as Markdown.
@@ -36,7 +40,19 @@ export function noteToMarkdown(note) {
         break;
 
       case 'quote':
-        lines.push(`> ${runsToMarkdown(block.runs, lost)}`, '');
+        lines.push(quoted(runsToMarkdown(block.runs, lost)), '');
+        break;
+
+      case 'table': {
+        const cell = (c) => runsToMarkdown(c.runs, lost).replace(/\|/g, '\\|').replace(/\n/g, '<br>');
+        if (block.rows.some((row) => row.cells.some((c) => c.covered))) lost.add('merged cells');
+        const [head, ...rest] = block.rows.map((row) => `| ${row.cells.map(cell).join(' | ')} |`);
+        lines.push(head, `|${' --- |'.repeat(block.rows[0].cells.length)}`, ...rest, '');
+        break;
+      }
+
+      case 'raw':
+        lines.push(runsText(block.runs), '');
         break;
 
       case 'code':
@@ -58,7 +74,7 @@ export function noteToMarkdown(note) {
       case 'callout':
         // A blockquote with the tone named.
         lost.add('callout styling, which becomes a quotation');
-        lines.push(`> **${(block.tone ?? 'note').toUpperCase()}**`, `> ${runsToMarkdown(block.runs, lost)}`, '');
+        lines.push(`> **${(block.tone ?? 'note').toUpperCase()}**`, quoted(runsToMarkdown(block.runs, lost)), '');
         break;
 
       case 'embed':

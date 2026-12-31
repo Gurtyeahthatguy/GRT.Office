@@ -31,6 +31,11 @@ impl Guard {
         }
     }
 
+    /// Whether unsaved work holds the window.
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
     /// The page received the last request.
     pub fn answer(&mut self) {
         self.answered = true;

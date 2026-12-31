@@ -8,7 +8,9 @@ Part of [GRT Suite](../../README.md). Design document:
 ## What it does
 
 - A grid of cells with values and formulas, recalculated as you type
-- **72 functions**: maths, statistics, logic, text, dates, lookup
+- Every function of LibreOffice Calc, except the ones that reach the network
+- Charts, pivot tables, sorting, filters, slicers, conditional formatting,
+  validation, goal seek, scenarios and the solver
 - Several sheets, with references between them (`Data!A1`)
 - Named cell styles, number and date formats
 - Insert and delete rows and columns, with every formula rewritten
@@ -52,9 +54,9 @@ ordering and are marked `#REF!` while the rest of the sheet keeps working.
 A range is recorded **as a range**, not as one edge per cell: `SUM(A1:A1000)` is
 one entry, not a thousand.
 
-**A function library.** About seventy, not Excel's five hundred. §7 makes the
-argument: the long tail is used by almost nobody. Every function is pure, it
-receives evaluated values and returns one, cannot read the sheet, and has no
+**A function library.** §7 of the design document argued for about seventy
+functions; since then it has grown to all of Calc's, worked out to the same
+digits. Every function is pure, it receives evaluated values and returns one, cannot read the sheet, and has no
 effects, which is what makes the library testable in isolation.
 
 ## What it will not do
@@ -65,14 +67,7 @@ effects, which is what makes the library testable in isolation.
   nothing in the binary to exploit.
 - **No network functions.** Excel's `WEBSERVICE` has no equivalent here. A test
   asserts that no function name contains `WEB`, `HTTP`, `URL` or `FETCH`.
-- **No parity with Excel**, no pivot tables, no solver, no real-time
-  collaboration.
-
-## Not yet
-
-Charts, conditional formatting, sorting and filters are in §11 and are not
-built. Steps 1 to 12 and 16 are, which is
-past the milestone the document names, "a working spreadsheet".
+- **No real-time collaboration**, which would need the network.
 
 ## Building
 
@@ -88,7 +83,7 @@ npm run build
 npm test
 ```
 
-256 tests. The ones worth knowing about:
+The ones worth knowing about:
 
 - **`graph.test.js` is the important one**, and §12 says so. Several of its
   tests count evaluations rather than checking answers: "the right result" and

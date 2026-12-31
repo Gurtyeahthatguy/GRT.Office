@@ -1,6 +1,10 @@
 /** The only bridge between the interface and the filesystem. */
 
 import { drawable, NOT_DRAWN } from './core/images.js';
+import { writeOver, overwriteHeader } from './core/disk-changed.js';
+import { PICTURE_EXTENSIONS } from './core/images/picture-file.js';
+import { PICTURE_EXPORTS } from './core/images/picture-export.js';
+import { readMetafile, metafileKind } from './core/images/metafile-read.js';
 
 const { invoke } = window.__TAURI__.core;
 
@@ -10,7 +14,8 @@ export const FILTERS = {
   pdf: [{ name: 'PDF document', extensions: ['pdf'] }],
   svg: [{ name: 'SVG image', extensions: ['svg'] }],
   png: [{ name: 'PNG image', extensions: ['png'] }],
-  image: [{ name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+  image: [{ name: 'Image', extensions: PICTURE_EXTENSIONS }],
+  media: [{ name: 'Sound or film', extensions: ['mp3', 'wav', 'ogg', 'oga', 'flac', 'm4a', 'aac', 'opus', 'mp4', 'm4v', 'webm', 'ogv', 'mkv', 'mov', 'avi', 'mpg', 'mpeg', 'wmv'] }],
   certificate: [{ name: 'Certificate', extensions: ['pem', 'crt', 'cer', 'der'] }],
   pptx: [{ name: 'PowerPoint presentation', extensions: ['pptx'] }],
   ppt: [{ name: 'PowerPoint 97-2003 presentation', extensions: ['ppt'] }],
@@ -21,14 +26,18 @@ export const FILTERS = {
   otp: [{ name: 'OpenDocument presentation template', extensions: ['otp'] }],
   potx: [{ name: 'PowerPoint template', extensions: ['potx'] }],
   presentations: [
-    { name: 'Presentations', extensions: ['grt', 'odp', 'fodp', 'pptx', 'otp', 'potx', 'potm', 'ppt', 'pps', 'pot', 'dps', 'dpt'] },
+    { name: 'Presentations', extensions: ['grt', 'odp', 'fodp', 'pptx', 'otp', 'potx', 'potm', 'ppt', 'pps', 'pot', 'dps', 'dpt', 'sxi', 'sti', 'sxd', 'std'] },
     { name: 'GRT document', extensions: ['grt'] },
     { name: 'OpenDocument presentation', extensions: ['odp', 'fodp'] },
     { name: 'PowerPoint presentation', extensions: ['pptx', 'ppt', 'pps'] },
     { name: 'Templates', extensions: ['otp', 'potx', 'potm', 'pot', 'dpt'] },
+    { name: 'Older formats', extensions: ['sxi', 'sti', 'sxd', 'std'] },
   ],
   font: [{ name: 'Font', extensions: ['ttf', 'otf', 'woff', 'woff2'] }],
 };
+
+// A filter for each picture format a slide is exported as.
+for (const [extension, name] of Object.entries(PICTURE_EXPORTS)) FILTERS[extension] ??= [{ name: `${name} image`, extensions: [extension] }];
 
 function toPath(result) {
   if (!result) return null;
@@ -72,19 +81,19 @@ export async function clearStaged() {
 }
 
 export async function writeDocument(path, parts, password = null) {
-  return invoke('write_grt', { path, parts, password });
+  return writeOver(path, (overwrite) => invoke('write_grt', { path, parts, password, overwrite }));
 }
 
 export async function writeText(path, text) {
-  await invoke('write_file_atomic', new TextEncoder().encode(text), {
-    headers: { 'x-grt-path': encodeURIComponent(path) },
-  });
+  await writeOver(path, (overwrite) => invoke('write_file_atomic', new TextEncoder().encode(text), {
+    headers: { 'x-grt-path': encodeURIComponent(path), ...overwriteHeader(overwrite) },
+  }));
 }
 
 export async function writeBytes(path, bytes) {
-  await invoke('write_file_atomic', bytes, {
-    headers: { 'x-grt-path': encodeURIComponent(path) },
-  });
+  await writeOver(path, (overwrite) => invoke('write_file_atomic', bytes, {
+    headers: { 'x-grt-path': encodeURIComponent(path), ...overwriteHeader(overwrite) },
+  }));
 }
 
 export async function readFileBytes(path) {
@@ -136,6 +145,14 @@ export function mediaTypeFor(name) {
     png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
     gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
   }[extension] ?? 'application/octet-stream';
+}
+
+/** A picture's URL for showing: a Windows metafile is kept as it came and shown as GRT draws it. */
+export async function pictureUrl(bytes, name) {
+  if (metafileKind(bytes)) {
+    try { return toDataUrl(new TextEncoder().encode((await readMetafile(bytes)).svg), 'picture.svg'); } catch { return NOT_DRAWN; }
+  }
+  return toDataUrl(bytes, name);
 }
 
 /** Bytes to a data URL, for inlining an image into the exported HTML. */

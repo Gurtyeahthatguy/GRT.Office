@@ -1,7 +1,7 @@
 /** A note is a document with a title and tags. */
 
 import {
-  DocumentModel, makeBlock, registerBlockKinds, runsText,
+  DocumentModel, makeBlock, registerBlockKinds, runsText, itemsOf,
 } from './core/editor/model.js';
 import { readObsidianNote, writeObsidianNote, settleSignatures } from './core/formats/obsidian.js';
 
@@ -70,8 +70,9 @@ export class NoteDocument extends DocumentModel {
   setTags(tags) {
     this.tags = normaliseTags(tags);
     if (this.markdown) {
-      const existing = this.properties.find((p) => p.key === 'tags');
-      if (existing) existing.value = [...this.tags];
+      const existing = this.properties.find((p) => p.key === 'tags') ?? this.properties.find((p) => p.key === 'tag');
+      // `tags: project` is one word of text: with more it becomes a list.
+      if (existing) Object.assign(existing, { type: 'list', value: [...this.tags] });
       else if (this.tags.length > 0) this.properties.push({ key: 'tags', type: 'list', value: [...this.tags] });
     }
     this.dirty = true;
@@ -84,12 +85,15 @@ export class NoteDocument extends DocumentModel {
     for (const block of this.blocks) {
       if (block.kind === 'list') {
         for (const item of block.items ?? []) pieces.push(runsText(item.runs));
+      } else if (block.kind === 'table') {
+        for (const row of block.rows ?? []) pieces.push(row.cells.map((cell) => runsText(cell.runs ?? [])).filter(Boolean).join('\t'));
       } else if (block.kind === 'image') {
         if (block.caption?.length) pieces.push(runsText(block.caption));
       } else if (block.kind === 'raw') {
         pieces.push(runsText(block.runs ?? []));
       } else if (block.kind === 'embed') {
-        if (block.target) pieces.push(String(block.target));
+        // A note shown inside this one is kept as its link, so backlinks and the graph count it.
+        if (block.target) pieces.push(block.wiki ? `![[${block.target}]]` : String(block.target));
       } else if (block.kind === 'code' && block.language === 'grt-drawing') {
         // A drawing is searched by the words in its shapes, not by how it is kept.
         try { for (const o of JSON.parse(runsText(block.runs ?? [])).objects ?? []) if (o.text) pieces.push(String(o.text)); } catch { /* not readable */ }
@@ -137,15 +141,21 @@ export function makeEmbed(target = '') {
 }
 
 /** The container parts for a note. */
+/** What every .grt says about itself: docs/grt-format.md. */
+const MANIFEST = { kind: 'notes', format_version: 1, parts: [{ path: 'content/main.json', media_type: 'application/json' }], links: [] };
+
 export function toParts(note) {
-  return { 'content/main.json': `${JSON.stringify(note.toJSON(), null, 2)}\n` };
+  return {
+    'manifest.json': `${JSON.stringify(MANIFEST, null, 2)}\n`,
+    'content/main.json': `${JSON.stringify(note.toJSON(), null, 2)}\n`,
+  };
 }
 
 /** A note from an Obsidian Markdown file, its title the file's name. */
 export function fromMarkdown(text, title) {
   const read = readObsidianNote(text);
   const tagProperty = read.properties.find((p) => p.key === 'tags' || p.key === 'tag');
-  const tags = tagProperty ? [].concat(tagProperty.value ?? []).map(String) : [];
+  const tags = !tagProperty ? [] : tagProperty.type === 'list' ? (tagProperty.value ?? []).map(String) : parseTagInput(tagProperty.value);
   const note = new NoteDocument({ blocks: read.blocks, properties: read.properties, markdown: read.markdown, title, tags });
   settleSignatures(note.blocks);
   note.dirty = false;

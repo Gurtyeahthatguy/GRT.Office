@@ -73,12 +73,12 @@ describe('a picture inserted into a document', () => {
   });
 
   it('takes the file names out of an SVG', () => {
-    const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" sodipodi:docname="/home/me/plan.svg" inkscape:export-filename="/home/me/out.png"><!-- by me --><metadata><rdf:RDF>Jacopo</rdf:RDF></metadata><rect width="1" height="1"/></svg>');
+    const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" sodipodi:docname="/home/me/plan.svg" inkscape:export-filename="/home/me/out.png"><!-- by me --><metadata><rdf:RDF>Mario</rdf:RDF></metadata><rect width="1" height="1"/></svg>');
     expect(new TextDecoder().decode(stripMetadata(svg))).toBe('<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>');
   });
 
   it('gets a name that says nothing about the file it came from', async () => {
-    const name = await neutralName(bytesOf(PHOTOS.png), '/home/jacopo/Pictures/IMG_casa_mia.PNG');
+    const name = await neutralName(bytesOf(PHOTOS.png), '/home/mario/Pictures/IMG_casa_mia.PNG');
     expect(name).toMatch(/^resources\/picture-[0-9a-f]{12}\.png$/);
     expect(await neutralName(bytesOf(PHOTOS.png), 'other.png')).toBe(name);
   });

@@ -1,7 +1,7 @@
 /** Search everywhere: the words of the GRT documents in a folder the person chose, found from an index kept with the program's data. */
 
 import { showPanel } from './panel.js';
-import { copy } from './honest-links.js';
+import { writeClipboard } from './clipboard.js';
 
 const { invoke } = window.__TAURI__?.core ?? {};
 
@@ -169,7 +169,7 @@ export async function searchEverywhere({ kind, open, toast = () => {} }) {
     }
   };
 
-  at('list').onclick = (event) => {
+  at('list').onclick = async (event) => {
     const row = event.target.closest('.everywhere-hit');
     if (!row) return;
     if (row.dataset.kind === kind) {
@@ -179,7 +179,7 @@ export async function searchEverywhere({ kind, open, toast = () => {} }) {
     }
     // GRT programs do not start one another: the path is copied for the program that opens it.
     const program = PROGRAMS[row.dataset.kind] ?? 'its program';
-    at('state').textContent = copy(row.dataset.path) ? `Path copied: open it with ${program}.` : `Open it with ${program}: ${row.dataset.path}`;
+    at('state').textContent = await writeClipboard(row.dataset.path) ? `Path copied: open it with ${program}.` : `Open it with ${program}: ${row.dataset.path}`;
   };
 
   drawFolder();

@@ -3,6 +3,7 @@
 import { NS, kids, kid, attr, tag } from '../xml.js';
 import { fromOpenFormula, toOpenFormula } from './formulas.js';
 import { odfArea, parseSheetRange, splitOutsideQuotes } from './sheet-print.js';
+import { fieldValues, keeps, itemText, itemName } from './pivot-items.js';
 
 const FUNCTIONS_FROM = { sum: 'sum', count: 'count', average: 'average', max: 'max', min: 'min', product: 'product', countnums: 'countNums', stdev: 'stdev', stdevp: 'stdevp', var: 'var', varp: 'varp' };
 const FUNCTIONS_TO = Object.fromEntries(Object.entries(FUNCTIONS_FROM).map(([a, b]) => [b, a]));
@@ -12,7 +13,7 @@ const MAX_PIVOTS = 100;
 
 /** A range address as Grid writes a reference: `Data!$A$1:$E$6`. */
 function rangeFrom(address) {
-  const first = String(address ?? '').trim().split(/\s+/)[0];
+  const first = splitOutsideQuotes(String(address ?? '').trim(), ' ')[0];
   const { formula } = fromOpenFormula(`of:=[${first}]`);
   if (!formula || formula.includes('#REF!')) return null;
   return formula.slice(1).replace(/(^|!|:)\$?([A-Z]{1,3})\$?(\d+)/g, '$1$$$2$$$3');
@@ -34,7 +35,7 @@ function targetFrom(address) {
 }
 
 /** The pivot tables of a spreadsheet, each put on the sheet its results are on. */
-export function readOdsPivots(body, sheets, losses) {
+export function readOdsPivots(body, sheets, losses, formatOf = () => null) {
   const holder = kid(body, NS.table, 'data-pilot-tables');
   if (!holder) return;
   for (const table of kids(holder, NS.table, 'data-pilot-table').slice(0, MAX_PIVOTS)) {
@@ -60,7 +61,12 @@ export function readOdsPivots(body, sheets, losses) {
       else if (orientation === 'data') pivot.values.push({ field: name, fn: FUNCTIONS_FROM[attr(field, NS.table, 'function')] ?? 'sum' });
       else if (orientation === 'page') {
         const selected = attr(field, NS.table, 'selected-page');
-        pivot.filters.push({ field: name, ...(selected ? { values: [selected] } : {}) });
+        // Several items shown are kept as the others hidden, which LibreOffice marks as not displayed.
+        const hidden = new Set(kids(kid(kid(field, NS.table, 'data-pilot-level'), NS.table, 'data-pilot-members'), NS.table, 'data-pilot-member')
+          .filter((m) => attr(m, NS.table, 'display') === 'false').map((m) => attr(m, NS.table, 'name') ?? ''));
+        const items = hidden.size && !selected ? fieldValues(sheets, pivot, name, formatOf) : null;
+        const shown = items ? [...new Set(items.filter((i) => !hidden.has(itemName(i.value, i.pattern)) && !hidden.has(itemText(i.value))).map((i) => itemText(i.value)))] : null;
+        pivot.filters.push({ field: name, ...(selected ? { values: [selected] } : shown?.length ? { values: shown } : {}) });
       }
       if (kid(kid(field, NS.table, 'data-pilot-level'), NS.table, 'data-pilot-subtotals')) subtotals = true;
       const groups = kid(field, NS.table, 'data-pilot-groups');
@@ -83,7 +89,7 @@ function rangeTo(ref) {
 }
 
 /** The data-pilot tables element for every pivot of the document, or null. */
-export function writeOdsPivots(sheets, losses) {
+export function writeOdsPivots(sheets, losses, formatOf = () => null) {
   const tables = [];
   let n = 0;
   for (const sheet of sheets ?? []) {
@@ -102,9 +108,15 @@ export function writeOdsPivots(sheets, losses) {
       const fields = [
         ...(pivot.rows ?? []).map((name) => tag('table:data-pilot-field', { 'table:source-field-name': name, 'table:orientation': 'row' }, subtotal(), groups(name))),
         ...(pivot.cols ?? []).map((name) => tag('table:data-pilot-field', { 'table:source-field-name': name, 'table:orientation': 'column' }, subtotal(), groups(name))),
-        ...(pivot.filters ?? []).map((f) => tag('table:data-pilot-field', {
-          'table:source-field-name': f.field, 'table:orientation': 'page', 'table:selected-page': f.values?.length === 1 ? f.values[0] : null,
-        }, subtotal(), groups(f.field))),
+        ...(pivot.filters ?? []).map((f) => {
+          const one = f.values?.length === 1 && !f.range;
+          // Several items, or a timeline's span, are kept as the other items not displayed, as LibreOffice keeps them.
+          const hidden = !one && (f.range || f.values?.length) && !pivot.groups?.[f.field]
+            ? (fieldValues(sheets, pivot, f.field, formatOf) ?? []).filter((i) => !keeps(f, i.value)).map((i) => itemName(i.value, i.pattern)) : [];
+          const level = subtotal();
+          if (hidden.length) level.children.push(tag('table:data-pilot-members', {}, [...new Set(hidden)].map((name) => tag('table:data-pilot-member', { 'table:name': name, 'table:display': 'false', 'table:show-details': 'true' }))));
+          return tag('table:data-pilot-field', { 'table:source-field-name': f.field, 'table:orientation': 'page', 'table:selected-page': one ? f.values[0] : null }, level, groups(f.field));
+        }),
         ...(pivot.values ?? []).filter((v) => !v.formula).map((v) => tag('table:data-pilot-field', {
           'table:source-field-name': v.field, 'table:orientation': 'data', 'table:function': FUNCTIONS_TO[v.fn] ?? 'sum',
         })),

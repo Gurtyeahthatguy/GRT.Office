@@ -2,8 +2,10 @@
 
 import { pivotData, readSource } from '../pivot.js';
 import { parse, transform, NODE } from '../parser/parser.js';
+import { ERRORS } from '../parser/tokenizer.js';
 import { evaluate, dependenciesOf, nameFormula, implicitValue } from './evaluate.js';
 import { DependencyGraph, nodeId, parseNodeId } from './graph.js';
+import { impliedFormat } from './implied.js';
 import { ERROR, Matrix, isMatrix } from './values.js';
 import {
   key, translate, shiftForStructuralChange, shiftRangeForStructuralChange, formatRef, formatRange, ROW_COUNT, COL_COUNT,
@@ -212,6 +214,17 @@ export class Engine {
 
     this.register(sheetId, row, col, normalised);
     return this.recalculateFrom([nodeId(sheetId, row, col)]);
+  }
+
+  /** The number format a cell's formula implies for its result, as Calc gives =TODAY() a date format; null for none. */
+  impliedFormat(sheetId, row, col, defaults = undefined) {
+    const ast = this.formulas.get(nodeId(sheetId, row, col))?.ast;
+    if (!ast) return null;
+    try {
+      return impliedFormat(ast, this.contextFor(sheetId, row, col), defaults);
+    } catch {
+      return null;
+    }
   }
 
   /** Takes what a cell holds and leaves its look and its comment, as Calc's Delete key does. */
@@ -446,6 +459,8 @@ export class Engine {
 
     const { axis, at, count } = change;
     const moved = new Map();
+    // The text a view keeps for a formula would no longer name the right cells.
+    for (const [cellKey, cell] of sheet.cells) if (cell.o) { const { o, ...rest } = cell; sheet.cells.set(cellKey, rest); }
 
     for (const [cellKey, cell] of sheet.cells) {
       const { row, col } = splitKey(cellKey);
@@ -466,7 +481,9 @@ export class Engine {
     }
 
     sheet.cells = moved;
+    if (count < 0) this.rebaseRules(sheet, change);
     sheet.shiftAxis(change);
+    for (const other of this.model.sheets) if (other !== sheet) other.shiftElsewhere(sheet.name, change);
 
     // Every formula in the document may refer to the cells that moved, so all
     // of them are rewritten.
@@ -481,22 +498,15 @@ export class Engine {
       }
     }
 
-    // Names and the ranges charts draw from follow the cells too, and a chart moves with its anchor.
-    for (const [name, text] of Object.entries(this.model.names ?? {})) {
-      this.model.names[name] = this.shiftFormula(text, sheetId, this.model.sheets[0]?.id, change);
-    }
-    for (const other of this.model.sheets) {
-      for (const pivot of other.pivots ?? []) pivot.source = this.shiftFormula(`=${pivot.source}`, sheetId, other.id, change).slice(1);
-    }
-    for (const chart of this.model.charts ?? []) {
-      const shift = (ref) => (ref ? this.shiftFormula(`=${ref}`, sheetId, chart.sheet, change).slice(1) : ref);
-      for (const series of chart.series ?? []) {
-        for (const field of ['values', 'categories', 'x', 'nameRef']) if (series[field]) series[field] = shift(series[field]);
-      }
-      if (chart.sheet === sheetId && chart.anchor) {
-        const index = axis === 'row' ? 'row' : 'col';
-        if (chart.anchor[index] >= at) chart.anchor[index] = Math.max(at, chart.anchor[index] + count);
-      }
+    // Names, rules and the ranges charts draw from follow the cells too, and charts and drawings move with their anchors.
+    this.changeKept((text, formulaSheetId) => this.shiftFormula(text, sheetId, formulaSheetId, change));
+    const index = axis === 'row' ? 'row' : 'col';
+    const place = (anchor) => { if (anchor?.[index] >= at) anchor[index] = Math.max(at, anchor[index] + count); };
+    for (const chart of this.model.charts ?? []) if (chart.sheet === sheetId) place(chart.anchor);
+    for (const drawing of this.model.drawings ?? []) {
+      if (drawing.sheet !== sheetId || drawing.anchor?.type !== 'cell') continue;
+      place(drawing.anchor);
+      place(drawing.anchor.end);
     }
 
     this.model.dirty = true;
@@ -504,9 +514,36 @@ export class Engine {
     return this.recalculateAll();
   }
 
+  /** A rule is written for the first cell of its area: when that cell goes, it is written again for the first one left. */
+  rebaseRules(sheet, { axis, at, count }) {
+    const first = axis === 'row' ? 'top' : 'left';
+    const last = axis === 'row' ? 'bottom' : 'right';
+    for (const rule of [...sheet.conditions, ...sheet.validations]) {
+      const { [first]: from, [last]: to } = rule.area;
+      if (from < at || from >= at - count || to < at - count) continue;
+      const by = at - count - from;
+      changeRule(rule, (text) => this.translateFormula(text, axis === 'row' ? by : 0, axis === 'row' ? 0 : by));
+    }
+  }
+
+  /** Passes every formula kept outside the cells through `change(text, sheetId)`: names, rules, scenarios, pivot tables, forms, charts and form controls. */
+  changeKept(change) {
+    const { model } = this;
+    for (const [name, text] of Object.entries(model.names ?? {})) model.names[name] = change(text, model.sheets[0]?.id);
+    for (const sheet of model.sheets) {
+      for (const rule of [...sheet.conditions, ...sheet.validations]) changeRule(rule, (text) => change(text, sheet.id));
+      for (const scenario of sheet.scenarios) for (const cell of Object.values(scenario.cells)) if (cell.f) cell.f = change(cell.f, sheet.id);
+      for (const holder of [...sheet.pivots, ...sheet.forms]) changeBare(holder, 'source', (text) => change(text, sheet.id));
+    }
+    for (const chart of model.charts ?? []) {
+      for (const series of chart.series ?? []) for (const field of ['values', 'categories', 'x', 'nameRef']) changeBare(series, field, (text) => change(text, chart.sheet));
+    }
+    for (const { control, sheet } of model.drawings ?? []) for (const field of ['link', 'source']) changeBare(control, field, (text) => change(text, sheet));
+  }
+
   /**
-   * Moves a block of cells, as cutting and pasting or inserting cells does: what pointed into the block
-   * follows it, what the moved formulas point at outside it stays.
+   * Moves a block of cells, as inserting and deleting cells do: what pointed into the block follows it, a range
+   * with one end in it grows or shrinks, and what the moved formulas point at outside it stays.
    */
   moveBlock(sheetId, area, rowDelta, colDelta) {
     const sheet = this.model.sheetById(sheetId);
@@ -522,10 +559,10 @@ export class Engine {
       sheet.cells.set(key(row + rowDelta, col + colDelta), cell);
     }
     const inside = (ref) => ref.row >= area.top && ref.row <= area.bottom && ref.col >= area.left && ref.col <= area.right;
-    const shift = (ref) => ({ ...ref, row: ref.row + rowDelta, col: ref.col + colDelta });
+    const shift = (ref) => (inside(ref) ? { ...ref, row: Math.min(ROW_COUNT - 1, ref.row + rowDelta), col: Math.min(COL_COUNT - 1, ref.col + colDelta) } : ref);
     this.rewriteReferences(sheetId, (node) => {
       if ((node.type === NODE.ref || node.type === NODE.spill) && inside(node.ref)) return { ...node, ref: shift(node.ref) };
-      if (node.type === NODE.range && !node.range.whole && inside(node.range.from) && inside(node.range.to)) {
+      if (node.type === NODE.range && spans(node.range, area, rowDelta !== 0)) {
         return { ...node, range: { ...node.range, from: shift(node.range.from), to: shift(node.range.to) } };
       }
       return node;
@@ -537,13 +574,20 @@ export class Engine {
     return this.recalculateAll();
   }
 
-  /** Turns every reference into a block of cells into #REF!, before those cells go. */
-  breakReferences(sheetId, area) {
+  /** Turns every reference into a block of cells into #REF!, before those cells go and others come up, or from the right, into their place. */
+  breakReferences(sheetId, area, upwards = true) {
+    const [axis, low, high] = upwards ? ['row', area.top, area.bottom] : ['col', area.left, area.right];
     const touches = (ref) => ref.row >= area.top && ref.row <= area.bottom && ref.col >= area.left && ref.col <= area.right;
     this.rewriteReferences(sheetId, (node) => {
       if ((node.type === NODE.ref || node.type === NODE.spill) && touches(node.ref)) return { type: NODE.error, value: ERROR.ref };
       if (node.type === NODE.range && !node.range.whole && touches(node.range.from) && touches(node.range.to)) {
         return { type: NODE.error, value: ERROR.ref };
+      }
+      // A range with one end in the block ends just before it, or starts just after it.
+      if (node.type === NODE.range && spans(node.range, area, upwards)) {
+        const { from, to } = node.range;
+        const trim = (ref, other) => (ref[axis] < low || ref[axis] > high ? ref : { ...ref, [axis]: other[axis] < ref[axis] ? low - 1 : high + 1 });
+        return { ...node, range: { ...node.range, from: trim(from, to), to: trim(to, from) } };
       }
       return node;
     });
@@ -551,6 +595,11 @@ export class Engine {
 
   /** Passes every reference to a sheet, in every formula of the document, through `change`. */
   rewriteReferences(sheetId, change) {
+    this.changeKept((text, formulaSheetId) => {
+      const { ast, error } = parse(text);
+      if (error || !ast) return text;
+      return `=${print(transform(ast, (node) => ((node.sheet ? this.sheetIdFor(node.sheet) : formulaSheetId) === sheetId ? change(node) : node)))}`;
+    });
     for (const other of this.model.sheets) {
       for (const [cellKey, cell] of [...other.cells]) {
         if (!cell.f) continue;
@@ -593,15 +642,7 @@ export class Engine {
         }
       }
     }
-    for (const [name, text] of Object.entries(this.model.names)) this.model.names[name] = rewrite(text);
-    // Chart series keep their ranges as text without the equals sign.
-    for (const chart of this.model.charts) {
-      for (const series of chart.series ?? []) {
-        for (const key of ['values', 'categories', 'nameRef']) {
-          if (typeof series[key] === 'string' && series[key].includes('!')) series[key] = rewrite(`=${series[key]}`).slice(1);
-        }
-      }
-    }
+    this.changeKept(rewrite);
   }
 
   /** Rewrites the references in one formula for a structural change. */
@@ -653,10 +694,11 @@ export function print(node) {
     case NODE.call: return `${node.name}(${node.args.map(print).join(',')})`;
     case NODE.missing: return '';
     case NODE.array:
-      return `{${node.value.map((row) => row.map((v) => (typeof v === 'string' && !v.startsWith('#') ? `"${v.replace(/"/g, '""')}"`
+      return `{${node.value.map((row) => row.map((v) => (typeof v === 'string' && !ERRORS.includes(v) ? `"${v.replace(/"/g, '""')}"`
         : typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : String(v))).join(',')).join(';')}}`;
-    case NODE.unary: return `${node.op}${print(node.operand)}`;
-    case NODE.percent: return `${print(node.operand)}%`;
+    // A sign and a % bind tighter than any operator between two values.
+    case NODE.unary: return `${node.op}${node.operand?.type === NODE.binary ? `(${print(node.operand)})` : print(node.operand)}`;
+    case NODE.percent: return `${[NODE.binary, NODE.unary].includes(node.operand?.type) ? `(${print(node.operand)})` : print(node.operand)}%`;
 
     case NODE.binary: {
       const left = needsBrackets(node.left, node) ? `(${print(node.left)})` : print(node.left);
@@ -681,12 +723,34 @@ function needsBrackets(child, parent, isRight = false) {
   const inner = PRECEDENCE[child.op] ?? 0;
   const outer = PRECEDENCE[parent.op] ?? 0;
   if (inner < outer) return true;
-  // Same precedence on the right of a non-associative operator: a-(b-c).
-  return inner === outer && isRight && ['-', '/', '^'].includes(parent.op);
+  // Same precedence on the right of a non-associative operator: a-(b-c), a=(b=c).
+  return inner === outer && isRight && (outer === 1 || ['-', '/', '^'].includes(parent.op));
 }
 
 function quoteSheet(name) {
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `'${name}'`;
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !/^[A-Za-z]{1,3}\d+$/.test(name) ? name : `'${name.replace(/'/g, "''")}'`;
+}
+
+/** Passes the formulas of a validity or conditional formatting rule through `change`; bounds that are plain values stay. */
+function changeRule(rule, change) {
+  for (const field of ['formula', 'source']) {
+    if (typeof rule[field] !== 'string' || !rule[field]) continue;
+    if (rule[field].startsWith('=')) rule[field] = change(rule[field]);
+    else changeBare(rule, field, change);
+  }
+  if (Array.isArray(rule.values)) rule.values = rule.values.map((v) => (typeof v === 'string' && v.startsWith('=') ? change(v) : v));
+}
+
+/** The same for a range kept as text without the equals sign. */
+function changeBare(holder, field, change) {
+  if (typeof holder?.[field] === 'string' && holder[field]) holder[field] = change(`=${holder[field]}`).slice(1);
+}
+
+/** Whether a range lies, across the way cells move, within the block that moves. */
+function spans({ from, to, whole }, area, rows) {
+  if (whole) return false;
+  const [low, high, first, last] = rows ? [from.col, to.col, area.left, area.right] : [from.row, to.row, area.top, area.bottom];
+  return Math.min(low, high) >= first && Math.max(low, high) <= last;
 }
 
 function splitKey(text) {

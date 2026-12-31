@@ -10,7 +10,7 @@
   <body>
     <header class="toolbar">
       <div class="group">
-        <button id="btn-open" title="Open a PDF (Ctrl+O)">Open</button>
+        <button id="btn-open" title="Open a PDF, or an EPUB, XPS or CBZ to read (Ctrl+O)">Open</button>
         <button id="btn-merge" class="needs-doc" title="Append another PDF">Append</button>
         <button id="btn-save" class="needs-doc" title="Save (Ctrl+S)">Save</button>
         <button id="btn-save-as" class="needs-doc" title="Save as (Ctrl+Shift+S)">Save as</button>
@@ -28,7 +28,7 @@
         <button id="btn-extract" title="Save the selected pages as a new file">Extract</button>
       </div>
 
-      <div class="group needs-doc">
+      <div class="group needs-doc book-too">
         <button id="btn-zoom-out" title="Zoom out (Ctrl+-)">&minus;</button>
         <span id="zoom-label">100%</span>
         <button id="btn-zoom-in" title="Zoom in (Ctrl++)">+</button>
@@ -73,11 +73,13 @@
     <main class="workspace">
       <aside id="thumbnails" class="thumbnails" aria-label="Page thumbnails"></aside>
       <section id="pages" class="pages" tabindex="0"></section>
+      <aside id="book-contents" class="book-contents hidden" aria-label="Contents of the book"></aside>
+      <section id="book" class="book hidden" tabindex="0" aria-label="The book, to read only"></section>
     </main>
 
     <div id="empty-state" class="empty-state">
       <h1>GRT Read</h1>
-      <p>Open a PDF, or drop one onto this window.</p>
+      <p>Open a PDF, or drop one onto this window. EPUB books, XPS documents and CBZ comics open to read.</p>
       <p class="muted small">
         Nothing leaves this machine. Saved files are rebuilt from scratch and
         their metadata is cleared.

@@ -1,11 +1,14 @@
 /** Model to DOM. */
 
 import { runsText, OBJECT } from './model.js';
-import { documentFields, referenceText, referenceBlock } from './fields.js';
+import { documentFields, referenceText, referenceBlock, runListsOf } from './fields.js';
+import { fieldText, FIELD_LABELS, hiddenByField } from './doc-fields.js';
+import { withTheme, themeAccents } from '../color-themes.js';
 import { chartSvg } from '../charts.js';
 import { mathSvg } from '../math.js';
 import { ownChartSpec } from '../formats/chart-object.js';
-import { anchorElements, placeDrawings, drawingHolder } from './drawings.js';
+import { anchorElements, placeDrawings, drawingHolder, flowChains } from './drawings.js';
+import { CONTENT_KINDS, contentShown } from './content-controls.js';
 
 /** What the objects of the document being drawn resolve to; set for the length of one draw. */
 let current = null;
@@ -67,6 +70,45 @@ function charCss(style, model) {
 
 let currentModel = null;
 let currentImages = null;
+// How form controls are drawn, live or in design mode, as the program says.
+let currentControl = null;
+/** Whether the draw shows spaces, tabs and breaks as View, Formatting Marks does. */
+let currentMarks = false;
+
+/** The characters Formatting Marks shows, each a class the stylesheet draws over it. */
+const MARK_CLASSES = { ' ': 'fm-space', '\t': 'fm-tab', '\n': 'fm-break', '\u00A0': 'fm-nbsp', '\u202F': 'fm-nbsp', '\u00AD': 'fm-shy', '\u2011': 'fm-nbsp' };
+const MARKED = /[ \t\n\u00A0\u202F\u00AD\u2011]/;
+
+/** A run's text with each marked character in a span of its own; the characters, and so the caret's offsets, stay the same. */
+function markedText(text) {
+  if (!MARKED.test(text)) return document.createTextNode(text);
+  const out = document.createDocumentFragment();
+  let from = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const kind = MARK_CLASSES[text[i]];
+    if (!kind) continue;
+    if (i > from) out.append(text.slice(from, i));
+    const span = document.createElement('span');
+    span.className = `fm ${kind}`;
+    span.textContent = text[i];
+    out.append(span);
+    from = i + 1;
+  }
+  if (from < text.length) out.append(text.slice(from));
+  return out;
+}
+
+/** What View, Field Names shows in place of a field's value. */
+function fieldName(object) {
+  switch (object.type) {
+    case 'field': return `${FIELD_LABELS[object.field] ?? object.field}${object.field === 'user' ? ` ${object.name}` : ''}`;
+    case 'ref': return `Reference ${object.target}`;
+    case 'seq': return `Number Range ${object.name}`;
+    case 'merge': return `Mail Merge ${object.name}`;
+    case 'cite': return `Bibliography Entry ${object.key ?? ''}`.trim();
+    default: return null;
+  }
+}
 
 export class Renderer {
   /**
@@ -74,15 +116,20 @@ export class Renderer {
    */
   constructor(surface) {
     this.surface = surface;
+    this.marks = false;
   }
 
   /** Rebuilds the whole document. */
-  draw(model, images = new Map(), { footnotesAtEnd = true } = {}) {
+  draw(source, images = new Map(), { footnotesAtEnd = true } = {}) {
+    // Titles and headings are drawn in the theme's colours; the model itself keeps its styles as they were.
+    const model = withTheme(source);
     // The sheet's own padding defines the text column; setting a width here
     // as well made the two disagree by a fraction of a millimetre.
     current = documentFields(model);
     currentModel = model;
     currentImages = images;
+    currentControl = this.control ?? null;
+    currentMarks = this.marks;
     try {
       // Blocks after a section mark flow in its columns, up to the next mark.
       const out = [];
@@ -96,9 +143,14 @@ export class Renderer {
         if (!anchored.has(at)) anchored.set(at, []);
         anchored.get(at).push(o);
       }
-      const drawingOptions = { objects: model.drawings ?? [], image: (o) => images.get(o.resource) ?? null };
+      // Form controls are drawn as the program says, live or in design mode.
+      const drawingOptions = { objects: model.drawings ?? [], image: (o) => images.get(o.resource) ?? null, ...(this.control ? { control: this.control } : {}) };
       for (const block of model.blocks) {
         const element = this.blockElement(block, model, images);
+        // A column break starts the block in the next column of its section.
+        if (block.breakBefore === 'column') element.classList.add('column-break');
+        // A paragraph a hidden paragraph field hides stays in the text; View › Field Hidden Paragraphs decides whether it shows.
+        if (hiddenByField([...runListsOf(block)].map((l) => l.runs), current?.context?.userFields)) element.classList.add('field-hidden');
         const marks = anchorElements([...(anchored.get(block.id) ?? [])].sort((a, b) => (a.z ?? 0) - (b.z ?? 0)), drawingOptions);
         if (marks.length) (flow ?? { append: (...e) => out.push(...e) }).append(...marks);
         if (block.kind === 'section') {
@@ -117,11 +169,12 @@ export class Renderer {
       }
       const notes = notesElement(footnotesAtEnd ? current : { ...current, footnotes: [] });
       this.surface.replaceChildren(...out, ...(notes ? [notes] : []));
-      if (model.drawings?.length) placeDrawings(this.surface, model);
+      if (model.drawings?.length) { placeDrawings(this.surface, model); flowChains(this.surface, model.drawings); }
     } finally {
       current = null;
       currentModel = null;
       currentImages = null;
+      currentMarks = false;
     }
   }
 
@@ -139,7 +192,8 @@ export class Renderer {
       if (source) {
         const image = document.createElement('img');
         image.src = source;
-        image.alt = '';
+        image.alt = block.alt ?? '';
+        if (block.description) image.title = block.description;
         image.style.width = `${block.w}px`;
         image.style.maxWidth = '100%';
         figure.append(image);
@@ -180,7 +234,11 @@ export class Renderer {
       const holder = document.createElement('div');
       holder.className = 'chart-holder';
       Object.assign(holder.style, { display: 'inline-block', width: `${block.w}px`, maxWidth: '100%' });
-      holder.innerHTML = chartSvg(ownChartSpec(block), { width: block.w, height: block.h, background: '#ffffff', text: '#222222' });
+      const spec = ownChartSpec(block);
+      // A series with no colour of its own takes the theme's accent.
+      const accents = themeAccents(model.theme);
+      if (accents) spec.series = (spec.series ?? []).map((s, i) => (s.color ? s : { ...s, color: accents[i % accents.length] }));
+      holder.innerHTML = chartSvg(spec, { width: block.w, height: block.h, background: '#ffffff', text: '#222222' });
       figure.append(holder);
       return figure;
     }
@@ -215,6 +273,8 @@ export class Renderer {
     const element = document.createElement(tag);
     element.className = `block ${block.kind}`;
     element.dataset.block = block.id;
+    // View › Spotlight colours each paragraph style its own way.
+    if (block.style) { element.dataset.style = block.style; element.style.setProperty('--spot', spotHue(block.style)); }
     element.style.textAlign = block.align ?? 'left';
     Object.assign(element.style, styleCss(withPara(style, block.para), model));
     // A heading's number is drawn before its text, not part of it.
@@ -263,6 +323,37 @@ function tableElement(block, model, style) {
   });
   if (head.childElementCount) table.append(head);
   table.append(body);
+  return table;
+}
+
+/** A table inside a cell, drawn as tables are; it is changed as a whole, so its cells are not typed in. */
+function nestedTableElement(object) {
+  const table = document.createElement('table');
+  table.className = `nested-table borders-${object.borders ?? 'all'}`;
+  const total = object.widths.reduce((a, b) => a + b, 0) || 1;
+  const columns = document.createElement('colgroup');
+  for (const width of object.widths) {
+    const col = document.createElement('col');
+    col.style.width = `${(width / total) * 100}%`;
+    columns.append(col);
+  }
+  const body = document.createElement('tbody');
+  for (const row of object.rows) {
+    const tr = document.createElement('tr');
+    for (const cell of row.cells) {
+      if (cell.covered) continue;
+      const td = document.createElement(row.header ? 'th' : 'td');
+      if (cell.colspan > 1) td.colSpan = cell.colspan;
+      if (cell.rowspan > 1) td.rowSpan = cell.rowspan;
+      if (cell.bg) td.style.backgroundColor = cell.bg;
+      if (cell.align) td.style.textAlign = cell.align;
+      if (cell.valign) td.style.verticalAlign = cell.valign;
+      td.append(...runElements(cell.runs));
+      tr.append(td);
+    }
+    body.append(tr);
+  }
+  table.append(columns, body);
   return table;
 }
 
@@ -349,7 +440,14 @@ export function runElements(runs) {
   if (!runs || runs.length === 0 || runsText(runs) === '') {
     return [document.createTextNode('')];
   }
-  return runs.map(runElement);
+  const out = runs.map(runElement);
+  // A line break at the very end opens an empty line, which the browser draws only with something after it.
+  if (runsText(runs).endsWith('\n')) {
+    const end = document.createElement('br');
+    end.className = 'trailing-break';
+    out.push(end);
+  }
+  return out;
 }
 
 /** An object of the text: its one character for the caret, and what it shows beside it. */
@@ -365,6 +463,8 @@ function objectElement(run) {
   const object = run.object;
   const fields = current;
   if (object.type === 'bookmark') holder.dataset.name = object.name;
+  const named = fieldName(object);
+  if (named) holder.dataset.fieldName = named;
   if (object.type === 'index') holder.title = `Index: ${object.term}${object.sub ? `, ${object.sub}` : ''}`;
   switch (object.type) {
     case 'math': {
@@ -395,10 +495,41 @@ function objectElement(run) {
       // A drawing anchored as a character stands in the line like a large letter.
       const o = currentModel?.drawings?.find((d) => d.id === object.id);
       if (o) {
-        const drawn = drawingHolder(o, { objects: currentModel.drawings, image: (x) => currentImages?.get(x.resource) ?? null });
+        const drawn = drawingHolder(o, { objects: currentModel.drawings, image: (x) => currentImages?.get(x.resource) ?? null, ...(currentControl ? { control: currentControl } : {}) });
         drawn.classList.add('as-char');
         shown.append(drawn);
       } else shown.textContent = '';
+      break;
+    }
+    case 'content': {
+      // A content control: its words, or its placeholder greyed, in a box that shows it is to be filled in.
+      holder.dataset.content = object.kind;
+      holder.title = object.alias || `${CONTENT_KINDS[object.kind]} content control`;
+      shown.className = `content-control content-${object.kind}${object.placeholder || (!object.text && !['checkbox', 'picture'].includes(object.kind)) ? ' placeholder' : ''}`;
+      if (object.kind === 'picture') {
+        const url = object.resource ? currentImages?.get(object.resource) : null;
+        if (url) {
+          const img = document.createElement('img');
+          img.src = url;
+          img.alt = object.alias || 'Picture';
+          Object.assign(img.style, { width: `${object.w}px`, height: `${object.h}px` });
+          shown.append(img);
+        } else {
+          shown.textContent = 'Click to choose a picture';
+          shown.style.minWidth = `${object.w}px`;
+        }
+      } else shown.textContent = contentShown(object);
+      break;
+    }
+    case 'ruby': {
+      // The guide stands over its base text, or under it, as the ruby of HTML does.
+      const ruby = document.createElement('ruby');
+      ruby.className = `ruby-${object.position ?? 'above'} ruby-align-${object.align ?? 'center'}`;
+      const rt = document.createElement('rt');
+      rt.textContent = object.text;
+      ruby.append(object.base, rt);
+      shown.append(ruby);
+      holder.title = `${object.base}: ${object.text}`;
       break;
     }
     case 'merge':
@@ -425,13 +556,23 @@ function objectElement(run) {
         shown.textContent = '?';
       } else shown.textContent = fields ? referenceText(object, fields) : object.target;
       break;
-    case 'field':
-      if (object.field === 'date') shown.textContent = new Date().toISOString().slice(0, 10);
-      else if (object.field === 'time') shown.textContent = new Date().toTimeString().slice(0, 5);
-      else {
+    case 'field': {
+      const value = fieldText(object, fields?.context);
+      if (value === null) {
         shown.className = `field-${object.field}`;
         shown.textContent = object.field === 'chapter' ? '' : '#';
+      } else {
+        shown.className = `field-value field-${object.field}`;
+        shown.textContent = value;
+        if (object.field === 'input' && !value) { shown.classList.add('field-empty'); shown.textContent = object.hint || ' '; }
+        if (object.field === 'input' || object.field === 'list' || object.field === 'placeholder') shown.title = 'Edit, Fields to change it';
       }
+      break;
+    }
+    case 'table':
+      shown.className = 'nested-table-holder';
+      shown.title = 'A table inside the cell: double-click to change it';
+      shown.append(nestedTableElement(object));
       break;
     default:
       break;
@@ -441,8 +582,12 @@ function objectElement(run) {
 }
 
 function runElement(run) {
-  if (run.object) return objectElement(run);
-  const text = document.createTextNode(run.text);
+  if (run.object) {
+    const holder = objectElement(run);
+    if (run.redact) holder.classList.add('redacted');
+    return holder;
+  }
+  const text = currentMarks ? markedText(run.text) : document.createTextNode(run.text);
 
   // Marks are applied as nested elements for display only.
   let node = text;
@@ -465,8 +610,17 @@ function runElement(run) {
     const link = document.createElement('a');
     link.className = 'text-link';
     link.dataset.href = run.link;
+    if (currentModel?.theme) link.style.color = currentModel.theme.colors.hyperlink;
     link.append(node);
     node = link;
+  }
+
+  // View › Spotlight, Character Direct Formatting: text formatted by hand rather than by a style.
+  if (DIRECT.some((mark) => run[mark])) {
+    const span = document.createElement('span');
+    span.className = 'direct-format';
+    span.append(node);
+    node = span;
   }
 
   const named = run.cstyle ? currentModel?.charStyles?.[run.cstyle] : null;
@@ -474,6 +628,7 @@ function runElement(run) {
     const span = document.createElement('span');
     span.className = 'char-style';
     span.dataset.cstyle = run.cstyle;
+    span.style.setProperty('--spot', spotHue(run.cstyle));
     Object.assign(span.style, charCss(named, currentModel));
     span.append(node);
     node = span;
@@ -524,6 +679,16 @@ function runElement(run) {
   }
 
   return node;
+}
+
+/** The marks a run carries by hand, which Spotlight shows apart from styles. */
+const DIRECT = ['bold', 'italic', 'underline', 'strike', 'sub', 'sup', 'double', 'overline', 'shadow', 'outline', 'smallcaps', 'color', 'highlight', 'size', 'font'];
+
+/** A hue of its own for each style name, the same every time. */
+function spotHue(name) {
+  let h = 0;
+  for (const c of String(name)) h = (h * 31 + c.codePointAt(0)) % 360;
+  return String(h);
 }
 
 function wrap(tag, child) {

@@ -361,3 +361,49 @@ describe('entries dated beyond what a calendar can hold', () => {
     expect(parse(written).entries.map((e) => e.uid)).toEqual(['ok']);
   });
 });
+
+describe('what another program put in the file', () => {
+  const file = (...lines) => ['BEGIN:VCALENDAR', 'VERSION:2.0', ...lines, 'END:VCALENDAR'].join('\r\n');
+  const again = (...lines) => serialise(parse(file(...lines)));
+
+  it('keeps an event\'s categories, transparency, status and priority', () => {
+    const out = again('BEGIN:VEVENT', 'UID:a', 'DTSTART:20260910T100000', 'CATEGORIES:Work,Travel', 'TRANSP:TRANSPARENT', 'STATUS:TENTATIVE', 'PRIORITY:3', 'END:VEVENT');
+    for (const line of ['CATEGORIES:Work,Travel', 'TRANSP:TRANSPARENT', 'STATUS:TENTATIVE', 'PRIORITY:3']) expect(out).toContain(`${line}\r\n`);
+  });
+
+  it('keeps how far a task has gone', () => {
+    const out = again('BEGIN:VTODO', 'UID:a', 'STATUS:IN-PROCESS', 'PERCENT-COMPLETE:40', 'END:VTODO');
+    expect(out).toContain('STATUS:IN-PROCESS\r\n');
+    expect(out).toContain('PERCENT-COMPLETE:40\r\n');
+    expect(again('BEGIN:VTODO', 'UID:a', 'STATUS:CANCELLED', 'END:VTODO')).toContain('STATUS:CANCELLED\r\n');
+  });
+
+  it('gives a task the due date its DURATION says, not an end', () => {
+    const out = again('BEGIN:VTODO', 'UID:a', 'DTSTART:20260910T100000', 'DURATION:PT2H', 'END:VTODO');
+    expect(out).toContain('DUE:20260910T120000');
+    expect(out).not.toContain('DTEND');
+  });
+
+  it('keeps the calendar\'s own properties, before its components', () => {
+    const out = again('X-APPLE-CALENDAR-COLOR:#FF2968', 'X-WR-CALDESC:Shifts', 'BEGIN:VEVENT', 'UID:a', 'DTSTART:20260910T100000', 'END:VEVENT', 'BEGIN:VJOURNAL', 'UID:j', 'END:VJOURNAL');
+    expect(out).toMatch(/X-APPLE-CALENDAR-COLOR:#FF2968\r\nX-WR-CALDESC:Shifts\r\nBEGIN:VEVENT/);
+    expect(out).toMatch(/BEGIN:VJOURNAL\r\nUID:j\r\nEND:VJOURNAL\r\nEND:VCALENDAR/);
+    expect(serialise(parse(out))).toBe(out);
+  });
+
+  it('keeps a reminder that says more than when, and one after the start', () => {
+    const sound = ['BEGIN:VALARM', 'UID:x', 'ACTION:AUDIO', 'TRIGGER:-PT10M', 'REPEAT:2', 'DURATION:PT5M', 'END:VALARM'];
+    const parsed = parse(file('BEGIN:VEVENT', 'UID:a', 'DTSTART:20260910T100000', ...sound, 'END:VEVENT'));
+    expect(parsed.entries[0].alarms[0].before).toBe(10);
+    expect(serialise(parsed)).toContain(sound.join('\r\n'));
+    const out = again('BEGIN:VEVENT', 'UID:a', 'DTSTART:20260910T100000', 'BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:PT15M', 'END:VALARM', 'END:VEVENT');
+    expect(out).toContain('TRIGGER:PT15M');
+  });
+
+  it('keeps the entry a cut short file ends in', () => {
+    const cut = ['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'UID:a', 'SUMMARY:Last', 'DTSTART:20260910T100000', 'BEGIN:VALARM', 'ACTION:DISPLAY'].join('\r\n');
+    const parsed = parse(cut);
+    expect(parsed.entries.map((e) => e.summary)).toEqual(['Last']);
+    expect(serialise(parsed).match(/BEGIN:/g).length).toBe(serialise(parsed).match(/END:/g).length);
+  });
+});

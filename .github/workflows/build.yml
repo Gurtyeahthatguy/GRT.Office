@@ -48,6 +48,7 @@ jobs:
         crate:
           - core/grt-container
           - core/grt-app
+          - modules/grt-notes/src-tauri
           - modules/grt-tables/src-tauri
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -127,3 +128,33 @@ jobs:
             modules/${{ matrix.module }}/src-tauri/target/release/${{ matrix.module }}
             modules/${{ matrix.module }}/src-tauri/target/release/${{ matrix.module }}.exe
           if-no-files-found: error
+
+  # Two builds of the same commit, in two target folders, must give the same binary.
+  reproducible:
+    needs: [test, rust-test]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [grt-read, grt-graphs, grt-slides, grt-paper, grt-dates, grt-notes, grt-grid, grt-tables]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev \
+            libayatana-appindicator3-dev libssl-dev patchelf
+
+      - name: Install
+        working-directory: modules/${{ matrix.module }}
+        run: npm ci
+
+      - name: Build twice and compare
+        run: ./scripts/check-reproducible.sh ${{ matrix.module }} "$RUNNER_TEMP/repro"

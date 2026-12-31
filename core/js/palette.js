@@ -43,8 +43,8 @@ const CSS = `
   gap: 12px;
   font: 13px system-ui, sans-serif;
 }
-.grt-palette li[aria-selected="true"] { background: var(--accent, #1f6feb); color: #fff; }
-.grt-palette li[aria-selected="true"] .grt-palette-hint { color: rgba(255, 255, 255, 0.8); }
+.grt-palette li[aria-selected="true"] { background: var(--accent, #1f6feb); color: var(--accent-text, #fff); }
+.grt-palette li[aria-selected="true"] .grt-palette-hint { color: inherit; }
 .grt-palette-hint { color: var(--text-dim, #777); font-size: 12px; white-space: nowrap; }
 .grt-palette-empty { padding: 14px; color: var(--text-dim, #777); font: 13px system-ui, sans-serif; }
 `;
@@ -114,9 +114,9 @@ function ensureMarkup() {
   root = document.createElement('div');
   root.className = 'grt-palette-backdrop';
   root.innerHTML = `
-    <div class="grt-palette" role="dialog" aria-modal="true">
-      <input type="text" placeholder="Type a command…" aria-label="Command" />
-      <ul role="listbox"></ul>
+    <div class="grt-palette" role="dialog" aria-modal="true" aria-label="Commands">
+      <input type="text" placeholder="Type a command…" aria-label="Command" role="combobox" aria-expanded="true" aria-controls="grt-palette-list" aria-autocomplete="list" />
+      <ul id="grt-palette-list" role="listbox" aria-label="Commands"></ul>
     </div>`;
   return root;
 }
@@ -145,11 +145,13 @@ export function openPalette(commands) {
   const render = () => {
     if (matches.length === 0) {
       list.innerHTML = '<li class="grt-palette-empty">No matching command</li>';
+      input.removeAttribute('aria-activedescendant');
       return;
     }
     list.replaceChildren(...matches.map((command, index) => {
       const item = document.createElement('li');
       item.setAttribute('role', 'option');
+      item.id = `grt-palette-${index}`;
       item.setAttribute('aria-selected', String(index === active));
       item.textContent = command.label;
 
@@ -168,6 +170,8 @@ export function openPalette(commands) {
     }));
 
     list.children[active]?.scrollIntoView?.({ block: 'nearest' });
+    // The focus stays in the field; this tells a screen reader which command the arrows reached.
+    input.setAttribute('aria-activedescendant', `grt-palette-${active}`);
   };
 
   const close = () => {

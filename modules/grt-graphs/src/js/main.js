@@ -11,9 +11,12 @@ import { GraphModel } from './model.js';
 import { Renderer } from './render.js';
 import { Interaction } from './interaction.js';
 import { graphsDrawing } from './drawing.js';
+import { graphsView, paintItems } from './view.js';
 import { treeLayout } from './layout.js';
 import { createProperties } from './core/properties.js';
 import { aboutDialog, licencesDialog } from './core/about.js';
+import { installHelp, openHelp } from './core/help.js';
+import { Tabs, addWindowMenu } from './core/tabs.js';
 import { templateManager } from './core/template-manager.js';
 import { startCenter } from './core/start-center.js';
 import { searchEverywhere } from './core/everywhere.js';
@@ -22,17 +25,22 @@ import { wireToolbars } from './core/toolbar.js';
 import { NAMES as LANGUAGE_NAMES } from './core/language.js';
 import { createSpellChecker } from './core/spelling.js';
 import { spellingOverItems } from './core/spelling-items.js';
-import { SHAPES, ROUTINGS, PORTS } from './model.js';
-import { toSvg, toJson, toPng, toPrintPage } from './export.js';
-import { renderToPdf, mergePdfPages } from './core/pdf.js';
+import { SHAPES, ROUTINGS, PORTS, DOCUMENT_VIEW } from './model.js';
+import { toSvg, toJson, toPng, toPrintPage, unreadPictures, readPictures } from './export.js';
 import { printPreview, pageControls, isPrintPreviewOpen } from './core/print.js';
-import { printablePages } from './printing.js';
+import { printablePages, onPaper, PX_TO_PT } from './printing.js';
 import { UndoStack } from './core/undo.js';
 import { showPanel, showChoice, readFields, isDialogOpen, escapeHtml } from './core/panel.js';
-import { noteSignatures, packageSignatures, showSignatures } from './core/signatures/ui.js';
+import { installObjectClipboard } from './core/draw/object-clipboard.js';
+import { noteSignatures, packageSignatures, showSignatures, trustedOf } from './core/signatures/ui.js';
+import { signExistingPdf } from './core/signatures/sign-ui.js';
 import { readPackage, writePackage } from './core/package.js';
 import { withPassword, passwordFields, wirePasswordFields, passwordFrom, canProtect, PROTECTION } from './core/protection.js';
 import { readOdg, writeOdg } from './core/formats/odg.js';
+import { readOldDrawing, OLD_DRAWING_EXTENSIONS } from './core/formats/old-drawings.js';
+import { showFields, editableText, storedText } from './core/formats/text-fields.js';
+import { MEDIA_TYPES } from './core/draw/media.js';
+import { opaqueRedactions, redacts } from './core/draw/objects.js';
 import { readCanvas, writeCanvas } from './core/formats/canvas.js';
 import { THEMES } from './core/theme.js';
 import { openPalette, isPaletteOpen } from './core/palette.js';
@@ -53,6 +61,25 @@ import {
   dataTableHtml, dataFromTable,
 } from './tools.js';
 import { isTemplate, baseFormat, asTemplate } from './core/formats/templates.js';
+import { graphTools, xmlFilterSettings } from './graph-tools.js';
+import { versionsDialog } from './core/versions.js';
+import { documentConverterDialog } from './core/converter-dialog.js';
+import { unzipBytes, zipEntries } from './core/package.js';
+import { correctOnType } from './core/autocorrect.js';
+import { autocorrectSettings, autocorrectOptions } from './core/autocorrect-ui.js';
+import { parsePatterns, breakPoints } from './core/hyphenate.js';
+import { useBreaks } from './export.js';
+import { controlProperties, formProperties, formNavigator, activationOrder } from './core/draw/form-dialogs.js';
+import { readPicture, pictureDrawing, PICTURE_EXTENSIONS } from './core/images/picture-file.js';
+import { exportPicture, PICTURE_EXPORTS, RASTER_EXPORTS } from './core/images/picture-export.js';
+import { decodePixels } from './core/draw/image-filters.js';
+import { cleanMedia, MEDIA_LIMIT } from './core/draw/media.js';
+import { Losses } from './core/losses.js';
+import { toBase64 } from './core/formats/odf.js';
+
+// The PDF writer, half a megabyte with pdf-lib, is loaded the first time a PDF is made rather than when the window opens.
+const renderToPdf = async (...args) => (await import('./core/pdf.js')).renderToPdf(...args);
+const mergePdfPages = async (...args) => (await import('./core/pdf.js')).mergePdfPages(...args);
 
 const el = (id) => document.getElementById(id);
 
@@ -63,10 +90,15 @@ const interaction = new Interaction(canvas, renderer);
 let model = new GraphModel();
 let undo = new UndoStack(model);
 let busy = false;
+// Edit › Edit Mode: a drawing read-only shows and prints, and nothing in it changes.
+let readOnly = false;
+const READ_ONLY = 'The drawing is read-only: Edit › Edit Mode makes it editable';
 
 // Drawing objects beside the nodes, with Draw's commands; the layer and Graphs' own interaction share the canvas.
 const drawing = graphsDrawing({
   canvas, renderer, interaction,
+  view: () => view,
+  settings: () => settings(),
   model: () => model,
   change: (mutate) => change(mutate),
   draw: () => draw(),
@@ -79,19 +111,75 @@ const drawing = graphsDrawing({
   pickImage: async () => {
     const path = await pickToOpen(FILTERS.image, 'Choose an image');
     if (!path) return null;
-    const extension = (/\.(\w+)$/.exec(path)?.[1] ?? 'png').toLowerCase();
-    return { bytes: await readBytes(path), type: { jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml' }[extension] ?? 'image/png', name: baseName(path) };
+    // Every picture GRT opens: the window's own kinds as they are, the rest as GRT's PNG or SVG of them.
+    const picture = await readPicture(await readBytes(path), path);
+    if (picture.notes.length) toast(picture.notes[0]);
+    return { bytes: picture.bytes, type: picture.type === 'image/apng' ? 'image/png' : picture.type, name: baseName(path) };
   },
-  saveBytes: async (bytes, name) => {
-    const path = await pickToSave(name, FILTERS.image, 'Save Image');
+  saveBytes: async (bytes, name, filters = FILTERS.savedImage) => {
+    const path = await pickToSave(name, filters, filters === FILTERS.savedImage ? 'Save Image' : 'Save Media');
     if (path) { await writeBytes(path, bytes); toast(`Saved ${baseName(path)}`); }
   },
+  pickDrawing: async () => {
+    const path = await pickToOpen(FILTERS.diagrams, 'Insert Page from File');
+    return path ? { document: await readDrawingAt(path), name: baseName(path) } : null;
+  },
+  pickMedia: async () => {
+    const path = await pickToOpen([{ name: 'Sounds and films', extensions: Object.keys(MEDIA_TYPES) }], 'Insert Audio or Video');
+    return path ? { bytes: await readBytes(path), name: baseName(path) } : null;
+  },
+  insertField: (kind, mark) => insertFieldTyped(kind, mark),
 });
+interaction.locked = (node) => model.locks(node);
+
+/** What fields show on a page of the drawing: its number, the count, its name and the file's name. */
+const fieldsAt = (i) => ({ number: i + 1, count: model.pages.length, name: model.pages[i]?.name, fileName: model.path ? baseName(model.path) : '' });
+const shownText = (text, i = model.current) => showFields(text, fieldsAt(i));
+// A master shows what each page fills in, as Draw's masters do.
+const masterText = (text) => showFields(text, { count: model.pages.length, fileName: model.path ? baseName(model.path) : '' });
+/** The drawing as it is exported or printed: each field its value, and only what shows, or prints, on its layer. */
+const exported = (print = false) => model.shownCopy({ print, fields: shownText });
 interaction.ignore = (event) => Boolean(drawing.layer.tool || drawing.layer.pendingPath || event.target?.closest?.('[data-object], #draw-overlay [data-handle]'));
+
+/** The nodes and drawing objects chosen. */
+const chosenItems = () => [...[...interaction.selection].map((id) => model.node(id)).filter(Boolean), ...drawing.layer.chosen()];
+
+/** A colour of the Color Bar given to the area, or with a right click the line, of what is chosen. */
+function colourChosen(colour, line) {
+  const nodes = [...interaction.selection].map((id) => model.node(id)).filter(Boolean);
+  const objects = drawing.layer.chosen();
+  if (!nodes.length && !objects.length) { toast('Choose a node or an object first'); return; }
+  change(() => paintItems([...nodes, ...objects], colour, line));
+}
+
+const view = graphsView({
+  workspace: canvas.parentElement,
+  canvas,
+  renderer,
+  model: () => model,
+  draw: () => draw(),
+  toast: (message) => toast(message),
+  settings: () => settings(),
+  updateSettings: (patch) => updateSettings(patch),
+  chosen: chosenItems,
+  colour: colourChosen,
+  applyStyle: (key) => applyToSelection('style', key),
+  drawShape: (type) => drawing.commands.act.shape(type),
+  goToPage: (index) => drawing.pages.go(index),
+  // Snapping to the grid is the drawing's, as the sidebar's box has it, so Undo takes it back.
+  setSnapToGrid: (on) => change(() => { model.meta.snapToGrid = on; }),
+  select: (ids) => {
+    interaction.selection = new Set(ids.filter((id) => model.node(id)));
+    drawing.layer.selection = new Set(ids.filter((id) => drawing.layer.find(id)));
+    draw();
+  },
+});
+interaction.snapMove = (box, ids) => view.snapMove(box, ids);
+interaction.helplines = () => settings().helplines !== false;
 
 /** Formats a diagram can be saved back into. */
 const WRITABLE = new Set(['grt', 'odg', 'fodg', 'canvas', 'otg']);
-const OPENABLE = /\.(grt|odg|fodg|otg|canvas|json)$/i;
+const OPENABLE = new RegExp(`\\.(grt|odg|fodg|otg|canvas|json|mov|${[...OLD_DRAWING_EXTENSIONS, ...PICTURE_EXTENSIONS].join('|')})$`, 'i');
 
 function formatOf(path) {
   return (/\.([^.\\/]+)$/.exec(path ?? '')?.[1] ?? '').toLowerCase() || null;
@@ -149,13 +237,41 @@ let commentsHidden = false;
 /** The comparison shown, if one is. */
 let comparison = null;
 
+/** What the canvas shows beside the drawing: fields as their values, layers that show, table cells chosen, controls in use. */
+function drawExtras() {
+  // The paper shows when it has a size or a background of its own; the master under the page's drawing.
+  const frame = model.pageFrame();
+  const background = model.masterView ? model.page.background ?? null : model.backgroundOf();
+  return {
+    ...interaction.extras, hideComments: commentsHidden, diff: comparison, snapLines: view.snapLines(),
+    text: model.masterView ? masterText : shownText, shown: (item) => model.shows(item), cells: (o) => drawing.tables.cells(o), control: (o) => drawing.forms.live(o),
+    misspelt: settings().autoSpelling ? (text) => misspeltWords(model.masterView ? masterText(text) : shownText(text)) : null,
+    frame: frame.fixed || background ? frame : null, background,
+    master: model.masterView ? null : { ...model.masterOf(), styles: model.styles, text: shownText },
+  };
+}
+
+/** Windows metafiles in the drawing, read as GRT draws them and drawn once read. */
+let readingPictures = false;
+function ensurePictures() {
+  if (readingPictures) return;
+  const waiting = unreadPictures(model);
+  if (!waiting.length) return;
+  readingPictures = true;
+  readPictures(waiting).finally(() => { readingPictures = false; draw(); });
+}
+
 function draw() {
-  renderer.draw(model, interaction.selection, { ...interaction.extras, hideComments: commentsHidden, diff: comparison });
+  ensureHyphenation();
+  ensurePictures();
+  renderer.draw(model, interaction.selection, drawExtras());
+  drawing.layers.render(el('layer-tabs'));
   drawing.renderOverlay(el('draw-overlay'));
   drawing.renderPages(el('pages-pane'));
-  el('page-count').textContent = `${model.page.name} (${model.current + 1} of ${model.pages.length})`;
+  el('page-count').textContent = model.masterView ? `Master: ${model.page.name}` : `${model.page.name} (${model.current + 1} of ${model.pages.length})`;
   syncText();
-  el('empty-state').classList.toggle('hidden', model.nodes.length > 0);
+  el('empty-state').classList.toggle('hidden', model.nodes.length > 0 || model.objects.length > 0);
+  view.drawRulers();
   refresh();
 }
 
@@ -247,13 +363,23 @@ interaction.newRouting = () => settings().defaultRouting;
 
 /** One undo entry per gesture. */
 interaction.onCommit = (before) => {
+  // A read-only drawing takes back whatever a drag, a key or a command did to it.
+  if (readOnly) {
+    model.restore(before);
+    draw();
+    toast(READ_ONLY);
+    return;
+  }
+  // What changed nothing leaves no step to undo.
+  const plain = ({ dirty, ...rest }) => JSON.stringify(rest);
+  if (plain(before) === plain(model.snapshot())) { model.dirty = before.dirty; refresh(); return; }
   undo.past.push(before);
   if (undo.past.length > undo.limit) undo.past.shift();
   undo.future.length = 0;
   refresh();
 };
 
-interaction.onEditText = (id) => editText(id);
+interaction.onEditText = (id) => (readOnly ? toast(READ_ONLY) : editText(id));
 
 // A press on a container's mark opens or closes it.
 canvas.addEventListener('click', (event) => {
@@ -270,8 +396,12 @@ function editText(id) {
   const input = el('text-editor');
   const scale = renderer.view.scale;
 
-  // Positioned inside .workspace, which the canvas fills exactly.
-  input.value = node.text;
+  // Positioned inside .workspace, which the canvas fills exactly; a field is typed around as a word in brackets.
+  const typed = editableText(node.text);
+  input.value = typed.text;
+  const fit = () => { input.rows = input.value.split('\n').length; };
+  fit();
+  input.oninput = fit;
   input.dataset.node = id;
   input.style.left = `${(node.x - renderer.view.x) * scale}px`;
   input.style.top = `${(node.y + node.h / 2 - 14 - renderer.view.y) * scale}px`;
@@ -286,8 +416,9 @@ function editText(id) {
     input.classList.add('hidden');
     input.onblur = null;
     input.onkeydown = null;
-    if (keep && input.value !== node.text) {
-      model.setText(id, input.value);
+    const text = storedText(input.value, typed.marks);
+    if (keep && text !== node.text) {
+      model.setText(id, text);
       interaction.onCommit(before);
     }
     draw();
@@ -295,16 +426,100 @@ function editText(id) {
 
   input.onblur = () => finish(true);
   input.onkeydown = (event) => {
-    if (event.key === 'Enter') finish(true);
+    if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); finish(true); }
     else if (event.key === 'Escape') finish(false);
+    else if (!event.ctrlKey && !event.metaKey && !event.altKey && [...event.key].length === 1) autocorrectTyped(input, event);
     event.stopPropagation();
   };
+}
+
+/** AutoCorrect while a node's text is typed: the word just ended put right, as Tools › AutoCorrect Options sets it. */
+function autocorrectTyped(input, event) {
+  const at = input.selectionStart ?? input.value.length;
+  if (at !== (input.selectionEnd ?? at)) return;
+  const { options, table } = autocorrectSettings(settings().autocorrect);
+  if (!options.whileTyping) return;
+  const fix = correctOnType(input.value.slice(0, at), event.key, options, table);
+  if (!fix) return;
+  event.preventDefault();
+  input.value = input.value.slice(0, at - fix.remove) + fix.insert + input.value.slice(at);
+  const caret = at - fix.remove + fix.insert.length;
+  input.setSelectionRange?.(caret, caret);
+}
+
+// Tools › Automatic Spell Checking: what the dictionary said about each node's text, asked for a few at a time.
+const spellingFound = new Map();
+const spellingWanted = new Set();
+let spellingTimer = null;
+/** The language spelling goes by: the drawing's when the program has its dictionary, else the program's own. */
+function spellLanguage() {
+  const own = model.meta.language;
+  if (own === 'zxx') return null;
+  if (own && /^(it|en)\b/.test(own)) return own.includes('-') ? own : { it: 'it-IT', en: 'en-US' }[own];
+  return settings().spellLanguage;
+}
+function misspeltWords(text) {
+  if (!settings().autoSpelling || typeof text !== 'string' || !text.trim()) return null;
+  const lang = spellLanguage();
+  if (!lang) return null;
+  const key = `${lang}|${text}`;
+  if (spellingFound.has(key)) return spellingFound.get(key);
+  if (text.length <= 4000 && spellingWanted.size < 5000) {
+    spellingWanted.add(text);
+    clearTimeout(spellingTimer);
+    spellingTimer = setTimeout(checkSpellingNow, 120);
+  }
+  return null;
+}
+async function checkSpellingNow() {
+  const lang = spellLanguage();
+  if (spellingFound.size > 100_000) spellingFound.clear();
+  for (const text of [...spellingWanted].slice(0, 400)) {
+    spellingWanted.delete(text);
+    const wrong = await spellChecker.misspelled(text, lang).catch(() => []);
+    spellingFound.set(`${lang}|${text}`, new Set(wrong.map((w) => w.word)));
+  }
+  if (settings().autoSpelling) draw();
+  if (spellingWanted.size) spellingTimer = setTimeout(checkSpellingNow, 0);
+}
+
+// Tools › Language › Hyphenation: the patterns of the drawing's language, read once from the program.
+const hyphenationPatterns = new Map();
+let hyphenationLang = null;
+const hyphenationLanguage = () => (model.meta.language && model.meta.language !== 'zxx' ? model.meta.language : settings().spellLanguage);
+/** Reads the patterns once a shape asks for hyphenation, and again when the drawing's language changes. */
+function ensureHyphenation() {
+  if (hyphenationLang === hyphenationLanguage() || !model.nodes.some((n) => n.textLook?.hyphenate)) return;
+  loadHyphenation().then(() => draw());
+}
+async function loadHyphenation() {
+  const lang = hyphenationLanguage();
+  hyphenationLang = lang;
+  if (!hyphenationPatterns.has(lang)) {
+    const text = await window.__TAURI__?.core.invoke('hyphenation_patterns', { lang }).catch(() => null);
+    hyphenationPatterns.set(lang, typeof text === 'string' && text.length < 2_000_000 ? parsePatterns(text) : null);
+  }
+  const compiled = hyphenationPatterns.get(lang);
+  useBreaks(compiled ? (word) => breakPoints(word, compiled) : null);
+}
+
+/** Insert › Field while a node's text is typed: the field goes in at the caret, as a word in brackets until the text is kept. */
+function insertFieldTyped(kind, mark) {
+  const input = el('text-editor');
+  if (input.classList.contains('hidden')) return false;
+  const { text } = editableText(mark);
+  const at = input.selectionStart ?? input.value.length;
+  input.value = `${input.value.slice(0, at)}${text}${input.value.slice(input.selectionEnd ?? at)}`;
+  input.setSelectionRange?.(at + text.length, at + text.length);
+  input.focus();
+  return true;
 }
 
 // Editing commands
 
 /** A change as one step to undo; a change that says false made none, and leaves no step. */
 function change(mutate) {
+  if (readOnly) { toast(READ_ONLY); return; }
   const before = model.snapshot();
   if (mutate() === false) {
     model.restore(before);
@@ -342,6 +557,7 @@ function deleteSelection() {
 }
 
 function step(direction) {
+  if (readOnly) { toast(READ_ONLY); return; }
   if (direction > 0 ? undo.redo() : undo.undo()) {
     interaction.selection.clear();
     draw();
@@ -406,6 +622,7 @@ function newDocument() {
   undo = new UndoStack(model);
   keeper.watch(model);
   interaction.attach(model);
+  view.apply();
   renderer.view = { x: 0, y: 0, scale: 1 };
   renderer.applyView();
   document.title = 'GRT Graphs';
@@ -431,6 +648,7 @@ async function loadGraph(path, password = null) {
   undo = new UndoStack(model);
   keeper.watch(model);
   interaction.attach(model);
+  view.apply();
   renderer.fit(model);
   draw();
 }
@@ -460,7 +678,7 @@ async function openPath(path) {
 async function importDocument(path, given) {
   const template = isTemplate(given);
   const format = baseFormat(given);
-  if (!['odg', 'fodg', 'canvas'].includes(format)) throw new Error(`GRT Graphs does not open .${format} files`);
+  if (!['odg', 'fodg', 'canvas', 'mov', ...OLD_DRAWING_EXTENSIONS, ...PICTURE_EXTENSIONS].includes(format)) throw new Error(`GRT Graphs does not open .${format} files`);
   let signed = null;
   const opened = await withPassword(baseName(path), async (password) => {
     if (format === 'odg') {
@@ -470,6 +688,8 @@ async function importDocument(path, given) {
       return read;
     }
     if (format === 'fodg') return readOdg(await readText(path));
+    if (OLD_DRAWING_EXTENSIONS.includes(format)) return readOldDrawing(format, { bytes: () => readBytes(path), package: () => readPackage(path) }, { readOdg });
+    if (format === 'mov' || PICTURE_EXTENSIONS.includes(format)) return readPictureOrFilm(path, format);
     return readCanvas(await readText(path));
   });
   if (!opened) return;
@@ -483,6 +703,7 @@ async function importDocument(path, given) {
   undo = new UndoStack(model);
   keeper.watch(model);
   interaction.attach(model);
+  view.apply();
   renderer.fit(model);
   draw();
   document.title = template ? `Untitled, from ${baseName(path)} - GRT Graphs` : `${baseName(path)} - GRT Graphs`;
@@ -575,18 +796,22 @@ async function chooseSaveTarget(preferred = null) {
 }
 
 /** Writes the diagram in a format, and says what that format could not hold. */
-async function writeAs(path, format, password = null) {
+async function writeAs(path, format, password = null, agree = null) {
   if (format === 'grt') {
     await writeDocument(path, documentParts(), password);
     return [];
   }
   const json = model.toJSON();
+  // The options of View the drawing shows with, as Draw writes them with every drawing.
+  json.meta.view = Object.fromEntries(DOCUMENT_VIEW.map((key) => [key, view.option(key)]));
   if (format === 'odg' || format === 'otg') {
-    const { entries, losses } = writeOdg(json);
+    const { entries, losses } = writeOdg(json, { fileName: baseName(path) });
+    if (agree && !await agree(losses)) return null;
     await writePackage(path, format === 'otg' ? asTemplate(entries, format) : entries, { protection: PROTECTION[format], password });
     return losses.lines();
   }
-  const { text, losses } = format === 'fodg' ? writeOdg(json, { flat: true }) : writeCanvas(json);
+  const { text, losses } = format === 'fodg' ? writeOdg(json, { flat: true, fileName: baseName(path) }) : writeCanvas(model.shownCopy({ every: true, masters: true, fields: shownText }).toJSON());
+  if (agree && !await agree(losses)) return null;
   await writeText(path, text);
   return losses.lines();
 }
@@ -616,7 +841,7 @@ el('diagram-source').addEventListener('input', () => {
       const before = model.snapshot();
       const { added, removed } = applyMermaid(model, el('diagram-source').value);
       interaction.onCommit(before);
-      renderer.draw(model, interaction.selection, { ...interaction.extras, hideComments: commentsHidden, diff: comparison });
+      renderer.draw(model, interaction.selection, drawExtras());
       refresh();
       el('diagram-status').textContent = `${model.nodes.length} node(s), ${model.edges.length} line(s)${added ? `; ${added} new` : ''}${removed ? `; ${removed} taken out` : ''}`;
     } catch (error) {
@@ -626,19 +851,43 @@ el('diagram-source').addEventListener('input', () => {
 });
 el('diagram-source').addEventListener('blur', () => syncText());
 
+/** Another drawing as a document, for comparing with it or taking its pages; null when its password is not given. */
+async function readDrawingAt(path) {
+  const format = formatOf(path);
+  if (format === 'grt') {
+    const opened = await withPassword(baseName(path), (password) => readDocument(path, password));
+    return opened ? JSON.parse(opened.value['content/main.json'] ?? '{}') : null;
+  }
+  if (format === 'fodg') return readOdg(await readText(path)).document;
+  if (format === 'odg' || format === 'otg') return readOdg(await readPackage(path)).document;
+  if (format === 'canvas') return readCanvas(await readText(path)).document;
+  if (OLD_DRAWING_EXTENSIONS.includes(format)) return (await readOldDrawing(format, { bytes: () => readBytes(path), package: () => readPackage(path) }, { readOdg })).document;
+  if (format === 'mov' || PICTURE_EXTENSIONS.includes(format)) return (await readPictureOrFilm(path, format)).document;
+  throw new Error(`Drawings are read from .grt, .odg and .canvas files here, not .${format}`);
+}
+
+/** A picture file as a drawing of one page holding it, or a QuickTime film kept in one and never played, as Draw opens them. */
+async function readPictureOrFilm(path, format) {
+  const losses = new Losses();
+  const bytes = await readBytes(path);
+  if (format === 'mov') {
+    // A film past the size a drawing holds is linked by its path, which GRT never follows.
+    const media = cleanMedia(bytes.length > MEDIA_LIMIT ? { link: path, mime: 'video/quicktime', name: baseName(path) } : { resource: `data:video/quicktime;base64,${toBase64(bytes)}`, mime: 'video/quicktime', name: baseName(path) });
+    const object = { id: 'o1', kind: 'media', x: 0, y: 0, w: 480, h: 270, rotation: 0, z: 1, name: baseName(path), media };
+    losses.add('Films, kept in the drawing and never played by GRT');
+    return { document: { version: 1, type: 'graphs', nodes: [], edges: [], pages: [{ name: 'Page 1', nodes: [], edges: [], objects: [object], comments: [] }], meta: { gridSize: 10, snapToGrid: true } }, losses };
+  }
+  const picture = await readPicture(bytes, path);
+  for (const note of picture.notes) losses.add(note);
+  return { document: pictureDrawing(picture), losses };
+}
+
 /** Tools, Compare Diagram: what changed from an older version, marked on the drawing until cleared. */
 async function compareDiagram() {
   const path = await pickToOpen(FILTERS.diagrams, 'Compare with an older version');
   if (!path) return;
-  const format = formatOf(path);
-  let other;
-  if (format === 'grt') {
-    const opened = await withPassword(baseName(path), (password) => readDocument(path, password));
-    if (!opened) return;
-    other = JSON.parse(opened.value['content/main.json'] ?? '{}');
-  } else if (format === 'fodg') other = readOdg(await readText(path)).document;
-  else if (format === 'odg' || format === 'otg') other = readOdg(await readPackage(path)).document;
-  else throw new Error(`Diagrams are compared with .grt or .odg files, not .${format}`);
+  const other = await readDrawingAt(path);
+  if (!other) return;
   comparison = compareDiagrams(model, other);
   draw();
   if (isSame(comparison)) {
@@ -674,10 +923,26 @@ async function inspectDiagram() {
 
 /** Saves the diagram; silent, it asks and reports nothing. Resolves false when nothing was saved. */
 /** A copy written elsewhere, the diagram open staying as it is; a template is one such copy. */
+/** Asks about what a format cannot hold before the file is touched, once for each kind of thing; those agreed to are added to the set. */
+function agreeing(format, { agreed = new Set(), silent = false } = {}) {
+  return async (losses) => {
+    const fresh = losses.list().filter((l) => !agreed.has(l.what));
+    if (!fresh.length) return true;
+    if (silent) return false;
+    const choice = await showChoice(`Save as ${FORMAT_NAMES[format] ?? format}?`, `<p>This format cannot hold these; they would stay out of the file:</p>${losses.html()}`, [
+      { id: 'cancel', label: 'Cancel', primary: true }, { id: 'save', label: 'Save without them' },
+    ]);
+    if (choice !== 'save') return false;
+    for (const l of fresh) agreed.add(l.what);
+    return true;
+  };
+}
+
 async function saveCopy(preferred = null) {
   const chosen = await chooseSaveTarget(preferred);
   if (!chosen) return;
-  const lost = await writeAs(chosen.path, chosen.format, canProtect(chosen.format) ? chosen.password : null);
+  const lost = await writeAs(chosen.path, chosen.format, canProtect(chosen.format) ? chosen.password : null, agreeing(chosen.format));
+  if (lost === null) return;
   toast(lost.length > 0 ? `Saved a copy as ${baseName(chosen.path)}, without: ${lost.join('; ')}` : `Saved a copy as ${baseName(chosen.path)}`);
 }
 
@@ -707,13 +972,15 @@ async function save(forceDialog, { silent = false } = {}) {
 
   const revision = keeper.revision;
   if (!canProtect(format)) password = null;
-  const lost = await writeAs(path, format, password);
+  const agreed = new Set(path === model.path && format === file.format ? file.agreed ?? [] : []);
+  const lost = await writeAs(path, format, password, agreeing(format, { agreed, silent }));
+  if (lost === null) return false;
   // The file written, which the drawing now is, carries no signature.
   signedPackage = null;
 
   const sameFile = path === model.path && format === file.format;
   model.path = path;
-  file = sameFile ? { ...file, password } : { format, losses: [], confirmed: false, password };
+  file = sameFile ? { ...file, password, agreed } : { format, losses: [], confirmed: false, password, agreed };
   model.dirty = keeper.revision !== revision;
   undo.markSaved();
   document.title = `${baseName(path)} - GRT Graphs`;
@@ -735,6 +1002,7 @@ function loadDocument(imported, path) {
   file = { format: 'grt', losses: [], confirmed: false, password: null };
   undo = new UndoStack(model);
   interaction.attach(model);
+  view.apply();
 
   if (positionless) {
     for (const [id, point] of treeLayout(model)) {
@@ -781,11 +1049,13 @@ async function printDiagram() {
         <option value="tiled"${s.mode === 'tiled' ? ' selected' : ''}>At full size, across pages</option>
       </select></label>
       ${pageControls(s, { margins: true })}`,
-    build: (s) => printablePages(model, s),
+    build: (s) => printablePages(exported(true), s),
   });
 }
 
 async function exportDocument() {
+  const pictures = Object.entries(PICTURE_EXPORTS).filter(([ext]) => !['svg', 'png'].includes(ext))
+    .map(([ext, name]) => `<option value="${ext}">${name}: ${RASTER_EXPORTS.has(ext) ? 'image' : ext === 'eps' ? 'vector, for print shops' : ext === 'svgz' ? 'vector, compressed SVG' : 'vector, for Windows programs'}</option>`).join('');
   const confirmed = await showPanel('Export', `
     <div class="form-grid">
       <label for="ex-format">Format</label>
@@ -793,19 +1063,22 @@ async function exportDocument() {
         <option value="svg">SVG: vector, opens anywhere</option>
         <option value="png">PNG: image</option>
         <option value="pdf">PDF: vector, for printing</option>
+        ${pictures}
         <option value="json">JSON: the full document</option>
         <option value="json-logic">JSON: logic only, for a game</option>
       </select>
-      <label for="ex-scale">PNG scale</label>
+      <label for="ex-scale">Image scale</label>
       <input id="ex-scale" type="number" data-field="scale" min="1" max="8" step="1" value="2" />
     </div>
     <p class="fp-note">
       The SVG is built from the document rather than from what is on screen, so
       it carries no selection state, no editing attributes, no software name and
-      no date. The PDF goes through the suite's shared print engine, which is
-      the same code that clears metadata in GRT Read. Logic-only JSON drops
-      coordinates and colours, so a game does not have to read presentation to
-      find the data on a node.
+      no date. The PDF puts each page of the drawing on the paper Print uses,
+      fitted inside its margins, through the suite's shared print engine, which is
+      the same code that clears metadata in GRT Read. Images and the vector formats
+      other than PDF hold the page on screen; the scale sets an image's pixels.
+      Logic-only JSON drops coordinates and colours, so a game does not have to
+      read presentation to find the data on a node.
     </p>`, 'Choose file');
   if (!confirmed) return;
 
@@ -817,26 +1090,39 @@ async function exportDocument() {
   if (!path) return;
 
   if (format === 'svg') {
-    await writeText(path, toSvg(model));
+    await writeText(path, toSvg(exported()));
   } else if (format === 'pdf') {
     // Through the shared engine, so the metadata clearing is the same code
     // GRT Read uses.
     const report = { replaced: 0 };
     // A page of the PDF for each page of the drawing.
-    const current = model.current;
+    const printed = exported(true);
     const files = [];
-    for (let i = 0; i < model.pages.length; i += 1) {
-      model.goToPage(i);
-      files.push(await renderToPdf(toPrintPage(model), { report }));
+    const frame = printed.pageFrame();
+    for (let i = 0; i < printed.pages.length; i += 1) {
+      printed.goToPage(i);
+      files.push(await renderToPdf(onPaper(toPrintPage(printed, { page: true }), printSetup, frame), { report }));
     }
-    model.goToPage(current);
     await writeBytes(path, files.length === 1 ? files[0] : await mergePdfPages(files));
     if (report.replaced > 0) {
       toast(`Exported ${baseName(path)}, ${report.replaced} character(s) the PDF font cannot draw, replaced; printing to PDF keeps them`, true);
       return;
     }
   } else if (format === 'png') {
-    await writeBytes(path, await toPng(toSvg(model), Math.max(1, scale || 2)));
+    await writeBytes(path, await toPng(toSvg(exported()), Math.max(1, scale || 2)));
+  } else if (PICTURE_EXPORTS[format]) {
+    // The page on screen, as pixels at the scale asked or as the print engine's shapes.
+    const { bytes, losses } = await exportPicture(format, {
+      svg: () => toSvg(exported()),
+      page: () => toPrintPage(exported(true)),
+      pixels: async (dpi) => decodePixels(await toPng(toSvg(exported()), dpi / 96), 'image/png'),
+      decode: (picture) => decodePixels(picture, picture[0] === 0xFF ? 'image/jpeg' : 'image/png'),
+    }, { dpi: 96 * Math.max(1, scale || 2) });
+    await writeBytes(path, bytes);
+    if (losses.length) {
+      toast(`Exported ${baseName(path)}; ${losses.join('; ')}`, true);
+      return;
+    }
   } else {
     await writeText(path, toJson(model, { logicOnly: format === 'json-logic' }));
   }
@@ -1068,7 +1354,8 @@ async function openSettings() {
 
   model.meta.snapToGrid = fields.snapToGrid;
   canvas.style.setProperty('--grid-visible', fields.showGrid ? '1' : '0');
-  renderer.layers.grid.style.display = fields.showGrid ? '' : 'none';
+  model.view.showGrid = fields.showGrid;
+  view.apply();
   draw();
 
   toast(stored ? 'Settings saved' : 'Settings applied for this session only');
@@ -1239,10 +1526,128 @@ function distribute(axis) {
 
 // Events
 
-properties = createProperties(el('properties'), describeSelection);
+properties = createProperties(el('properties'), describeSelection, { decks: view.decks });
 
 /** Spelling with GRT's own dictionaries. */
 const spellChecker = createSpellChecker();
+
+const graphText = graphTools({
+  model: () => model,
+  change: (mutate) => change(mutate),
+  commit: (before) => interaction.onCommit(before),
+  draw: () => draw(),
+  toast,
+  chosen: () => ({ nodes: [...interaction.selection].filter((id) => model.node(id)), objects: [...drawing.layer.selection] }),
+  editor: () => (el('text-editor').classList.contains('hidden') ? null : el('text-editor')),
+  language: () => spellLanguage() ?? settings().spellLanguage,
+  // Reading the clipboard from a menu needs the program's clipboard command; Ctrl+V needs none.
+  clipboard: () => window.__TAURI__.core.invoke('clipboard_read').catch(() => { toast('The clipboard could not be read from the menu; Ctrl+V pastes text into a shape being typed in'); return null; }),
+  addText: (text) => {
+    if (!model.styles.text) model.styles.text = { fill: 'none', stroke: 'none', strokeWidth: 0 };
+    const lines = text.split('\n');
+    const w = Math.min(600, Math.max(160, Math.max(...lines.map((l) => l.length)) * 7.5));
+    const node = model.addNode({ x: Math.round(renderer.view.x + 80), y: Math.round(renderer.view.y + 80), w, h: Math.max(30, lines.length * 18 + 12), text, style: 'text' });
+    interaction.selection = new Set([node.id]);
+  },
+});
+
+/** File › Versions: each version an .odg of the whole drawing, made and read in memory, kept in the file as Draw keeps them. */
+function versionsHost() {
+  return {
+    format: 'ODG',
+    list: () => model.versions,
+    kept: () => !model.path || /\.(odg|otg|grt)$/i.test(model.path),
+    add: async (comment) => {
+      const { versions: _kept, ...now } = model.toJSON();
+      const data = await zipEntries(writeOdg(now, { fileName: model.path ? baseName(model.path) : '' }).entries);
+      model.versions = [...model.versions, { comment, data }].slice(0, 100);
+      model.dirty = true;
+      refresh();
+      toast(`Version ${model.versions.length} kept, in the file once it is saved`);
+    },
+    remove: (index) => {
+      model.versions = model.versions.filter((_, i) => i !== index);
+      model.dirty = true;
+      refresh();
+    },
+    restore: async (index) => {
+      const read = readOdg(await unzipBytes(model.versions[index].data)).document;
+      change(() => {
+        const { versions, path } = model;
+        model.load({ ...read, versions: [] });
+        Object.assign(model, { versions, path, dirty: true });
+      });
+      renderer.fit(model);
+      draw();
+      toast(`Back to version ${index + 1}; Undo goes back again`);
+    },
+    compare: async (index) => {
+      comparison = compareDiagrams(model, readOdg(await unzipBytes(model.versions[index].data)).document);
+      draw();
+      toast(isSame(comparison) ? 'No differences from that version' : 'What changed since that version is marked; Tools › Clear Comparison takes the marks away');
+      if (isSame(comparison)) comparison = null;
+    },
+    saveAs: async (index) => {
+      const destination = await pickToSave(`Version ${index + 1}.odg`, FILTERS.diagrams, 'Save Version As');
+      if (!destination) return;
+      await writeBytes(destination, model.versions[index].data);
+      toast(`Saved ${baseName(destination)}`);
+    },
+    toast,
+  };
+}
+
+/** File › Wizards › Document Converter: a drawing written again as ODG or flat ODG, beside nothing it would overwrite. */
+async function convertDrawing(source, folder, target) {
+  const name = baseName(source);
+  const out = `${folder.replace(/[\\/]+$/, '')}/${name.replace(/\.[^.]+$/, '')}.${target}`;
+  if (await fileExists(out)) return { name, written: false, losses: [], error: `${baseName(out)} is already in that folder, so it was left as it is` };
+  const read = await readDrawingAt(source);
+  if (!read) return { name, written: false, losses: [], error: 'its password was not given' };
+  const json = new GraphModel(read).toJSON();
+  if (target === 'fodg') {
+    const { text, losses } = writeOdg(json, { flat: true, fileName: baseName(out) });
+    await writeText(out, text);
+    return { name, written: true, losses: losses.lines() };
+  }
+  const { entries, losses } = writeOdg(json, { fileName: baseName(out) });
+  await writePackage(out, entries, {});
+  return { name, written: true, losses: losses.lines() };
+}
+
+/**
+ * Tools › Redact › Export Redacted PDF: each page made a picture with its redactions opaque, black or white, so nothing under them
+ * is left in the file; Export Preview PDF keeps them see-through, to check what goes before it does.
+ */
+async function redactedPdf(mode) {
+  if (!drawing.redact.count()) { toast('Draw over what to hide first, with Tools › Redact › Rectangle or Freeform'); return; }
+  const base = model.path ? model.path.replace(/(\.[^./\\]+)?$/, mode === 'preview' ? '-redaction-preview' : '-redacted') : mode === 'preview' ? 'drawing-redaction-preview' : 'drawing-redacted';
+  const path = await pickToSave(withExtension(base, 'pdf'), FILTERS.pdf, mode === 'preview' ? 'Export the preview to' : 'Export the redacted copy to');
+  if (!path) return;
+  const copy = exported(true);
+  const files = [];
+  for (let i = 0; i < copy.pages.length; i += 1) {
+    copy.goToPage(i);
+    if (mode !== 'preview') {
+      // One on a layer hidden or not printed still hides what is under it, and one inside a group as well.
+      const kept = new Set(copy.objects.map((o) => o.id));
+      copy.objects.push(...structuredClone(model.pages[i].objects.filter((o) => redacts(o) && !kept.has(o.id))));
+      opaqueRedactions(copy.objects, mode === 'white' ? '#ffffff' : '#000000');
+    }
+    const svg = toSvg(copy, { page: true });
+    const width = Number(/<svg[^>]*\swidth="([\d.]+)"/.exec(svg)?.[1]) || 800;
+    const height = Number(/<svg[^>]*\sheight="([\d.]+)"/.exec(svg)?.[1]) || 600;
+    const png = await toPng(svg, 2);
+    files.push(await renderToPdf({
+      width: width * PX_TO_PT, height: height * PX_TO_PT, primitives: [{ type: 'image', bytes: png, x: 0, y: 0, w: width * PX_TO_PT, h: height * PX_TO_PT, stretch: true }],
+    }));
+  }
+  await writeBytes(path, files.length === 1 ? files[0] : await mergePdfPages(files));
+  toast(mode === 'preview' ? `Exported the preview as ${baseName(path)}; the redactions are see-through in it` : `Exported the redacted copy as ${baseName(path)}, each page a picture`);
+}
+
+/** The forms of the page and its controls, as Tools › Forms' panels use them. */
+const formsHost = () => drawing.forms;
 
 const tools = drawTools({
   model: () => model,
@@ -1270,6 +1675,8 @@ const tools = drawTools({
   draw: () => draw(),
 });
 
+const tabs = new Tabs({ pickFile: () => pickToOpen(FILTERS.diagrams, 'Open in a new tab'), currentPath: () => model.path ?? null, toast });
+
 const menus = graphsMenus({
   tools,
   drawing,
@@ -1282,22 +1689,78 @@ const menus = graphsMenus({
   spelling: () => spellingOverItems({
     checker: spellChecker,
     toast,
-    language: () => settings().spellLanguage,
+    language: () => spellLanguage() ?? settings().spellLanguage,
     setLanguage: (tag) => updateSettings({ spellLanguage: tag }),
     grammar: () => false,
+    // The text of nodes, lines, drawings and the cells of tables, page by page as Draw goes through them.
     items: () => [
       ...model.nodes.map((n) => ({ key: `node|${n.id}`, label: 'Shape', text: n.text ?? '' })),
       ...model.edges.map((e) => ({ key: `edge|${e.id}`, label: 'Line', text: e.label ?? '' })),
+      ...model.objects.flatMap((o) => (o.kind === 'table'
+        ? o.cells.flatMap((row, r) => row.map((t, c) => ({ key: `cell|${o.id}|${r}|${c}`, label: 'Cell', text: t ?? '' })))
+        : typeof o.text === 'string' ? [{ key: `object|${o.id}`, label: o.name || 'Drawing', text: o.text }] : [])),
     ],
-    show: (issue) => { const [kind, id] = issue.item.key.split('|'); tools.show({ kind, id }); },
+    show: (issue) => {
+      const [kind, id] = issue.item.key.split('|');
+      if (kind === 'object' || kind === 'cell') { drawing.layer.select([id]); draw(); } else tools.show({ kind, id });
+    },
     replace: (key, from, to, text) => {
-      const [kind, id] = key.split('|');
+      const [kind, id, r, c] = key.split('|');
       change(() => {
         if (kind === 'node') { const node = model.node(id); if (node) model.setText(id, node.text.slice(0, from) + text + node.text.slice(to)); }
-        else { const edge = model.edges.find((e) => e.id === id); if (edge) model.setEdgeLabel(id, edge.label.slice(0, from) + text + edge.label.slice(to)); }
+        else if (kind === 'edge') { const edge = model.edges.find((e) => e.id === id); if (edge) model.setEdgeLabel(id, edge.label.slice(0, from) + text + edge.label.slice(to)); }
+        else if (kind === 'object') { const o = model.objects.find((x) => x.id === id); if (o) o.text = o.text.slice(0, from) + text + o.text.slice(to); }
+        else { const o = model.objects.find((x) => x.id === id); const cell = o?.cells?.[Number(r)]?.[Number(c)]; if (typeof cell === 'string') o.cells[Number(r)][Number(c)] = cell.slice(0, from) + text + cell.slice(to); }
       });
     },
   }),
+  // Edit
+  pasteUnformatted: () => guard('Paste', graphText.pasteUnformatted),
+  pasteSpecial: () => guard('Paste', graphText.pasteSpecial),
+  editFields: () => guard('Fields', graphText.editFields),
+  toggleEditMode: () => {
+    if (!el('text-editor').classList.contains('hidden')) el('text-editor').blur();
+    readOnly = !readOnly;
+    toast(readOnly ? 'Read-only: the drawing is shown and printed, and nothing in it changes' : 'The drawing can be edited again');
+    refresh();
+  },
+  readOnly: () => readOnly,
+  // File
+  versions: () => guard('Versions', () => versionsDialog(versionsHost())),
+  converter: () => guard('Document Converter', () => documentConverterDialog({
+    what: 'Drawings',
+    formats: [{ value: 'odg', label: 'OpenDocument drawing (.odg)' }, { value: 'fodg', label: 'Flat OpenDocument drawing (.fodg)' }],
+    pickFiles: async () => {
+      const picked = await window.__TAURI__.core.invoke('plugin:dialog|open', { options: { title: 'Document Converter', multiple: true, directory: false, filters: FILTERS.diagrams } });
+      return (Array.isArray(picked) ? picked : picked ? [picked] : []).map((x) => (typeof x === 'string' ? x : x?.path)).filter(Boolean);
+    },
+    pickFolder: async () => (await pickFolder('Target Folder')) ?? null,
+    convert: convertDrawing,
+  })),
+  // Tools
+  toggleAutoSpelling: async () => {
+    await updateSettings({ autoSpelling: !settings().autoSpelling });
+    draw();
+  },
+  autoSpellingOn: () => Boolean(settings().autoSpelling),
+  thesaurus: () => guard('Thesaurus', graphText.thesaurus),
+  hanja: () => guard('Hangul/Hanja Conversion', graphText.hanja),
+  languageForAll: () => guard('Language', async () => { await graphText.languageForAll(); spellingFound.clear(); await loadHyphenation(); draw(); }),
+  hyphenation: () => guard('Hyphenation', async () => { graphText.hyphenation(); await loadHyphenation(); draw(); }),
+  hyphenationOn: () => graphText.hyphenationOn(),
+  autocorrectOptions: () => guard('AutoCorrect', async () => {
+    const next = await autocorrectOptions(autocorrectSettings(settings().autocorrect));
+    if (next) await updateSettings({ autocorrect: next });
+  }),
+  formsDialog: (which) => guard('Forms', () => ({
+    control: () => controlProperties(formsHost(), toast),
+    form: () => formProperties(formsHost()),
+    navigator: () => formNavigator(formsHost()),
+    order: () => activationOrder(formsHost(), toast),
+  })[which]()),
+  developmentTools: () => guard('Development Tools', graphText.developmentTools),
+  redactedPdf: (mode) => guard('Export', () => redactedPdf(mode)),
+  xmlFilters: () => guard('XML Filter Settings', xmlFilterSettings),
   customize: async () => {
     const next = await customizeDialog(menus, settings().keyboard);
     if (!next) return;
@@ -1333,14 +1796,27 @@ const menus = graphsMenus({
   undo: () => step(-1),
   redo: () => step(1),
   selectAll: () => { interaction.selection = new Set(model.nodes.map((n) => n.id)); drawing.layer.selection = new Set(model.objects.map((o) => o.id)); draw(); },
-  togglePages: () => { el('pages-pane').hidden = !el('pages-pane').hidden; },
-  pagesShown: () => !el('pages-pane').hidden,
+  bar: (which) => view.bars.toggle(which),
+  userInterface: () => guard('User Interface', view.bars.choose),
+  barShown: (which) => view.bars.shown(which),
+  quality: (value) => view.quality.set(value),
+  qualityIs: (value) => view.quality.is(value),
+  viewMode: (m) => view.mode(m),
+  viewModeIs: (m) => view.modeIs(m),
+  zoomTo: (how) => (typeof how === 'number' ? view.zoom.percent(how) : view.zoom[how]()),
+  zoomIs: (n) => view.zoom.is(n),
+  viewOn: (key) => view.option(key),
+  viewToggle: (key) => view.toggle(key),
+  deck: (id) => view.deck(id, properties),
+  deckOn: (id) => view.deckIs(id),
+  togglePages: () => view.bars.toggle('pages'),
+  pagesShown: () => view.bars.shown('pages'),
   deleteSelection: () => deleteSelection(),
   toggleComments: () => { commentsHidden = !commentsHidden; draw(); },
   commentsShown: () => !commentsHidden,
   zoomIn: () => { renderer.zoomCentre(1.25); draw(); },
   zoomOut: () => { renderer.zoomCentre(1 / 1.25); draw(); },
-  fit: () => { renderer.fit(model); draw(); },
+  fit: () => view.zoom.optimal(),
   addNode: () => addNode(),
   diagramFromTable: () => guard('Diagram from a table', diagramFromTable),
   liveValue: () => guard('Live value', liveValueDialog),
@@ -1356,7 +1832,11 @@ const menus = graphsMenus({
   settings: () => guard('Settings', openSettings),
   about: async () => aboutDialog({ name: 'GRT Graphs', version: (await runtimeInfo()).version }),
   licences: () => licencesDialog({ name: 'GRT Graphs' }),
+  help: () => openHelp(),
   inspect: () => guard('Inspect', inspectDiagram),
+  signPdf: () => guard('Sign Existing PDF', () => signExistingPdf({
+    pickToOpen, pickToSave, readBytes, writeBytes, trusted: () => trustedOf(settings()), toast,
+  })),
   signatures: () => guard('Digital signatures', () => showSignatures({
     title: 'Digital signatures',
     check: (trusted) => (signedPackage ? packageSignatures(signedPackage, trusted) : []),
@@ -1374,11 +1854,19 @@ const menus = graphsMenus({
   diagramText: () => toggleDiagramText(),
   diagramTextShown: () => !el('diagram-text').hidden,
 });
+addWindowMenu(menus, tabs);
 createMenubar(el('menubar'), menus);
+tabs.install().catch(() => {});
+installHelp({ name: 'GRT Graphs', about: 'diagram', menus });
 toolbars = wireToolbars(document.querySelector('.toolbars'), menus);
 
 // A comment's mark opens it; Ctrl and a click on a linked node shows where the link goes.
 canvas.addEventListener('mousedown', (event) => {
+  // A form control in use takes its own presses, to be filled in.
+  if (drawing.forms.inUse() && event.target.closest?.('.control-live')) {
+    event.stopImmediatePropagation();
+    return;
+  }
   const mark = event.target.closest?.('.comment-mark');
   if (mark) {
     event.preventDefault();
@@ -1429,6 +1917,30 @@ for (const [id, kind] of [['shape-picker', 'shape'], ['style-picker', 'style'], 
     event.target.value = '';
   };
 }
+
+const copied = () => model.copyOf(interaction.selection, drawing.layer.selection);
+
+installObjectClipboard({
+  kind: 'graphs',
+  busy: () => isDialogOpen() || isPaletteOpen() || isPrintPreviewOpen(),
+  chosen: () => { const { nodes, objects } = copied(); return nodes.length + objects.length > 0; },
+  collect: () => { const payload = copied(); return { payload, text: [...payload.nodes, ...payload.objects].map((x) => x.text).filter((t) => typeof t === 'string' && t).join('\n') }; },
+  remove: () => change(() => {
+    const { nodes, objects } = copied();
+    model.deleteNodes(nodes.map((n) => n.id));
+    model.deleteObjects(objects.map((o) => o.id));
+    interaction.selection.clear();
+    drawing.layer.selection = new Set();
+  }),
+  put: (payload) => change(() => {
+    const made = model.paste(payload);
+    interaction.selection = new Set(made.nodes);
+    drawing.layer.selection = new Set(made.objects);
+  }),
+  putText: (held) => graphText.pasteText(held),
+  putPicture: (bytes, type) => drawing.insert.picture({ bytes, type }),
+  run: (fn) => guard('Paste', fn),
+});
 
 document.addEventListener('keydown', (event) => {
   if (isDialogOpen() || isPaletteOpen() || isPrintPreviewOpen()) return;
@@ -1512,9 +2024,9 @@ window.addEventListener('resize', () => draw());
 
   if (info.ephemeral) el('ephemeral-note').classList.remove('hidden');
   model.meta.snapToGrid = prefs.snapToGrid;
-  renderer.layers.grid.style.display = prefs.showGrid ? '' : 'none';
 
   interaction.attach(model);
+  view.apply();
   keeper.watch(model);
   draw();
 

@@ -19,6 +19,8 @@ const remaps = [
   [home, '/redacted/home'],
   [cargo, '/redacted/cargo'],
   [root, '/redacted/grt'],
+  // Build scripts put the target folder in the binary: wherever it is, it has the name it has inside the repository.
+  ...(process.env.CARGO_TARGET_DIR ? [[resolve(process.env.CARGO_TARGET_DIR), '/redacted/grt/target']] : []),
 ];
 
 const flags = remaps.map(([from, to]) => `--remap-path-prefix=${from}=${to}`);
@@ -76,8 +78,57 @@ function stageFrontend() {
       writeFileSync(file, out.code);
     }
   };
+  dropUnreached(target);
   walk(target);
   return target;
+}
+
+/** Takes out the scripts no page imports, as the shared core copied into each program holds the others' formats too; any import it cannot follow keeps them all. */
+function dropUnreached(target) {
+  const pages = readdirSync(target).filter((name) => name.endsWith('.html'));
+  const todo = pages.flatMap((page) => [...readFileSync(join(target, page), 'utf8').matchAll(/<script[^>]*\ssrc="([^"]+\.js)"/g)].map((m) => resolve(target, m[1])));
+  const reached = new Set();
+  while (todo.length) {
+    const file = todo.pop();
+    if (reached.has(file) || !existsSync(file)) continue;
+    reached.add(file);
+    const code = readFileSync(file, 'utf8');
+    // PDF.js names its worker only when it runs, and that is never one of our scripts.
+    if (!file.startsWith(join(target, 'vendor')) && /\bimport\s*\(\s*(?!['"][^'"]+['"]\s*\))/.test(code)) return;
+    for (const m of code.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)['"]([^'"]+)['"]/g)) {
+      if (m[1].startsWith('.')) todo.push(resolve(dirname(file), m[1]));
+    }
+  }
+  const scripts = join(target, 'js');
+  if (!existsSync(scripts)) return;
+  const sweep = (folder) => {
+    for (const name of readdirSync(folder)) {
+      const file = join(folder, name);
+      if (statSync(file).isDirectory()) sweep(file);
+      else if (name.endsWith('.js') && !reached.has(file)) rmSync(file);
+    }
+  };
+  sweep(scripts);
+  dropUnnamed(target);
+}
+
+/** Takes out the vendored scripts whose file name no script or page left mentions, however they would be loaded. */
+function dropUnnamed(target) {
+  const vendor = join(target, 'vendor');
+  if (!existsSync(vendor)) return;
+  const texts = [];
+  const gather = (folder) => {
+    for (const name of readdirSync(folder)) {
+      const file = join(folder, name);
+      if (statSync(file).isDirectory()) gather(file);
+      else if (/\.(m?js|html)$/.test(name)) texts.push([file, readFileSync(file, 'utf8')]);
+    }
+  };
+  gather(target);
+  for (const name of readdirSync(vendor).filter((n) => n.endsWith('.js'))) {
+    const file = join(vendor, name);
+    if (!texts.some(([other, text]) => other !== file && text.includes(name))) rmSync(file);
+  }
 }
 
 /** The .deb packages just made, packed again with xz: a fifth smaller than the gzip Tauri uses, and dpkg reads both. */

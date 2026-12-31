@@ -33,7 +33,8 @@ Part of the [GRT Suite](../../README.md). Design document:
 - Unsaved work is kept: a recovery copy after a pause, offered back if the
   program stops, or saving straight onto the file; chosen in Settings
 - Printing: slides, handouts of 2, 3, 4 or 6 slides a page, or notes pages
-- Export to a self-contained HTML file, to PDF, or to SVG
+- Export to a self-contained HTML file or to PDF, and the slide in view to SVG,
+  PNG, JPEG, GIF, BMP, TIFF, WebP, EMF, WMF or EPS
 - The same six themes and the same `Ctrl+K` palette as the rest of the suite
 
 ## Making it look like yours

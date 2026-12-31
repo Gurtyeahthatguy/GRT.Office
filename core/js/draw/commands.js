@@ -4,6 +4,7 @@ import { SHAPE_MENUS, shapeLabel } from './geometry.js';
 import { objectLabel } from './layer.js';
 import {
   arrange, align, distribute, equalize, flip, rotateBy, makeGroup, ungroup, duplicate, convert, convertTo3d, unionBox,
+  place,
 } from './objects.js';
 import { SOLIDS } from './three.js';
 import { showPanel, readFields } from '../panel.js';
@@ -12,7 +13,7 @@ import {
   positionSizeDialog, lineDialog, areaDialog, textAttributesDialog, nameDialog, descriptionDialog, duplicateDialog,
   cropDialog, imageColorDialog, compressDialog, distributeDialog, snapGuideDialog, rotateDialog, sizeCheckDialog, textPathDialog,
 } from './dialogs.js';
-import { FILTERS, FILTER_MENU, decodePixels, encodePixels, rasterizeSvg } from './image-filters.js';
+import { FILTERS, FILTER_MENU, decodePixels, encodePixels, rasterizeSvg, replaceColours } from './image-filters.js';
 
 const GROUP_TITLES = { basic: 'Basic Shapes', symbol: 'Symbol Shapes', arrows: 'Block Arrows', flowchart: 'Flowchart', callout: 'Callout Shapes', stars: 'Stars and Banners' };
 
@@ -35,10 +36,12 @@ export function drawCommands(ctx) {
   const chosen = () => [...layer.chosen(), ...(ctx.alsoChosen?.() ?? [])];
   const one = () => (chosen().length === 1 ? chosen()[0] : null);
   const images = () => chosen().filter((o) => o.kind === 'image');
+  // What a program adds to the choice has no kind of drawing: it is not grouped, nor made a picture, which would lose it.
+  const drawings = () => layer.chosen();
 
   /** One undo step around a change; nothing is recorded when nothing was chosen. */
-  const change = (mutate, need = 1) => {
-    if (chosen().length < need) {
+  const change = (mutate, need = 1, list = chosen) => {
+    if (list().length < need) {
       toast(need > 1 ? `Choose at least ${need} objects first` : 'Choose an object first');
       return false;
     }
@@ -105,12 +108,12 @@ export function drawCommands(ctx) {
     },
     flip: (vertical) => change(() => flip(chosen(), vertical)),
     group: () => change(() => {
-      const members = chosen();
+      const members = drawings();
       const group = makeGroup(members.map((m) => structuredClone(m)), host.makeId());
       layer.removeObjects(members.map((m) => m.id));
       layer.addObject(group);
       layer.selection = new Set([group.id]);
-    }, 2),
+    }, 2, drawings),
     ungroup: () => change(() => {
       const groups = chosen().filter((o) => o.kind === 'group');
       if (!groups.length) { toast('Choose a group first'); return false; }
@@ -131,6 +134,7 @@ export function drawCommands(ctx) {
       if (!how) return;
       change(() => {
         const copies = duplicate(o, how, () => host.makeId());
+        if (!o.kind) { ctx.addOwn?.(copies); return; }
         for (const c of copies) layer.addObject(c);
         layer.selection = new Set(copies.map((c) => c.id));
       });
@@ -140,20 +144,27 @@ export function drawCommands(ctx) {
       change(() => chosen().map((o) => convert(o, to)).some(Boolean) || (toast('Choose a shape, a line or a curve to convert'), false));
     },
     convert3d: (how) => change(() => chosen().map((o) => convertTo3d(o, how)).some(Boolean) || (toast('Choose a shape or a curve to make 3D'), false)),
-    /** 3D Effects: the angles a 3D object is seen from, its depth and its colour. */
+    /** 3D Effects: the angles a 3D object is seen from, its depth and its colour; a flat shape is made 3D first, as Draw's Convert buttons do. */
     effects3d: async () => {
-      const o = chosen().find((x) => x.kind === 'scene3d');
-      if (!o) { toast('Choose a 3D object first'); return; }
+      const solid = chosen().find((x) => x.kind === 'scene3d');
+      const flat = solid ? null : chosen().find((x) => x.kind === 'shape' || x.kind === 'path');
+      if (!solid && !flat) { toast('Choose a 3D object, or a shape to make 3D, first'); return; }
+      const o = solid ?? { rotX: 20, rotY: -30, rotZ: 0, depth: 0.3, color: flat.fillLook?.color ?? '#729fcf' };
       const field = (name, label, value, min, max) => `<label class="field"><span>${label}</span><input type="number" data-field="${name}" min="${min}" max="${max}" step="1" value="${Math.round(value)}"></label>`;
-      const html = `<div class="form-grid">${field('rotX', 'Turn about X (°)', o.rotX ?? 20, -360, 360)}${field('rotY', 'Turn about Y (°)', o.rotY ?? -30, -360, 360)}${field('rotZ', 'Turn about Z (°)', o.rotZ ?? 0, -360, 360)}${field('depth', 'Depth (%)', (o.depth ?? 0.3) * 100, 1, 500)}<label class="field"><span>Colour</span><input type="color" data-field="color" value="${o.color ?? '#729fcf'}"></label></div>`;
+      const make = flat ? '<label class="field"><span>Make it 3D</span><select data-field="how"><option value="extrude">Convert to 3D</option><option value="lathe">Convert to Lathe Object</option></select></label>' : '';
+      const html = `${make}<div class="form-grid">${field('rotX', 'Turn about X (°)', o.rotX ?? 20, -360, 360)}${field('rotY', 'Turn about Y (°)', o.rotY ?? -30, -360, 360)}${field('rotZ', 'Turn about Z (°)', o.rotZ ?? 0, -360, 360)}${field('depth', 'Depth (%)', (o.depth ?? 0.3) * 100, 1, 500)}<label class="field"><span>Colour</span><input type="color" data-field="color" value="${o.color ?? '#729fcf'}"></label></div>`;
       if (!(await showPanel('3D Effects', html, 'OK'))) return;
       const f = readFields();
-      change(() => { Object.assign(o, { rotX: f.rotX, rotY: f.rotY, rotZ: f.rotZ, depth: Math.max(0.01, f.depth / 100), color: f.color }); });
+      change(() => {
+        if (flat && !convertTo3d(flat, f.how === 'lathe' ? 'lathe' : 'extrude')) return false;
+        Object.assign(solid ?? flat, { rotX: f.rotX, rotY: f.rotY, rotZ: f.rotZ, depth: Math.max(0.01, f.depth / 100), color: f.color });
+        return true;
+      });
     },
     /** To Bitmap draws the object as a picture; To Metafile keeps it drawn, as an SVG picture. */
     toPicture: async (to) => {
       const o = one();
-      if (!o || !ctx.images?.put) { toast('Choose one object first'); return; }
+      if (!o?.kind || !ctx.images?.put) { toast('Choose one drawing object first'); return; }
       const svg = drawingSvg({ ...o, x: 0, y: 0, rotation: 0 }, { objects: layer.objects(), image: (x) => ctx.images.href?.(x), standalone: true });
       let resource;
       try {
@@ -165,7 +176,7 @@ export function drawCommands(ctx) {
         return;
       }
       change(() => {
-        const keep = { id: o.id, x: o.x, y: o.y, w: o.w, h: o.h, rotation: o.rotation ?? 0, z: o.z, name: o.name, description: o.description };
+        const keep = { id: o.id, x: o.x, y: o.y, w: o.w, h: o.h, rotation: o.rotation ?? 0, z: o.z, name: o.name, description: o.description, ...(o.redaction ? { redaction: true } : {}) };
         for (const key of Object.keys(o)) delete o[key];
         Object.assign(o, keep, { kind: 'image', resource });
       });
@@ -176,10 +187,8 @@ export function drawCommands(ctx) {
       const f = await positionSizeDialog(o, unit);
       if (!f) return;
       change(() => {
-        const sx = f.w / o.w;
-        const sy = f.h / o.h;
-        Object.assign(o, { x: f.x, y: f.y, w: f.w, h: f.h, rotation: f.rotation });
-        if (o.kind === 'path') o.subpaths = o.subpaths.map((s) => ({ closed: s.closed, nodes: s.nodes.map((n) => ({ x: n.x * sx, y: n.y * sy, ...(n.in ? { in: { x: n.in.x * sx, y: n.in.y * sy } } : {}), ...(n.out ? { out: { x: n.out.x * sx, y: n.out.y * sy } } : {}) })) }));
+        place(o, { x: f.x, y: f.y, w: f.w, h: f.h });
+        o.rotation = f.rotation;
         if (f.keepRatio) o.keepRatio = true; else delete o.keepRatio;
         if (f.protect.position || f.protect.size) o.protect = f.protect; else delete o.protect;
       });
@@ -200,7 +209,7 @@ export function drawCommands(ctx) {
       const o = chosen()[0];
       if (!o) { toast('Choose an object first'); return; }
       const f = await textAttributesDialog(o);
-      if (f) change(() => { for (const x of chosen()) x.textLook = f; });
+      if (f) change(() => { for (const x of chosen()) x.textLook = { ...(x.textLook ?? {}), ...f, ...(x.kind ? {} : { valign: f.anchor }) }; });
     },
     textPath: async () => {
       const o = one();
@@ -304,6 +313,32 @@ export function drawCommands(ctx) {
         change(() => { o.resource = resource; });
       } catch (error) {
         toast(`Could not apply the filter: ${error.message}`);
+      }
+    },
+    /** Tools › Color Replacer: up to four colours of the chosen picture made others, or transparent, as Draw's does. */
+    colorReplace: async () => {
+      const o = images()[0];
+      const source = o && ctx.images?.bytes?.(o);
+      if (!source) { toast('Choose an image first'); return; }
+      const rows = [0, 1, 2, 3].map((i) => `<div class="field-grid"><label class="inline"><input type="checkbox" data-field="on${i}"${i ? '' : ' checked'}> Source color</label>
+        <input type="color" data-field="from${i}" value="${['#ffffff', '#000000', '#ff0000', '#0000ff'][i]}" aria-label="Source color ${i + 1}">
+        <label>Tolerance (%)<input type="number" data-field="tolerance${i}" min="0" max="100" value="10"></label>
+        <label>Replace with<select data-field="mode${i}"><option value="color">Color</option><option value="transparent">Transparent</option></select></label>
+        <input type="color" data-field="to${i}" value="#ffffff" aria-label="Replace with ${i + 1}"></div>`).join('');
+      const ok = await showPanel('Color Replacer', `${rows}
+        <div class="field-grid"><label class="inline"><input type="checkbox" data-field="fillOn"> Transparency</label><input type="color" data-field="fill" value="#ffffff" aria-label="Transparency replaced with"></div>
+        <p class="hint">Each pixel near a source color, within the tolerance, takes the new color; a new picture replaces the old one.</p>`, 'Replace');
+      if (!ok) return;
+      const f = readFields();
+      const rules = [0, 1, 2, 3].filter((i) => f[`on${i}`]).map((i) => ({ from: f[`from${i}`], to: f[`mode${i}`] === 'transparent' ? 'transparent' : f[`to${i}`], tolerance: Number(f[`tolerance${i}`]) }));
+      if (!rules.length && !f.fillOn) return;
+      try {
+        const pixels = await decodePixels(source.bytes, source.type);
+        const made = await encodePixels(replaceColours(pixels, rules, f.fillOn ? f.fill : null), { format: 'png' });
+        const resource = await ctx.images.put(made.bytes, made.type);
+        change(() => { o.resource = resource; });
+      } catch (error) {
+        toast(`Could not replace the colors: ${error.message}`);
       }
     },
     sizeCheck: async () => {

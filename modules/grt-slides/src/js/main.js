@@ -2,10 +2,10 @@
 
 import { inspect } from './core/inspector.js';
 import { slideFindings, cleanSlidesCopy } from './inspect.js';
-import { autoRedactSlides, redactedPresentation, toggleCells, redactedCount } from './redact.js';
+import { autoRedactSlides, redactedPresentation, toggleCells, redactedCount, deep } from './redact.js';
 import { SENSITIVE_KINDS } from './core/sensitive.js';
 import { searchPattern } from './core/find.js';
-import { SlidesModel, FONTS, PRESETS, TRANSITIONS, ALIGNMENTS, LAYOUTS as SLIDE_LAYOUTS } from './model.js';
+import { SlidesModel, FONTS, PRESETS, TRANSITIONS, ALIGNMENTS, LAYOUTS as SLIDE_LAYOUTS, CANVAS_PRESETS } from './model.js';
 import { createProperties } from './core/properties.js';
 import { Renderer } from './render.js';
 import { Interaction } from './interaction.js';
@@ -13,6 +13,12 @@ import { Thumbnails } from './thumbnails.js';
 import { Presentation } from './present.js';
 import { editMarkup, readEdit, parasFor } from './paragraphs.js';
 import { textTools } from './text-tools.js';
+import { slideTools, outlineGroups, fillFromOutline } from './slide-tools.js';
+import { viewTools } from './view-tools.js';
+import { outlineView } from './outline-view.js';
+import { galleryHtml, galleryChoice } from './core/draw/gallery.js';
+import { htmlToRuns } from './text.js';
+import { fieldShown, slideName } from './core/formats/slide-fields.js';
 import { tableTools } from './table-tools.js';
 import { mergeAt } from './tables.js';
 import { findTools } from './find-tools.js';
@@ -21,19 +27,29 @@ import { showLink } from './core/honest-links.js';
 import { textLook } from './export.js';
 import { editInPlace } from './editing.js';
 import { toHtml, slideToSvg, slideToPrintPage } from './export.js';
-import { describeFont, fontMediaType } from './fonts.js';
+import { describeFont, fontMediaType, showFonts } from './fonts.js';
 import { UndoStack } from './core/undo.js';
 import { showPanel, showChoice, readFields, isDialogOpen, escapeHtml } from './core/panel.js';
-import { noteSignatures, packageSignatures, showSignatures } from './core/signatures/ui.js';
-import { readPackage, writePackage } from './core/package.js';
+import { installObjectClipboard } from './core/draw/object-clipboard.js';
+import { toBase64, fromBase64 } from './core/formats/odf.js';
+import { noteSignatures, packageSignatures, showSignatures, trustedOf } from './core/signatures/ui.js';
+import { signExistingPdf } from './core/signatures/sign-ui.js';
+import { readPackage, writePackage, unzipBytes, zipEntries } from './core/package.js';
+import { versionsDialog } from './core/versions.js';
+import { cleanVersions } from './core/formats/odf-versions.js';
+import { documentConverterDialog } from './core/converter-dialog.js';
 import { withPassword, passwordFields, wirePasswordFields, passwordFrom, canProtect, PROTECTION } from './core/protection.js';
 import { readOdp, writeOdp } from './core/formats/odp.js';
 import { readPptx } from './core/formats/pptx-read.js';
 import { writePptx } from './core/formats/pptx-write.js';
 import { readPpt, writePpt } from './core/formats/ppt.js';
+import { readOoo } from './core/formats/ooo-xml.js';
 import { openPalette, isPaletteOpen } from './core/palette.js';
 import { createMenubar, paletteEntries } from './core/menubar.js';
 import { aboutDialog, licencesDialog } from './core/about.js';
+import { installHelp, openHelp } from './core/help.js';
+import { FORMULA_PAGES } from './core/formula-help.js';
+import { Tabs, addWindowMenu } from './core/tabs.js';
 import { templateManager } from './core/template-manager.js';
 import { startCenter } from './core/start-center.js';
 import { searchEverywhere } from './core/everywhere.js';
@@ -43,28 +59,44 @@ import { createStatusBar } from './core/statusbar.js';
 import { NAMES as LANGUAGE_NAMES } from './core/language.js';
 import { createSpellChecker } from './core/spelling.js';
 import { spellingOverItems } from './core/spelling-items.js';
-import { applyEdits } from './core/autocorrect.js';
 import { slidesMenus } from './menus.js';
 import { drawCommands } from './core/draw/commands.js';
 import { naturalSize } from './core/images.js';
 import { decodePixels, encodePixels } from './core/draw/image-filters.js';
+import { exportPicture, PICTURE_EXPORTS, RASTER_EXPORTS } from './core/images/picture-export.js';
 import { makeId } from './ids.js';
 import { THEMES } from './core/theme.js';
 import { Keeper, MODES } from './core/keeper.js';
-import { renderToPdf, mergePdfPages } from './core/pdf.js';
 import { printPreview, pageControls, isPrintPreviewOpen } from './core/print.js';
 import { printablePages, LAYOUTS } from './printing.js';
 import { loadSettings, updateSettings, settings, canPersist } from './settings.js';
 import { stripMetadata, neutralName } from './core/image-metadata.js';
+import { readPicture, extensionFor as pictureExtension } from './core/images/picture-file.js';
 import {
   pickToOpen, pickToSave, readDocument, readResource, writeDocument, writeText,
   writeBytes, readFileBytes, readText, stagePart, clearStaged, fileExists,
-  runtimeInfo, onFilesDropped, baseName, withExtension, toDataUrl, FILTERS, mediaTypeFor,
+  runtimeInfo, onFilesDropped, baseName, withExtension, toDataUrl, pictureUrl, FILTERS, mediaTypeFor,
 } from './io.js';
 import { isTemplate, baseFormat, asTemplate } from './core/formats/templates.js';
 import { chartDialog, slideFormulaDialog, layoutDialog, mastersDialog } from './extras.js';
 import { normaliseChartData } from './core/formats/chart-object.js';
 import { whenMathReady } from './core/math.js';
+import { formulaEditorOptions } from './core/formula-dialog.js';
+import { objectTools } from './object-tools.js';
+import { languageTools, textItems, replaceInItem, autoSpelling, correctTyping } from './language-tools.js';
+import { formTools } from './form-tools.js';
+import { showTools } from './show-tools.js';
+import { animationTools } from './animation-tools.js';
+import { printMasterTools } from './print-masters.js';
+import { slidesToShow } from './show-settings.js';
+import { thesaurusChoice } from './core/proofing-ui.js';
+import { albumPlaces, ALBUM_LAYOUTS, encodeGif, centred } from './media-tools.js';
+import { rasterizeSvg } from './core/draw/image-filters.js';
+import { drawingSvg } from './core/draw/render.js';
+
+// The PDF writer, half a megabyte with pdf-lib, is loaded the first time a PDF is made rather than when the window opens.
+const renderToPdf = async (...args) => (await import('./core/pdf.js')).renderToPdf(...args);
+const mergePdfPages = async (...args) => (await import('./core/pdf.js')).mergePdfPages(...args);
 
 const el = (id) => document.getElementById(id);
 
@@ -74,6 +106,19 @@ const renderer = new Renderer(stage, surface);
 const interaction = new Interaction(surface, renderer);
 const thumbs = new Thumbnails(el('thumbnails'));
 const presentation = new Presentation(el('present-root'));
+/** Tools, Automatic Spell Checking, made once the dictionaries are. */
+let spelling = null;
+/** Insert, Form Control and Tools, Forms, made once the slide's tools are. */
+let forms = null;
+const view = viewTools({
+  model: () => model, renderer, stage, surface, slideId: () => currentSlideId,
+  chosen: () => [...interaction.selection].map((id) => model.element(currentSlideId, id)).filter(Boolean),
+  redraw: () => draw(), toast, change: (fn) => change(fn), settings, updateSettings,
+});
+const outline = outlineView({ model: () => model, host: el('workspace'), change: (fn) => change(fn), goTo: (id) => { if (id !== currentSlideId) { currentSlideId = id; interaction.attach(model, id); thumbs.draw(model, currentSlideId, images); refresh(); } } });
+const inOutline = () => el('workspace').classList.contains('outline');
+/** The deck the sidebar shows, Properties or another. */
+const deckShown = () => el('properties').querySelector('[data-deck][aria-selected="true"]')?.dataset.deck ?? 'properties';
 
 let model = new SlidesModel();
 let undo = new UndoStack(model);
@@ -87,7 +132,7 @@ let imageBytes = new Map();
 
 /** Formats a presentation can be saved back into. */
 const WRITABLE = new Set(['grt', 'odp', 'fodp', 'pptx', 'otp', 'potx', 'ppt', 'pps', 'pot']);
-const OPENABLE = /\.(grt|odp|fodp|pptx|otp|potx|potm|ppt|pps|pot)$/i;
+const OPENABLE = /\.(grt|odp|fodp|pptx|otp|potx|potm|ppt|pps|pot|sxi|sti|sxd|std)$/i;
 
 function formatOf(path) {
   return (/\.([^.\\/]+)$/.exec(path ?? '')?.[1] ?? '').toLowerCase() || null;
@@ -142,20 +187,44 @@ async function guard(label, action) {
 // Drawing
 
 let commentsHidden = false;
+/** Edit › Edit Mode turned off: the presentation is shown and presented, and nothing in it changes. */
+let readOnly = false;
+/** The slide of the last change, for Slide › Jump to Last Edited Slide. */
+let lastEdited = null;
+
+/** What a field shows on the slide in front of you. */
+function shownHere(object) {
+  const index = model.slides.findIndex((s) => s.id === currentSlideId);
+  return fieldShown(object, {
+    number: index >= 0 ? index + 1 : null, count: model.slides.length, name: index >= 0 ? slideName(model.slides[index], index + 1) : null, fileName: model.fileName(),
+  });
+}
 
 function draw() {
-  renderer.draw(model, currentSlideId, interaction.selection, { hideComments: commentsHidden, overlay: interaction.model ? interaction.overlay() : [] }, images);
+  renderer.draw(model, currentSlideId, interaction.selection, { hideComments: commentsHidden, overlay: interaction.model ? interaction.overlay() : [], guidesBehind: settings().snapGuidesFront === false, controls: { design: forms?.design() ?? true } }, images);
   thumbs.draw(model, currentSlideId, images);
+  view.drawRulers();
+  if (inOutline()) outline.render();
+  if (deckShown() === 'navigator' || deckShown() === 'animation') properties.show(deckShown());
   el('notes').value = model.slide(currentSlideId)?.notes ?? '';
   tables.mark();
+  // The text's language, for the hyphenation the browser does and the words the dictionary checks.
+  const lang = spellLanguage();
+  surface.lang = lang && lang !== 'zxx' ? lang : '';
+  spelling?.draw();
   refresh();
 }
 
 /** The grid, snapping and helplines as the settings say. */
 function applyView() {
-  interaction.snapEnabled = settings().snapToGrid;
-  interaction.helplines = settings().helplines;
-  el('surface').classList.toggle('show-grid', Boolean(settings().showGrid));
+  const s = settings();
+  interaction.snapEnabled = s.snapToGrid;
+  interaction.helplines = s.helplines;
+  // View, Snap Guides: what a move is drawn to, and whether the guides show.
+  interaction.snapTargets = { guides: s.snapGuides !== false, borders: Boolean(s.snapBorders), points: Boolean(s.snapPoints), margins: Boolean(s.snapMargins) };
+  interaction.snapLinesShown = s.showSnapGuides !== false;
+  el('surface').classList.toggle('show-grid', Boolean(s.showGrid));
+  view.apply();
 }
 
 /** Where the one element chosen is and how big, in centimetres, as Impress's status bar says. */
@@ -227,12 +296,24 @@ whenMathReady(() => draw());
 el('btn-master-done').onclick = () => doneEditingMaster();
 interaction.onSelectionChange = () => refresh();
 interaction.onCommit = (before) => {
+  // A read-only presentation takes back whatever a drag, a key or a command did to it.
+  if (readOnly) {
+    model.restore(before);
+    draw();
+    toast('The presentation is read-only: Edit, Edit Mode makes it editable');
+    return;
+  }
+  if (model.slides.some((s) => s.id === currentSlideId)) lastEdited = currentSlideId;
   undo.past.push(before);
   if (undo.past.length > undo.limit) undo.past.shift();
   undo.future.length = 0;
   refresh();
 };
 interaction.onEditText = (id, cell) => {
+  if (readOnly) {
+    toast('The presentation is read-only: Edit, Edit Mode makes it editable');
+    return;
+  }
   const element = model.element(currentSlideId, id);
   if (element?.kind === 'chart' || element?.kind === 'formula') {
     editObject(element);
@@ -246,17 +327,34 @@ thumbs.onSelect = (id) => selectSlide(id);
 thumbs.onReorder = (from, to) => change(() => model.moveSlide(from, to));
 
 function selectSlide(id) {
+  settleEdit();
   currentSlideId = id;
   interaction.attach(model, id);
   renderer.fit(model);
   draw();
+  // Tools, Forms, Automatic Control Focus: the slide's first control takes the focus.
+  forms?.focusFirst(surface);
   broadcastIndex();
 }
 
 /** A change as one step to undo; a change that says false made none, and leaves no step. */
 function change(mutate) {
+  if (readOnly) {
+    toast('The presentation is read-only: Edit, Edit Mode makes it editable');
+    return;
+  }
+  settleEdit();
   const before = model.snapshot();
-  if (mutate() === false) {
+  let result;
+  try {
+    result = mutate();
+  } catch (err) {
+    // A change the model refuses, such as deleting the last slide, leaves nothing half done and says why.
+    model.restore(before);
+    toast(err.message ?? String(err), true);
+    return;
+  }
+  if (result === false) {
     model.restore(before);
     return;
   }
@@ -272,26 +370,31 @@ const NEW_TEXT = 'New text';
 function editText(id) {
   const element = model.element(currentSlideId, id);
   if (!element || element.kind !== 'text') return;
+  const slideId = currentSlideId;
 
   const node = surface.querySelector(`[data-id="${id}"]`);
   if (!node) return;
 
   const before = model.snapshot();
 
+  // Tools, AutoCorrect Options: what is typed in the box is put right as it is typed.
+  const typing = (event) => correctTyping(event, language.autocorrect(), node);
+  node.addEventListener('beforeinput', typing);
+
   const finish = editInPlace(node, {
     className: 'editing',
     selectAll: true,
     // A box nobody has typed in yet is replaced by what is typed.
     replace: element.content.map((run) => run.text).join('') === NEW_TEXT,
-    seed: () => { node.innerHTML = editMarkup(element); },
+    seed: () => { node.innerHTML = editMarkup(element, shownHere); },
     read: () => readEdit(node),
     changed: (value) => JSON.stringify(value.content) !== JSON.stringify(element.content)
       || JSON.stringify(value.paras) !== JSON.stringify(parasFor(element)),
     commit: (value) => {
-      model.setContent(currentSlideId, id, value.content, value.paras);
+      model.setContent(slideId, id, value.content, value.paras);
       interaction.onCommit(before);
     },
-    after: () => { activeEdit = null; draw(); },
+    after: () => { node.removeEventListener('beforeinput', typing); activeEdit = null; openEdit = null; draw(); },
     keys: (event, finish) => {
       // Enter belongs to the paragraph being typed, so committing needs the
       // modifier; a text box is the one place in the program where a plain
@@ -311,10 +414,20 @@ function editText(id) {
     },
   });
   activeEdit = { node, id, finish };
+  openEdit = finish;
 }
 
 /** The text box being edited, if one is. */
 let activeEdit = null;
+/** Ends the edit open in a box or a table cell; the menus leave the caret in it, so it does not end by itself. */
+let openEdit = null;
+
+/** Keeps the words still being typed, before a command reads, changes or leaves what is on the slide. */
+function settleEdit() {
+  const finish = openEdit;
+  openEdit = null;
+  finish?.(true);
+}
 
 // The buttons follow the caret in the box being edited, and the keys that format it.
 for (const kind of ['selectionchange', 'keyup']) document.addEventListener(kind, () => { if (activeEdit) toolbars?.refresh(); });
@@ -327,6 +440,33 @@ const text = textTools({
   change: (mutate) => change(mutate),
   toast: (message) => toast(message),
   baseSize: (element) => textLook(element, model).size,
+  shown: (object) => shownHere(object),
+});
+
+const slidesMore = slideTools({
+  model: () => model,
+  slideId: () => currentSlideId,
+  goTo: (id) => selectSlide(id),
+  change: (mutate) => change(mutate),
+  toast: (message) => toast(message),
+  text,
+  select: (ids) => { interaction.selection = new Set(ids); draw(); },
+  chosen: () => [...interaction.selection].map((id) => model.element(currentSlideId, id)).filter(Boolean),
+  editing: () => activeEdit,
+  lastEdited: () => lastEdited,
+  pickPresentation: () => pickToOpen(FILTERS.presentations, 'Insert Slides from File'),
+  readPresentation: (path) => readPresentationFile(path),
+  keepResource: (bytes, name) => keepResource(bytes, name),
+  clipboard: async () => {
+    try {
+      return await window.__TAURI__.core.invoke('clipboard_read');
+    } catch (error) {
+      toast(String(error?.message ?? error), true);
+      return null;
+    }
+  },
+  // Only the text and its bold, italic, underline and colour are read; nothing in the HTML runs.
+  htmlRuns: (html) => htmlToRuns(new DOMParser().parseFromString(html, 'text/html').body),
 });
 
 const tables = tableTools({
@@ -341,6 +481,13 @@ const tables = tableTools({
 });
 /** Spelling with GRT's own dictionaries. */
 const spellChecker = createSpellChecker();
+
+/** The language the text is checked in: the presentation's own, or the dictionary Spelling starts with. */
+function spellLanguage() {
+  return model?.language || settings().spellLanguage;
+}
+
+spelling = autoSpelling({ checker: spellChecker, language: spellLanguage, on: () => settings().autoSpelling !== false, surface: () => surface });
 
 const finder = findTools({
   model: () => model,
@@ -421,13 +568,31 @@ async function inspectPresentation() {
   const copy = cleanSlidesCopy(model, out);
   if (format === 'pdf') {
     const shared = new SlidesModel(copy);
-    const pages = await Promise.all(shared.slides.map((slide) => renderToPdf(slideToPrintPage(shared, slide.id, imageBytes), { audit: false, report: { replaced: 0 } })));
+    // With covered words, vector pictures become pixels, as in Redacted Export: their words could be selected under what lies over them.
+    const covered = out.includes('redact');
+    const bytes = covered ? await pixelPictures(shared) : imageBytes;
+    const pages = await Promise.all(shared.slides.map((slide) => renderToPdf(slideToPrintPage(shared, slide.id, bytes, covered ? new Map() : images), { audit: false, report: { replaced: 0 } })));
     await writeBytes(path, await mergePdfPages(pages));
   } else {
     const { entries } = format === 'odp' ? writeOdp(copy, imageBytes) : writePptx(copy, imageBytes);
     await writePackage(path, entries, {});
   }
   toast(`Wrote the clean copy as ${baseName(path)}`);
+}
+
+/** The presentation's pictures with the vector ones drawn as pixels, at twice the size of their largest frame; one that cannot be drawn stays an empty frame. */
+async function pixelPictures(shared) {
+  const held = new Map(imageBytes);
+  const elements = deep([...shared.slides, ...shared.masters].flatMap((s) => s.elements ?? []));
+  for (const [name, bytes] of imageBytes) {
+    const text = new TextDecoder().decode(bytes);
+    if (!/^\s*</.test(text.slice(0, 64))) continue;
+    const size = naturalSize(bytes) ?? shared.canvas;
+    const frames = elements.filter((e) => e.resource === name);
+    const scale = Math.min(Math.max(...(frames.length ? frames : [shared.canvas]).map((e) => Math.max(e.w / size.w, e.h / size.h))) * 2, 4000 / Math.max(size.w, size.h));
+    try { held.set(name, await rasterizeSvg(text, size.w, size.h, scale)); } catch { held.delete(name); }
+  }
+  return held;
 }
 
 async function redactedExport() {
@@ -445,7 +610,9 @@ async function redactedExport() {
   const copy = redactedPresentation(model.toJSON());
   if (format === 'pdf') {
     const shared = new SlidesModel(copy);
-    const pages = await Promise.all(shared.slides.map((slide) => renderToPdf(slideToPrintPage(shared, slide.id, imageBytes), { audit: false, report: { replaced: 0 } })));
+    // A vector picture is drawn as pixels here: its words would be text to select under anything laid over them.
+    const bytes = await pixelPictures(shared);
+    const pages = await Promise.all(shared.slides.map((slide) => renderToPdf(slideToPrintPage(shared, slide.id, bytes), { audit: false, report: { replaced: 0 } })));
     await writeBytes(path, await mergePdfPages(pages));
   } else {
     const { entries } = format === 'odp' ? writeOdp(copy, imageBytes) : writePptx(copy, imageBytes);
@@ -514,26 +681,37 @@ function addShape() {
   });
 }
 
+/** A picture file of any kind GRT opens, as bytes the presentation keeps: the file itself, its metadata taken out, or GRT's PNG or SVG of it. */
+async function openPicture(path) {
+  const read = await readPicture(await readFileBytes(path), path);
+  if (read.converted) return { ...read, name: `picture.${pictureExtension(read.type)}` };
+  let bytes = read.bytes;
+  try { bytes = stripMetadata(read.bytes); } catch { /* kept as it came */ }
+  return { ...read, bytes, name: path };
+}
+
 function addImage() {
   return guard('Insert image', async () => {
     const path = await pickToOpen(FILTERS.image, 'Choose an image');
     if (!path) return;
 
-    const bytes = stripMetadata(await readFileBytes(path));
-    const name = await neutralName(bytes, path);
+    // The slide in view now, not the one in view when the picture is ready.
+    const slideId = currentSlideId;
+    const picture = await openPicture(path);
+    const name = await neutralName(picture.bytes, picture.name);
 
     // Staged on the Rust side now, written into the container at save time.
-    await stagePart(name, bytes);
-    images.set(name, toDataUrl(bytes, name));
-    imageBytes.set(name, bytes);
+    await stagePart(name, picture.bytes);
+    images.set(name, await pictureUrl(picture.bytes, name));
+    imageBytes.set(name, picture.bytes);
 
     change(() => {
-      const created = model.addElement(currentSlideId, {
+      const created = model.addElement(slideId, {
         kind: 'image', resource: name, x: 300, y: 250, w: 800, h: 500, fit: 'contain',
       });
-      interaction.selection = new Set([created.id]);
+      if (slideId === currentSlideId) interaction.selection = new Set([created.id]);
     });
-    toast(`Inserted ${baseName(path)}`);
+    toast(picture.notes[0] ?? `Inserted ${baseName(path)}`);
   });
 }
 
@@ -548,23 +726,29 @@ async function addChart() {
   });
 }
 
+/** The formula editor's settings kept with Slides', and Tools › Import Formula reading a .mml or .odf file. */
+const formulaOptions = () => formulaEditorOptions({
+  get: () => settings().formulaEditor, set: (prefs) => { updateSettings({ formulaEditor: prefs }); }, pickToOpen, readText, readBytes: readFileBytes,
+  openPackage: async (path) => (await withPassword(baseName(path), (password) => readPackage(path, { password })))?.value ?? null,
+});
+
 async function addFormula() {
-  const formula = await slideFormulaDialog();
+  const formula = await slideFormulaDialog(null, formulaOptions());
   if (!formula) return;
   change(() => {
-    const created = model.addElement(currentSlideId, { kind: 'formula', x: 460, y: 390, w: 1000, h: 300, ...formula });
+    const created = model.addElement(currentSlideId, { kind: 'formula', x: 460, y: 390, w: 1000, h: 300, ...formula, ...(formula.format ? {} : { format: undefined }) });
     interaction.selection = new Set([created.id]);
   });
 }
 
 /** Opens the dialog of a chart or formula, asked for by a double click. */
 async function editObject(element) {
-  const next = element.kind === 'chart' ? await chartDialog(element) : await slideFormulaDialog(element);
+  const next = element.kind === 'chart' ? await chartDialog(element) : await slideFormulaDialog(element, formulaOptions());
   if (!next) return;
   change(() => {
     const target = model.element(currentSlideId, element.id);
     if (!target) return;
-    if (element.kind === 'formula') delete target.mathml;
+    if (element.kind === 'formula') { delete target.mathml; delete target.format; if (!next.format) delete next.format; }
     Object.assign(target, element.kind === 'chart' ? { ...next, data: normaliseChartData(next.data) } : next);
   });
 }
@@ -635,17 +819,18 @@ function editCell(elementId, row, col) {
   if (!cell) return;
 
   const before = model.snapshot();
+  const slideId = currentSlideId;
 
-  editInPlace(cell, {
+  openEdit = editInPlace(cell, {
     className: 'editing-cell',
     seed: () => { cell.textContent = element.cells[row][col]; },
     read: () => cell.textContent,
     changed: (text) => text !== element.cells[row][col],
     commit: (text) => {
-      model.setCell(currentSlideId, elementId, row, col, text);
+      model.setCell(slideId, elementId, row, col, text);
       interaction.onCommit(before);
     },
-    after: () => draw(),
+    after: () => { openEdit = null; draw(); },
     keys: (event, finish) => {
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
@@ -723,6 +908,8 @@ async function editSection() {
 
 // Fonts
 
+const loadFonts = () => showFonts(model.fonts, images, () => draw());
+
 /** Adds a font file to the document. */
 async function addFont() {
   const path = await pickToOpen(FILTERS.font, 'Choose a font file');
@@ -764,6 +951,7 @@ async function addFont() {
 
   const family = file.replace(/\.[^.]+$/, '');
   change(() => model.addFont(family, resource));
+  loadFonts();
   toast(`${family} added: choose it in Design or for the selection`);
 }
 
@@ -792,6 +980,11 @@ function applyStyle(style) {
 }
 
 function step(direction) {
+  if (readOnly) {
+    toast('The presentation is read-only: Edit, Edit Mode makes it editable');
+    return;
+  }
+  settleEdit();
   if (direction > 0 ? undo.redo() : undo.undo()) {
     interaction.selection.clear();
     // The slide the user was on may not exist any more after an undo.
@@ -805,6 +998,7 @@ function step(direction) {
 
 function newDocument() {
   model = new SlidesModel();
+  renderer.reset();
   file = { format: 'grt', losses: [], confirmed: false, password: null };
   signedPackage = null;
   undo = new UndoStack(model);
@@ -817,6 +1011,37 @@ function newDocument() {
   renderer.fit(model);
   document.title = 'GRT Slides';
   draw();
+}
+
+/** File › Wizards › Presentation: a new presentation of a look, a size and a transition, its slides from an outline. */
+async function presentationWizard() {
+  const options = (entries) => entries.map(([id, label], i) => `<option value="${escapeHtml(id)}"${i ? '' : ' selected'}>${escapeHtml(label)}</option>`).join('');
+  const ok = await showPanel('Presentation Wizard', `
+    <div class="form-grid">
+      <label for="pw-look">Look</label><select id="pw-look" data-field="look">${options(Object.entries(PRESETS).map(([id, p]) => [id, p.label]))}</select>
+      <label for="pw-size">Slide size</label><select id="pw-size" data-field="size">${options(Object.entries(CANVAS_PRESETS).map(([id, p]) => [id, p.label]))}</select>
+      <label for="pw-transition">Transition</label><select id="pw-transition" data-field="transition">${options(TRANSITIONS.map((t) => [t, t]))}</select>
+    </div>
+    <label>Outline: a slide's title on each line, its points indented below it
+      <textarea data-field="outline" rows="10" placeholder="Our plan&#10;  Where we are&#10;  Where we go&#10;Next steps"></textarea></label>`, 'Create');
+  if (!ok) return;
+  const values = readFields();
+  if (!await keeper.confirmLeave()) return;
+  newDocument();
+  const groups = outlineGroups(values.outline);
+  const size = CANVAS_PRESETS[values.size];
+  if (size) model.setCanvas({ w: size.w, h: size.h }, { scaleElements: false });
+  model.applyPreset(values.look);
+  fillFromOutline(model, groups.length ? groups : [{ title: '', points: [] }]);
+  model.setAllTransitions(values.transition);
+  model.dirty = groups.length > 0;
+  undo = new UndoStack(model);
+  currentSlideId = model.slides[0].id;
+  interaction.attach(model, currentSlideId);
+  renderer.fit(model);
+  draw();
+  loadFonts();
+  toast(`A new presentation of ${model.slides.length} slide(s)`);
 }
 
 /** New and Open drop the current document: ask first if it has unsaved work. */
@@ -836,6 +1061,7 @@ async function loadDocument(path, password = null) {
   if (!raw) throw new Error('This document has no presentation content');
 
   model = new SlidesModel(JSON.parse(raw));
+  renderer.reset();
   undo = new UndoStack(model);
   keeper.watch(model);
 
@@ -846,7 +1072,7 @@ async function loadDocument(path, password = null) {
   await clearStaged();
   for (const name of resources ?? []) {
     const bytes = await readResource(path, name, password);
-    images.set(name, toDataUrl(bytes, name));
+    images.set(name, await pictureUrl(bytes, name));
     imageBytes.set(name, bytes);
     await stagePart(name, bytes);
   }
@@ -855,6 +1081,7 @@ async function loadDocument(path, password = null) {
   interaction.attach(model, currentSlideId);
   renderer.fit(model);
   draw();
+  loadFonts();
 }
 
 async function openPath(path) {
@@ -876,11 +1103,13 @@ async function openPath(path) {
 async function importDocument(path, given) {
   const template = isTemplate(given);
   const format = baseFormat(given);
-  if (!['odp', 'fodp', 'pptx', 'ppt', 'pps', 'pot', 'dps', 'dpt'].includes(format)) throw new Error(`GRT Slides does not open .${format} files`);
+  if (!['odp', 'fodp', 'pptx', 'ppt', 'pps', 'pot', 'dps', 'dpt', 'sxi', 'sxd'].includes(format)) throw new Error(`GRT Slides does not open .${format} files`);
   let signed = null;
   const opened = await withPassword(baseName(path), async (password) => {
     if (format === 'fodp') return readOdp(await readText(path));
     if (['ppt', 'pps', 'pot', 'dps', 'dpt'].includes(format)) return readPpt(await readFileBytes(path));
+    // OpenOffice.org 1.0, a drawing opened as Impress opens one: its pages as slides.
+    if (format === 'sxi' || format === 'sxd') return readOoo(await readPackage(path), readOdp, format === 'sxd' ? { as: 'presentation' } : {});
     const pkg = await readPackage(path, { password });
     const read = format === 'odp' ? readOdp(pkg) : readPptx(pkg);
     signed = await noteSignatures(pkg, read.losses, settings());
@@ -898,11 +1127,12 @@ async function importDocument(path, given) {
     try {
       bytes = stripMetadata(original);
     } catch { /* kept as it came */ }
-    images.set(name, toDataUrl(bytes, name));
+    images.set(name, await pictureUrl(bytes, name));
     imageBytes.set(name, bytes);
     await stagePart(name, bytes);
   }
   model = new SlidesModel(result.document);
+  renderer.reset();
   signedPackage = template ? null : signed;
   // A template starts a new presentation: nothing is saved back into it unless asked.
   model.path = template ? null : path;
@@ -913,6 +1143,7 @@ async function importDocument(path, given) {
   interaction.attach(model, currentSlideId);
   renderer.fit(model);
   draw();
+  loadFonts();
   document.title = template ? `Untitled, from ${baseName(path)} - GRT Slides` : `${baseName(path)} - GRT Slides`;
 
   if (result.losses.empty) {
@@ -925,6 +1156,119 @@ async function importDocument(path, given) {
     ${result.losses.html()}
     <p class="fp-note">Saving over the file would lose these for good, so it
     asks first; saving as a GRT document keeps everything that did come across.</p>`);
+}
+
+/** Another presentation read whole, for Insert Slide from File: its document and its pictures, or null without its password. */
+async function readPresentationFile(path) {
+  const format = baseFormat(formatOf(path));
+  if (format === 'grt') {
+    const opened = await withPassword(baseName(path), async (password) => {
+      const { parts, resources } = await readDocument(path, password);
+      const raw = parts['content/main.json'];
+      if (!raw) throw new Error('That document has no presentation content');
+      const kept = new Map();
+      for (const name of resources ?? []) kept.set(name, await readResource(path, name, password));
+      return { document: JSON.parse(raw), images: kept };
+    });
+    return opened?.value ?? null;
+  }
+  if (!['odp', 'fodp', 'pptx', 'ppt', 'pps', 'pot', 'dps', 'dpt', 'sxi', 'sxd'].includes(format)) throw new Error(`GRT Slides does not open .${format} files`);
+  const opened = await withPassword(baseName(path), async (password) => {
+    if (format === 'fodp') return readOdp(await readText(path));
+    if (['ppt', 'pps', 'pot', 'dps', 'dpt'].includes(format)) return readPpt(await readFileBytes(path));
+    // OpenOffice.org 1.0, a drawing opened as Impress opens one: its pages as slides.
+    if (format === 'sxi' || format === 'sxd') return readOoo(await readPackage(path), readOdp, format === 'sxd' ? { as: 'presentation' } : {});
+    const pkg = await readPackage(path, { password });
+    return format === 'odp' ? readOdp(pkg) : readPptx(pkg);
+  });
+  if (!opened) return null;
+  // Read through the model, so the slides are cleaned as an opened file's are.
+  return { document: new SlidesModel(opened.value.document).toJSON(), images: opened.value.images };
+}
+
+/** A picture or font from another file kept in this presentation under a name of its own, its metadata left behind. */
+async function keepResource(bytes, original) {
+  let clean = bytes;
+  try {
+    clean = stripMetadata(bytes);
+  } catch { /* kept as it came */ }
+  const name = await neutralName(clean, original);
+  await stagePart(name, clean);
+  images.set(name, await pictureUrl(clean, name));
+  imageBytes.set(name, clean);
+  return name;
+}
+
+/** Pictures of a presentation read from a file, kept under this one's names, and the slides pointed at them. */
+async function bringPictures(result) {
+  const names = new Map();
+  for (const [name, bytes] of result.images ?? []) names.set(name, await keepResource(bytes, name));
+  const rename = (element) => {
+    if (names.has(element.resource)) element.resource = names.get(element.resource);
+    if (element.fillLook?.image && names.has(element.fillLook.image)) element.fillLook.image = names.get(element.fillLook.image);
+    for (const child of element.children ?? []) rename(child);
+  };
+  for (const holder of [...(result.document.slides ?? []), ...(result.document.masters ?? [])]) {
+    for (const element of holder.elements ?? []) rename(element);
+    if (names.has(holder.backgroundImage)) holder.backgroundImage = names.get(holder.backgroundImage);
+  }
+  return result.document;
+}
+
+/** File › Versions: each version an .odp of the whole presentation, made and read in memory, kept in the file as LibreOffice keeps them. */
+function versionsHost() {
+  const read = async (index) => readOdp(await unzipBytes(model.versions[index].data));
+  return {
+    format: 'ODP',
+    list: () => model.versions ?? [],
+    kept: () => !model.path || /\.(odp|otp|grt)$/i.test(model.path),
+    add: async (comment) => {
+      const { versions: _kept, ...now } = model.toJSON();
+      const data = await zipEntries(writeOdp(now, imageBytes).entries);
+      model.versions = cleanVersions([...(model.versions ?? []), { comment, data }]);
+      model.dirty = true;
+      refresh();
+      toast(`Version ${model.versions.length} kept, in the file once it is saved`);
+    },
+    remove: (index) => {
+      model.versions = model.versions.filter((_, i) => i !== index);
+      model.dirty = true;
+      refresh();
+    },
+    restore: async (index) => {
+      const doc = await bringPictures(await read(index));
+      change(() => {
+        const { versions, path } = model;
+        model.load({ ...doc, versions: [] });
+        Object.assign(model, { versions, path, dirty: true });
+        currentSlideId = model.slides[0].id;
+        interaction.attach(model, currentSlideId);
+      });
+      renderer.fit(model);
+      draw();
+      toast(`Back to version ${index + 1}; Undo goes back again`);
+    },
+    saveAs: async (index) => {
+      const destination = await pickToSave(`Version ${index + 1}.odp`, FILTERS.odp, 'Save Version As');
+      if (!destination) return;
+      await writeBytes(destination, model.versions[index].data);
+      toast(`Saved ${baseName(destination)}`);
+    },
+    toast,
+  };
+}
+
+/** File › Wizards › Document Converter: a presentation written again in another format, beside nothing it would overwrite. */
+async function convertPresentation(source, folder, target) {
+  const name = baseName(source);
+  const out = `${folder.replace(/[\\/]+$/, '')}/${name.replace(/\.[^.]+$/, '')}.${target}`;
+  if (await fileExists(out)) return { name, written: false, losses: [], error: `${baseName(out)} is already in that folder, so it was left as it is` };
+  const read = await readPresentationFile(source);
+  if (!read) return { name, written: false, losses: [], error: 'its password was not given' };
+  const json = { ...new SlidesModel(read.document).toJSON(), fileName: baseName(out) };
+  const { entries, losses } = target === 'pptx' ? writePptx(json, read.images) : writeOdp(json, read.images);
+  await writePackage(out, entries, {});
+  return { name, written: true, losses: losses.lines() };
 }
 
 /** Opens a recovery copy as the document it was, with its changes unsaved. */
@@ -1020,7 +1364,8 @@ async function writeAs(path, format, password = null) {
     await writeDocument(path, documentParts(), password);
     return [];
   }
-  const json = model.toJSON();
+  // The name the file will have, for the File Name fields it holds.
+  const json = { ...model.toJSON(), fileName: baseName(path) };
   if (format === 'fodp') {
     const { text, losses } = writeOdp(json, imageBytes, { flat: true });
     await writeText(path, text);
@@ -1043,7 +1388,11 @@ async function writeAs(path, format, password = null) {
  * onto the file. Resolves false when nothing was saved.
  */
 async function save(forceDialog, { silent = false } = {}) {
-  let path = forceDialog ? null : model.path;
+  outline.keep();
+  // Autosave does not take the caret from whoever is typing.
+  if (!silent) settleEdit();
+  // A file of a kind GRT only reads is never written over: it asks where to save.
+  let path = forceDialog || !WRITABLE.has(file.format) ? null : model.path;
   let format = file.format;
   let password = file.password;
   if (!path) {
@@ -1102,6 +1451,9 @@ async function printDeck() {
   });
 }
 
+/** The pictures the current slide is exported as, past SVG. */
+const SLIDE_PICTURES = ['png', 'jpg', 'gif', 'bmp', 'tiff', 'webp', 'emf', 'wmf', 'eps'];
+
 async function exportDocument() {
   const confirmed = await showPanel('Export', `
     <div class="form-grid">
@@ -1110,7 +1462,10 @@ async function exportDocument() {
         <option value="html">HTML: one file, opens anywhere</option>
         <option value="pdf">PDF: one page per slide</option>
         <option value="svg">SVG: the current slide</option>
+        ${SLIDE_PICTURES.map((ext) => `<option value="${ext}">${PICTURE_EXPORTS[ext]}: the current slide, ${RASTER_EXPORTS.has(ext) ? 'as an image' : ext === 'eps' ? 'as vectors for print shops' : 'as vectors for Windows programs'}</option>`).join('')}
       </select>
+      <label for="ex-scale">Image scale</label>
+      <input id="ex-scale" type="number" data-field="scale" min="0.25" max="4" step="0.25" value="1" />
     </div>
     <div class="setting">
       <span class="label">Embed the document's fonts (HTML only)
@@ -1139,12 +1494,23 @@ async function exportDocument() {
     await writeText(path, toHtml(model, images, { embedFonts: !!fields.embedFonts }));
   } else if (format === 'svg') {
     await writeText(path, slideToSvg(model, currentSlideId, images));
+  } else if (SLIDE_PICTURES.includes(format)) {
+    const { bytes, losses } = await exportPicture(format, {
+      page: () => slideToPrintPage(model, currentSlideId, imageBytes, images),
+      pixels: async (dpi) => decodePixels(await rasterizeSvg(slideToSvg(model, currentSlideId, images), model.canvas.w, model.canvas.h, dpi / 96)),
+      decode: (picture) => decodePixels(picture, picture[0] === 0xFF ? 'image/jpeg' : 'image/png'),
+    }, { dpi: 96 * Math.min(4, Math.max(0.25, Number(fields.scale) || 1)) });
+    await writeBytes(path, bytes);
+    if (losses.length) {
+      toast(`Exported ${baseName(path)}; ${losses.join('; ')}`, true);
+      return;
+    }
   } else {
     // One page per slide, each through the shared engine.
     const report = { replaced: 0 };
     const pages = await Promise.all(
       model.slides.map((slide) =>
-        renderToPdf(slideToPrintPage(model, slide.id, imageBytes), { audit: false, report })),
+        renderToPdf(slideToPrintPage(model, slide.id, imageBytes, images), { audit: false, report })),
     );
     await writeBytes(path, await mergePdfPages(pages));
     if (report.replaced > 0) {
@@ -1256,7 +1622,7 @@ async function openDesign() {
       </div>`;
   }).join('');
 
-  const confirmed = await showPanel('Design', `
+  const panel = showPanel('Design', `
     <div class="form-grid">
       <label for="d-preset">Start from</label>
       <select id="d-preset" data-field="preset">
@@ -1283,25 +1649,28 @@ async function openDesign() {
       self-sufficient, but font files carry metadata of their own and would
       inflate every export, and that trade is still an open question.
     </p>`, 'Apply');
-  if (!confirmed) return;
+  const shown = readFields();
+  if (!await panel) return;
 
   const fields = readFields();
 
   change(() => {
     if (fields.preset) model.applyPreset(fields.preset);
+    // Over a preset goes only what was changed by hand in the panel.
+    const mine = (key) => !fields.preset || fields[key] !== shown[key];
 
     model.setTheme({
-      background: fields['theme.background'],
-      accent: fields['theme.accent'],
+      ...(mine('theme.background') ? { background: fields['theme.background'] } : {}),
+      ...(mine('theme.accent') ? { accent: fields['theme.accent'] } : {}),
     });
 
     for (const name of ['title', 'body', 'caption']) {
       model.setStyle(name, {
-        size: Math.max(8, Math.min(fields[`${name}.size`] || 32, 200)),
-        color: fields[`${name}.color`],
-        font: fields[`${name}.font`],
-        align: fields[`${name}.align`],
-        bold: !!fields[`${name}.bold`],
+        ...(mine(`${name}.size`) ? { size: Math.max(8, Math.min(fields[`${name}.size`] || 32, 200)) } : {}),
+        ...(mine(`${name}.color`) ? { color: fields[`${name}.color`] } : {}),
+        ...(mine(`${name}.font`) ? { font: fields[`${name}.font`] } : {}),
+        ...(mine(`${name}.align`) ? { align: fields[`${name}.align`] } : {}),
+        ...(mine(`${name}.bold`) ? { bold: !!fields[`${name}.bold`] } : {}),
       });
     }
   });
@@ -1311,7 +1680,6 @@ async function openDesign() {
 
 /** The slide size. */
 async function openCanvasSetup() {
-  const { CANVAS_PRESETS } = await import('./model.js');
   const current = `${model.canvas.w}x${model.canvas.h}`;
 
   const confirmed = await showPanel('Slide size', `
@@ -1321,7 +1689,7 @@ async function openCanvasSetup() {
         ${Object.entries(CANVAS_PRESETS).map(([id, p]) =>
     `<option value="${id}"${current === `${p.w}x${p.h}` ? ' selected' : ''}>`
     + `${p.label}, ${p.w}×${p.h}</option>`).join('')}
-        <option value="custom">Something else…</option>
+        <option value="custom"${Object.values(CANVAS_PRESETS).some((p) => current === `${p.w}x${p.h}`) ? '' : ' selected'}>Something else…</option>
       </select>
       <label for="c-w">Width</label>
       <input id="c-w" type="number" data-field="w" min="200" max="10000"
@@ -1340,7 +1708,9 @@ async function openCanvasSetup() {
   if (!confirmed) return;
 
   const fields = readFields();
-  const preset = CANVAS_PRESETS[fields.preset];
+  // A size typed by hand wins over the entry the list still shows.
+  const typed = fields.w !== model.canvas.w || fields.h !== model.canvas.h;
+  const preset = typed ? null : CANVAS_PRESETS[fields.preset];
   const size = preset ? { w: preset.w, h: preset.h } : { w: fields.w, h: fields.h };
 
   change(() => model.setCanvas(size, { scaleElements: !!fields.scale }));
@@ -1423,6 +1793,7 @@ async function openElementLook() {
         <option value="">Follow the style</option>
         ${Object.entries(FONTS).map(([id, f]) =>
     `<option value="${id}"${first.font === id ? ' selected' : ''}>${f.label}</option>`).join('')}
+        ${model.fonts.map((f) => `<option value="${escapeHtml(f.id)}"${first.font === f.id ? ' selected' : ''}>${escapeHtml(f.name)}</option>`).join('')}
       </select>
     </div>
     <div class="setting">
@@ -1458,7 +1829,7 @@ async function openElementLook() {
       colour: fields.inheritColour ? '' : fields.colour,
       fill: fields.inheritFill ? '' : fields.fill,
     });
-    if (fields.font) model.setElementFont(currentSlideId, ids, fields.font);
+    model.setElementFont(currentSlideId, ids, fields.font);
     model.setElementText(currentSlideId, ids, {
       size: Number(fields.size) || null, align: fields.align || null, valign: fields.valign,
     });
@@ -1508,7 +1879,7 @@ async function keepPicture(bytes, type) {
 const drawing = drawCommands({
   layer: interaction,
   host: {
-    snapshot: () => model.snapshot(), commit: (before) => interaction.onCommit(before), redraw: () => draw(), makeId: () => makeId('e'),
+    snapshot: () => { settleEdit(); return model.snapshot(); }, commit: (before) => interaction.onCommit(before), redraw: () => draw(), makeId: () => makeId('e'),
     page: () => model.canvas, selectionChanged: () => refresh(),
   },
   toast,
@@ -1533,6 +1904,142 @@ const drawing = drawCommands({
   },
   guides: { add: (g) => model.addSnapGuide(currentSlideId, g) },
 });
+
+/** A sound or a film kept with the presentation: its bytes only, as it is never drawn or played. */
+async function keepMedia(bytes, original) {
+  const name = await neutralName(bytes, original);
+  await stagePart(name, bytes);
+  imageBytes.set(name, bytes);
+  return name;
+}
+
+forms = formTools({
+  model: () => model,
+  slide: () => model.slide(currentSlideId),
+  change: (fn) => change(fn),
+  toast,
+  select: (ids) => { interaction.selection = new Set(ids); interaction.onSelectionChange(); draw(); },
+  redraw: () => draw(),
+  chosen: () => [...interaction.selection].map((id) => model.element(currentSlideId, id)).filter(Boolean),
+  pickPicture: async () => {
+    const path = await pickToOpen(FILTERS.image, 'Choose a picture for the control');
+    if (!path) return null;
+    const picture = await openPicture(path);
+    if (picture.bytes.length > 8_000_000) { toast('The picture is too large for a control'); return null; }
+    const url = toDataUrl(picture.bytes, picture.converted ? picture.name : baseName(path));
+    return /^data:image\/(png|jpeg|gif|webp);base64,/.test(url) ? url : (toast('An image control takes a PNG, JPEG, GIF or WebP picture'), null);
+  },
+  // File Selection keeps the name of the file chosen; the file itself is never read.
+  pickFile: async () => { const path = await pickToOpen([{ name: 'All files', extensions: ['*'] }], 'Choose a file'); return path ? baseName(path) : null; },
+});
+for (const kind of ['change', 'click']) surface.addEventListener(kind, (event) => forms.use(event));
+
+const animation = animationTools({
+  model: () => model, slide: () => model.slide(currentSlideId), selection: () => [...interaction.selection], change: (fn) => change(fn), toast,
+  surface: () => surface, redraw: () => properties.show('animation'),
+});
+const printMasters = printMasterTools({ model: () => model, images: () => images, change: (fn) => change(fn) });
+
+const shows = showTools({ model: () => model, change: (fn) => change(fn), toast, present: (options) => present(0, options) });
+
+const language = languageTools({
+  model: () => model,
+  chosen: () => [...interaction.selection].map((id) => model.element(currentSlideId, id)).filter(Boolean),
+  change: (fn) => change(fn),
+  toast,
+  settings,
+  update: updateSettings,
+});
+
+const objects = objectTools({
+  model: () => model,
+  slideId: () => currentSlideId,
+  chosen: () => [...interaction.selection].map((id) => model.element(currentSlideId, id)).filter(Boolean),
+  change: (fn) => change(fn),
+  toast,
+  select: (ids) => { interaction.selection = new Set(ids); draw(); },
+  keep: (bytes, name, type) => (/^(audio|video)\//.test(type ?? '') ? keepMedia(bytes, name) : keepResource(bytes, name)),
+  bytes: (resource) => imageBytes.get(resource) ?? null,
+  href: (resource) => images.get(resource) ?? null,
+  pickMedia: async () => {
+    const path = await pickToOpen(FILTERS.media, 'Insert Audio or Video');
+    return path ? { bytes: await readFileBytes(path), name: baseName(path) } : null;
+  },
+  saveBytes: async (bytes, name) => {
+    const path = await pickToSave(name, [{ name: 'Sound or film', extensions: [name.split('.').pop() || 'bin'] }], 'Save Audio or Video');
+    if (path) { await writeBytes(path, bytes); toast(`Saved ${baseName(path)}`); }
+  },
+  slides: () => model.slides,
+});
+
+/** Insert, Media, Photo Album: pictures chosen together, each slide holding one, two or four, with their names under them when asked. */
+async function photoAlbum() {
+  const picked = await window.__TAURI__.core.invoke('plugin:dialog|open', { options: { title: 'Photo Album', multiple: true, directory: false, filters: FILTERS.image } });
+  const paths = (Array.isArray(picked) ? picked : picked ? [picked] : []).map((x) => (typeof x === 'string' ? x : x?.path)).filter(Boolean).slice(0, 500);
+  if (!paths.length) return;
+  const html = `<p>${paths.length} picture${paths.length === 1 ? '' : 's'} chosen.</p>
+    <label class="field"><span>Slide layout</span><select data-field="per">${Object.entries(ALBUM_LAYOUTS).map(([n, label]) => `<option value="${n}">${label}</option>`).join('')}</select></label>
+    <label class="inline"><input type="checkbox" data-field="captions"> Add caption to each slide</label>
+    <label class="inline"><input type="checkbox" data-field="ratio" checked> Keep aspect ratio</label>`;
+  if (!(await showPanel('Create Photo Album', html, 'Insert Slides'))) return;
+  const f = readFields();
+  const pictures = [];
+  for (const path of paths) {
+    const resource = await keepResource(await readFileBytes(path), path);
+    pictures.push({ resource, size: naturalSize(imageBytes.get(resource)) ?? { w: 4, h: 3 }, name: baseName(path) });
+  }
+  const places = albumPlaces(pictures.map((p) => p.size), { perSlide: Number(f.per), captions: f.captions === true, keepRatio: f.ratio !== false, canvas: model.canvas });
+  change(() => {
+    let at = model.slides.findIndex((s) => s.id === currentSlideId) + 1;
+    const made = [];
+    places.forEach((place, i) => {
+      if (!made[place.slide]) { made[place.slide] = model.addSlide(at, 'blank'); at += 1; }
+      const slideId = made[place.slide].id;
+      model.addElement(slideId, { kind: 'image', resource: pictures[i].resource, fit: f.ratio === false ? 'fill' : 'contain', x: place.x, y: place.y, w: place.w, h: place.h });
+      if (place.caption) model.addElement(slideId, { kind: 'text', style: 'caption', content: [{ text: pictures[i].name.replace(/\.[^.]+$/, '') }], align: 'center', ...place.caption });
+    });
+    currentSlideId = made[0].id;
+    interaction.attach(model, currentSlideId);
+  });
+  toast(`${places.length} picture${places.length === 1 ? '' : 's'} on ${Math.max(...places.map((p) => p.slide)) + 1} new slides`);
+}
+
+/** Insert, Media, Animated Image: the pictures and drawings chosen, back to front, as the frames of one animated picture. */
+async function animatedImage() {
+  const chosen = [...interaction.selection].map((id) => model.element(currentSlideId, id)).filter((e) => e && (e.kind === 'image' || ['shape', 'path', 'group', 'scene3d'].includes(e.kind)))
+    .sort((a, b) => (a.z ?? 0) - (b.z ?? 0));
+  if (chosen.length < 2) { toast('Choose two or more pictures or drawings, one for each frame'); return; }
+  const html = `<p>${chosen.length} frames, in the order the objects lie, from back to front.</p>
+    <label class="field"><span>Duration of each frame (seconds)</span><input type="number" data-field="delay" min="0.02" max="60" step="0.1" value="0.5"></label>
+    <label class="field"><span>Loop count (0 repeats for ever)</span><input type="number" data-field="loop" min="0" max="1000" value="0"></label>
+    <p class="hint">The animation is made as a GIF picture and placed over the objects, which stay as they are.</p>`;
+  if (!(await showPanel('Animation', html, 'Create'))) return;
+  const f = readFields();
+  const width = Math.min(1200, Math.round(Math.max(...chosen.map((e) => e.w))));
+  const height = Math.min(1200, Math.round(Math.max(...chosen.map((e) => e.h))));
+  const frames = [];
+  for (const e of chosen) {
+    let bytes;
+    let type = 'image/png';
+    if (e.kind === 'image') {
+      bytes = imageBytes.get(e.resource);
+      type = mediaTypeFor(e.resource);
+    } else {
+      const svg = drawingSvg({ ...e, x: 0, y: 0, rotation: 0 }, { objects: model.slide(currentSlideId).elements, image: (x) => images.get(x.resource), standalone: true, text: e.textPath ? e.pathText : undefined });
+      bytes = await rasterizeSvg(svg, e.w, e.h, 1);
+    }
+    if (!bytes) { toast('A picture chosen is missing'); return; }
+    frames.push(centred(await decodePixels(bytes, type), width, height));
+  }
+  const gif = encodeGif(frames, { delays: frames.map(() => Number(f.delay) || 0.5), loop: Number(f.loop) || 0 });
+  const resource = await keepResource(gif, 'animation.gif');
+  const first = chosen[0];
+  change(() => {
+    const made = model.addElement(currentSlideId, { kind: 'image', resource, fit: 'contain', x: first.x, y: first.y, w: width, h: height });
+    made.name = 'Animation';
+    interaction.selection = new Set([made.id]);
+  });
+}
 
 /** Tools, Minimize Presentation: every picture made again no larger than the slide shows it, as JPEG unless it needs transparency. */
 async function minimizePresentation() {
@@ -1573,8 +2080,9 @@ async function minimizePresentation() {
 async function setBackgroundImage() {
   const path = await pickToOpen(FILTERS.image, 'Choose a background image');
   if (!path) return;
+  const slideId = currentSlideId;
   const resource = await keepPicture(stripMetadata(await readFileBytes(path)), mediaTypeFor(path));
-  change(() => model.setBackgroundImage(currentSlideId, resource));
+  change(() => model.setBackgroundImage(slideId, resource));
 }
 
 /** Slide, Save Background Image: the slide's background picture, to a file. */
@@ -1586,9 +2094,12 @@ async function saveBackgroundImage() {
   if (path) { await writeBytes(path, stripMetadata(bytes)); toast(`Saved ${baseName(path)}`); }
 }
 
+const tabs = new Tabs({ pickFile: () => pickToOpen(FILTERS.presentations, 'Open in a new tab'), currentPath: () => model.path ?? null, toast });
+
 const menus = slidesMenus({
   has: {
     sorter: () => el('workspace').classList.contains('sorter'),
+    outline: inOutline,
     hidden: () => Boolean(model.slide(currentSlideId)?.hidden),
     masterObjects: () => !model.slide(currentSlideId)?.hideMaster,
   },
@@ -1611,31 +2122,12 @@ const menus = slidesMenus({
       setLanguage: (tag) => updateSettings({ spellLanguage: tag }),
       grammar: () => true,
       // Boxes, table cells and notes, slide after slide, as Find goes through them.
-      items: () => model.slides.flatMap((slide, n) => [
-        ...(slide.elements ?? []).flatMap((element) => (element.kind === 'text'
-          ? [{ key: `t|${slide.id}|${element.id}`, label: `Slide ${n + 1}`, text: (element.content ?? []).map((r) => r.text).join('') }]
-          : element.kind === 'table'
-            ? element.cells.flatMap((row, r) => row.map((cell, c) => ({ key: `c|${slide.id}|${element.id}|${r}|${c}`, label: `Slide ${n + 1}, table`, text: String(cell ?? '') })))
-            : [])),
-        { key: `n|${slide.id}`, label: `Slide ${n + 1}, notes`, text: slide.notes ?? '' },
-      ]),
+      items: () => textItems(model),
       show: (issue) => {
         const [kind, slideId, id, row, col] = issue.item.key.split('|');
         finder.show({ kind: { t: 'text', c: 'cell', n: 'notes' }[kind], slideId, id, row: Number(row), col: Number(col), from: issue.from, to: issue.to });
       },
-      replace: (key, from, to, text) => {
-        const [kind, slideId, id, row, col] = key.split('|');
-        change(() => {
-          const slide = model.slides.find((s) => s.id === slideId);
-          if (kind === 'n') model.setNotes(slideId, (slide.notes ?? '').slice(0, from) + text + (slide.notes ?? '').slice(to));
-          const element = slide?.elements?.find((e) => e.id === id);
-          if (kind === 't' && element) model.setContent(slideId, id, applyEdits(element.content ?? [], [{ from, to, text }]), element.paras ?? null);
-          if (kind === 'c' && element) {
-            const cell = String(element.cells[Number(row)][Number(col)] ?? '');
-            model.setCell(slideId, id, Number(row), Number(col), cell.slice(0, from) + text + cell.slice(to));
-          }
-        });
-      },
+      replace: (key, from, to, text) => change(() => replaceInItem(model, key, from, to, text)),
     }),
     customize: async () => {
       const next = await customizeDialog(menus, settings().keyboard);
@@ -1652,11 +2144,21 @@ const menus = slidesMenus({
     deleteSelection: () => deleteSelection(),
     front: () => reorder('front'),
     back: () => reorder('back'),
-    normalView: () => { el('workspace').classList.remove('sorter'); draw(); },
-    sorterView: () => { el('workspace').classList.add('sorter'); draw(); },
+    normalView: () => { settleEdit(); outline.keep(); el('workspace').classList.remove('sorter', 'outline'); renderer.fit(model); draw(); },
+    sorterView: () => { settleEdit(); outline.keep(); el('workspace').classList.remove('outline'); el('workspace').classList.add('sorter'); draw(); },
     masters: () => masters(),
     toggleSidebar: () => { el('notes-panel').classList.toggle('hidden'); },
-    view: async (key) => { await updateSettings({ [key]: !settings()[key] }); applyView(); },
+    view: async (key) => { await updateSettings({ [key]: !settings()[key] }); applyView(); draw(); },
+    views: view,
+    outlineView: () => { settleEdit(); el('workspace').classList.remove('sorter'); el('workspace').classList.add('outline'); draw(); },
+    quality: (q) => view.quality.set(q),
+    deck: (id) => {
+      const panel = el('notes-panel');
+      const open = !panel.classList.contains('hidden') && deckShown() === id;
+      panel.classList.remove('hidden');
+      properties.show(open ? 'properties' : id);
+    },
+    deckOn: (id) => !el('notes-panel').classList.contains('hidden') && deckShown() === id,
     viewOn: (key) => Boolean(settings()[key]),
     addText: () => addText(),
     addImage: () => addImage(),
@@ -1672,6 +2174,9 @@ const menus = slidesMenus({
     comments: notesOnSlides,
     redact: () => redactChosen(),
     inspect: () => guard('Inspect', inspectPresentation),
+    signPdf: () => guard('Sign Existing PDF', () => signExistingPdf({
+      pickToOpen, pickToSave, readBytes: readFileBytes, writeBytes, trusted: () => trustedOf(settings()), toast,
+    })),
     signatures: () => guard('Digital signatures', () => showSignatures({
       title: 'Digital signatures',
       check: (trusted) => (signedPackage ? packageSignatures(signedPackage, trusted) : []),
@@ -1700,6 +2205,16 @@ const menus = slidesMenus({
     masterObjects: () => change(() => model.setMasterObjects(currentSlideId, Boolean(model.slide(currentSlideId)?.hideMaster))),
     stepSlide: (by) => stepSlide(by),
     drawing,
+    objects,
+    language,
+    forms,
+    shows,
+    printMasters,
+    toggleAutoSpelling: async () => { await updateSettings({ autoSpelling: settings().autoSpelling === false }); draw(); },
+    autoSpellingOn: () => settings().autoSpelling !== false,
+    thesaurus: () => text.thesaurus((word) => thesaurusChoice(word, spellLanguage())),
+    photoAlbum: () => guard('Photo Album', photoAlbum),
+    animatedImage: () => guard('Animated Image', animatedImage),
     minimize: () => guard('Minimize', minimizePresentation),
     setBackgroundImage: () => guard('Background', setBackgroundImage),
     saveBackgroundImage: () => guard('Background', saveBackgroundImage),
@@ -1708,15 +2223,54 @@ const menus = slidesMenus({
     presenter: () => guard('Presenter', openPresenter),
     about: async () => aboutDialog({ name: 'GRT Slides', version: (await runtimeInfo()).version }),
     licences: () => licencesDialog({ name: 'GRT Slides' }),
+    help: () => openHelp(),
+    versions: () => guard('Versions', () => versionsDialog(versionsHost())),
+    presentationWizard: () => guard('Presentation Wizard', presentationWizard),
+    converter: () => guard('Document Converter', () => documentConverterDialog({
+      what: 'Presentations',
+      formats: [{ value: 'odp', label: 'OpenDocument presentation (.odp)' }, { value: 'pptx', label: 'PowerPoint presentation (.pptx)' }],
+      pickFiles: async () => {
+        const picked = await window.__TAURI__.core.invoke('plugin:dialog|open', { options: { title: 'Document Converter', multiple: true, directory: false, filters: FILTERS.presentations } });
+        return (Array.isArray(picked) ? picked : picked ? [picked] : []).map((x) => (typeof x === 'string' ? x : x?.path)).filter(Boolean);
+      },
+      pickFolder: async () => {
+        const picked = await window.__TAURI__.core.invoke('plugin:dialog|open', { options: { title: 'Target Folder', multiple: false, directory: true } });
+        return typeof picked === 'string' ? picked : picked?.path ?? null;
+      },
+      convert: convertPresentation,
+    })),
+    slideTools: {
+      insertField: (kind, fixed) => slidesMore.insertField(kind, fixed),
+      editFields: () => guard('Fields', slidesMore.editFields),
+      renameSlide: () => guard('Rename Slide', slidesMore.renameSlide),
+      jumpToLastEdited: () => slidesMore.jumpToLastEdited(),
+      summarySlide: () => slidesMore.summarySlide(),
+      expandSlide: () => slidesMore.expandSlide(),
+      insertFromFile: () => guard('Insert Slide from File', slidesMore.insertFromFile),
+      pasteUnformatted: () => guard('Paste', slidesMore.pasteUnformatted),
+      pasteSpecial: () => guard('Paste', slidesMore.pasteSpecial),
+    },
+    toggleEditMode: () => {
+      if (activeEdit) activeEdit.finish(true);
+      readOnly = !readOnly;
+      el('notes').readOnly = readOnly;
+      toast(readOnly ? 'Read-only: the presentation is shown and presented, and nothing in it changes' : 'The presentation can be edited again');
+      refresh();
+    },
+    readOnly: () => readOnly,
   },
 });
+addWindowMenu(menus, tabs);
 const menubar = createMenubar(el('menubar'), menus);
+tabs.install().catch(() => {});
+installHelp({ name: 'GRT Slides', about: 'presentation', pages: FORMULA_PAGES, menus });
 toolbars = wireToolbars(document.querySelector('.toolbars'), menus);
 statusbar = createStatusBar(el('statusbar'), [
   { key: 'slide', title: 'The slide in front of you', text: () => `Slide ${Math.max(1, model.slides.findIndex((x) => x.id === currentSlideId) + 1)} of ${model.slides.length}` },
   { key: 'selected', title: 'What is selected', text: () => (interaction.selection?.size ? `${interaction.selection.size} selected` : '') },
   { key: 'place', title: 'Position and size of the object chosen', text: () => placeText() },
   { key: 'signature', title: 'The file was opened with digital signatures', text: () => (signedPackage ? 'Signed' : '') },
+  { key: 'mode', title: 'Edit, Edit Mode: whether the presentation can be changed', text: () => (readOnly ? 'Read-only' : '') },
   { key: 'zoom', title: 'How large the slide is shown', text: () => { const w = el('surface').getBoundingClientRect().width; return w && model.canvas?.w ? `${Math.round((w / model.canvas.w) * 100)}%` : ''; } },
   { key: 'master', title: 'The slide master', text: () => { const id = model.slide(currentSlideId)?.master; return (id && model.master(id)?.name) || 'Default'; } },
   { key: 'language', title: 'The language Spelling starts with', text: () => LANGUAGE_NAMES.get(settings().spellLanguage) ?? settings().spellLanguage ?? '' },
@@ -1786,7 +2340,8 @@ listen('grt://presenter-ready', () => {
 listen('grt://presenter-goto', (event) => {
   const at = event.payload?.index ?? 0;
   if (presentation.running) {
-    presentation.go(at);
+    const shownAt = presentation.model.slides.indexOf(model.slides[at]);
+    if (shownAt >= 0) presentation.go(shownAt);
   } else {
     const slide = model.slides[Math.max(0, Math.min(at, model.slides.length - 1))];
     if (slide) selectSlide(slide.id);
@@ -1800,24 +2355,32 @@ listen('grt://presenter-exit', () => {
 
 // Presentation
 
-function present(fromIndex = null) {
-  // Hidden slides stay in the file and out of the show.
+/**
+ * The slide show, of the slides Slide Show Settings names; hidden slides stay in the file and out of the show.
+ * @param {?number} fromIndex null starts from the current slide
+ * @param {{custom?: string, rehearse?: Function}} extra a custom show to run, or the timings to rehearse
+ */
+function present(fromIndex = null, extra = {}) {
+  settleEdit();
+  const settings = extra.custom ? { ...model.show, range: 'custom', custom: extra.custom } : model.show;
   const shown = Object.create(model);
-  shown.slides = model.slides.filter((s) => !s.hidden);
+  shown.slides = slidesToShow(model, settings);
+  // The numbers count every slide of the deck, the hidden ones too.
+  shown.showOf = model.slides;
   if (!shown.slides.length) {
     toast('Every slide is hidden');
     return;
   }
   const from = fromIndex === null ? model.slides.findIndex((s) => s.id === currentSlideId) : fromIndex;
-  const index = Math.max(0, shown.slides.findIndex((s) => model.slides.indexOf(s) >= from));
+  const index = fromIndex === 0 ? 0 : Math.max(0, shown.slides.findIndex((s) => model.slides.indexOf(s) >= from));
   presentation.images = images;
-  presentation.start(shown, index);
+  presentation.start(shown, index, { settings, rehearse: extra.rehearse });
   broadcastDeck();
 }
 
-// The projector tells the second screen where it is, so the two never drift.
+// The projector tells the second screen where it is, by the slide's place in the deck, so the two never drift.
 presentation.onMove = (at) => {
-  if (presenterOpen) emit('grt://index', { index: at });
+  if (presenterOpen) emit('grt://index', { index: model.slides.indexOf(presentation.model?.slides[at]) });
 };
 
 presentation.onExit = () => {
@@ -1835,7 +2398,34 @@ function stepSlide(delta) {
 
 // Events
 
-properties = createProperties(el('properties'), describeSelection);
+/** The sidebar's decks beside Properties: Styles to apply, the Navigator's slides and objects, the Gallery's shapes. */
+const STYLE_NAMES = { title: 'Title', subtitle: 'Subtitle', body: 'Body', caption: 'Caption' };
+const slidesDecks = [
+  { id: 'styles', label: 'Styles', html: () => `<ul class="deck-list">${Object.keys(model.styles).map((key) => `<li><button type="button" data-deck-style="${escapeHtml(key)}">${escapeHtml(STYLE_NAMES[key] ?? key)}</button></li>`).join('')}</ul>`,
+    click: (event) => { const b = event.target.closest('[data-deck-style]'); if (b) applyStyle(b.dataset.deckStyle); } },
+  { id: 'navigator', label: 'Navigator', html: navigatorHtml, click: (event) => {
+    const b = event.target.closest('[data-nav-slide]');
+    if (!b) return;
+    selectSlide(b.dataset.navSlide);
+    if (b.dataset.navElement) { interaction.selection = new Set([b.dataset.navElement]); interaction.onSelectionChange(); draw(); }
+  } },
+  { id: 'animation', label: 'Animation', html: () => animation.html(), click: (event) => animation.click(event) },
+  { id: 'gallery', label: 'Gallery', html: () => galleryHtml(), click: (event) => { const type = galleryChoice(event); if (type) { drawing.act.shape(type); toast('Drag on the slide to draw it'); } } },
+];
+
+/** The Navigator: every slide by its title, and the objects of the one shown. */
+function navigatorHtml() {
+  const words = (e) => (e.kind === 'text' ? (e.content ?? []).map((r) => (r.object ? '' : r.text)).join(' ').replace(/\s+/g, ' ').trim().slice(0, 40) : '');
+  const KIND = { text: 'Text', image: 'Image', shape: 'Shape', path: 'Drawing', line: 'Line', connector: 'Connector', group: 'Group', table: 'Table', chart: 'Chart', formula: 'Formula', media: 'Media' };
+  return `<ul class="deck-list nav-slides">${model.slides.map((slide, i) => {
+    const title = words(slide.elements.find((e) => e.placeholder === 'title') ?? {}) || slideName(slide, i + 1);
+    const here = slide.id === currentSlideId;
+    const objects = here ? `<ul>${slide.elements.map((e) => `<li><button type="button" data-nav-slide="${escapeHtml(slide.id)}" data-nav-element="${escapeHtml(e.id)}">${escapeHtml(e.name || `${KIND[e.kind] ?? e.kind}${words(e) ? `: ${words(e)}` : ''}`)}</button></li>`).join('')}</ul>` : '';
+    return `<li><button type="button" data-nav-slide="${escapeHtml(slide.id)}"${here ? ' aria-current="true"' : ''}>${i + 1}. ${escapeHtml(title)}</button>${objects}</li>`;
+  }).join('')}</ul>`;
+}
+
+properties = createProperties(el('properties'), describeSelection, { decks: slidesDecks });
 
 el('btn-new').onclick = () => guard('New', newDocumentConfirmed);
 el('btn-open').onclick = () => guard('Open', async () => {
@@ -1870,10 +2460,59 @@ el('style-picker').onchange = (event) => {
   event.target.value = '';
 };
 
+const chosenElements = () => [...interaction.selection].map((id) => model.element(currentSlideId, id)).filter(Boolean);
+
+/** Every picture, sound or film some elements show, by name. */
+function resourcesOf(elements, found = new Set()) {
+  for (const e of elements) {
+    for (const name of [e.resource, e.fillLook?.image]) if (typeof name === 'string') found.add(name);
+    if (Array.isArray(e.children)) resourcesOf(e.children, found);
+  }
+  return [...found];
+}
+
+installObjectClipboard({
+  kind: 'slides',
+  busy: () => presentation.running || Boolean(activeEdit) || isDialogOpen() || isPaletteOpen() || isPrintPreviewOpen(),
+  chosen: () => chosenElements().length > 0,
+  collect: () => {
+    const elements = chosenElements();
+    const files = resourcesOf(elements).filter((name) => imageBytes.has(name)).map((name) => [name, toBase64(imageBytes.get(name))]);
+    return { payload: { elements, files }, text: elements.map((e) => SlidesModel.plainText(e)).filter(Boolean).join('\n') };
+  },
+  remove: () => deleteSelection(),
+  put: async ({ elements, files }) => {
+    const slideId = currentSlideId;
+    // Another window's pictures become this presentation's own; the ones it has already are used as they are.
+    const pictures = (Array.isArray(files) ? files : []).filter(([name]) => !imageBytes.has(name)).map(([name, data]) => [String(name), fromBase64(String(data))]);
+    const { slides: [{ elements: ready }] } = await bringPictures({ images: pictures, document: { slides: [{ elements }] } });
+    change(() => {
+      const made = model.pasteElements(slideId, ready);
+      if (slideId === currentSlideId) interaction.selection = new Set(made);
+    });
+  },
+  putText: (held) => slidesMore.pasteText(held),
+  putPicture: async (bytes, type) => {
+    // The slide in view when Paste was asked, not the one in view when the picture is ready.
+    const slideId = currentSlideId;
+    const resource = await keepResource(bytes, `picture.${EXTENSIONS[type] ?? 'png'}`);
+    const size = naturalSize(imageBytes.get(resource)) ?? { w: 800, h: 500 };
+    const { w, h } = model.canvas;
+    const scale = Math.min(1, (w * 0.8) / size.w, (h * 0.8) / size.h);
+    change(() => {
+      const box = { w: Math.round(size.w * scale), h: Math.round(size.h * scale) };
+      const made = model.addElement(slideId, { kind: 'image', resource, fit: 'contain', x: Math.round((w - box.w) / 2), y: Math.round((h - box.h) / 2), ...box });
+      if (slideId === currentSlideId) interaction.selection = new Set([made.id]);
+    });
+  },
+  run: (fn) => guard('Paste', fn),
+});
+
 // Each stretch of typing in the notes is one step to undo.
 let notesTyping = false;
 el('notes').onfocus = () => { notesTyping = false; };
 el('notes').oninput = (event) => {
+  if (readOnly) { event.target.value = model.slide(currentSlideId)?.notes ?? ''; return; }
   if (!notesTyping) {
     notesTyping = true;
     interaction.onCommit(model.snapshot());
@@ -1886,6 +2525,12 @@ document.addEventListener('keydown', (event) => {
   if (presentation.running || isDialogOpen() || isPaletteOpen() || isPrintPreviewOpen()) return;
 
   const target = event.target;
+  // Saving works from the notes and any other field; a box on the slide keeps its keys to itself.
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's' && !target?.isContentEditable) {
+    event.preventDefault();
+    guard('Save', () => save(event.shiftKey));
+    return;
+  }
   if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement
     || target instanceof HTMLSelectElement || target?.isContentEditable) return;
 

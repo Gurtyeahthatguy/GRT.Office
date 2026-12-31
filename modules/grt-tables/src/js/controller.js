@@ -6,6 +6,30 @@ import { inferSchema, createTableSql, quoteIdent } from './schema.js';
 export const PAGE_SIZE = 100;
 export const OBJECTS = '_grt_objects';
 
+const COMMA = /^[-+]?(\d+|\d{1,3}(\.\d{3})+),\d+$|^[-+]?\d{1,3}(\.\d{3})+$/;
+const POINT = /^[-+]?(\d+|\d{1,3}(,\d{3})+)\.\d+([eE][-+]?\d+)?$|^[-+]?\d{1,3}(,\d{3})+$/;
+
+/** How the values of a column are read into its type. The decimal mark is the one its own numbers show, the file's when they do not say. */
+function reader(type, values, fallback) {
+  if (type === 'BOOLEAN') return (raw) => (/^\s*(true|yes|1)\s*$/i.test(raw) ? 1 : /^\s*(false|no|0)\s*$/i.test(raw) ? 0 : raw);
+  if (type !== 'INTEGER' && type !== 'REAL') return (raw) => String(raw);
+  let comma = 0;
+  let point = 0;
+  for (const value of values) {
+    const text = String(value ?? '').trim();
+    const [c, p] = [COMMA.test(text), POINT.test(text)];
+    if (c && !p) comma += 1;
+    if (p && !c) point += 1;
+  }
+  const decimal = comma === point ? fallback : comma > point ? ',' : '.';
+  return (raw) => {
+    const text = String(raw).trim();
+    // Digits past what a window counts go in as they are written, and SQLite reads them whole.
+    if (/^-?\d{16,}$/.test(text)) return text;
+    return coerce(text, { decimal });
+  };
+}
+
 export class TablesController {
   /**
    * @param {Object} backend the io module, or a fake
@@ -14,6 +38,8 @@ export class TablesController {
   constructor(backend, options = {}) {
     this.backend = backend;
     this.onChange = options.onChange ?? (() => {});
+    // Rows on a page of the grid, which Options can change.
+    this.pageSize = options.pageSize ?? PAGE_SIZE;
 
     this.database = null;      // { path, readOnly, tables, inMemory }.
     this.table = null;         // the table being looked at.
@@ -108,7 +134,7 @@ export class TablesController {
 
     this.page = await this.backend.tablePage({
       table: this.table,
-      limit: PAGE_SIZE,
+      limit: this.pageSize,
       offset: this.offset,
       orderBy: this.orderBy,
       descending: this.descending,
@@ -122,16 +148,16 @@ export class TablesController {
 
   get pageCount() {
     if (!this.page) return 0;
-    return Math.max(1, Math.ceil(this.page.total / PAGE_SIZE));
+    return Math.max(1, Math.ceil(this.page.total / this.pageSize));
   }
 
   get pageNumber() {
-    return Math.floor(this.offset / PAGE_SIZE) + 1;
+    return Math.floor(this.offset / this.pageSize) + 1;
   }
 
   async goToPage(number) {
     const wanted = Math.min(Math.max(1, number), this.pageCount);
-    this.offset = (wanted - 1) * PAGE_SIZE;
+    this.offset = (wanted - 1) * this.pageSize;
     return this.loadPage();
   }
 
@@ -319,41 +345,39 @@ export class TablesController {
     };
   }
 
+  /** The first values of a column as an import would store them, so a comma read the wrong way is seen before it is done. */
+  previewImport(plan, index, type, header = plan.header) {
+    const values = (header ? plan.rows.slice(1) : plan.rows).map((row) => row[index]);
+    const read = reader(type, values, plan.decimal);
+    return values.filter((value) => value !== undefined && value !== null && value !== '').slice(0, 3).map(read);
+  }
+
   /** Carries out a plan the user has confirmed. */
   async importCsv(plan) {
     this.requireWritable();
 
-    const created = await this.createTable(plan.table);
-    if (!created.ran) return { ...created, imported: 0 };
+    const { sql, problems } = createTableSql(plan.table);
+    if (problems.length > 0) return { sql, problems, ran: false, imported: 0 };
 
-    const names = plan.table.columns.map((column) => column.name);
     const body = plan.header ? plan.rows.slice(1) : plan.rows;
-
-    let imported = 0;
-    for (const row of body) {
-      const values = {};
-      names.forEach((name, index) => {
-        const raw = row[index];
-        if (raw === undefined || raw === '') return;
-        const type = plan.table.columns[index].type;
-        values[name] = type === 'TEXT' || type === 'DATE' || type === 'TIME'
-          ? String(raw)
-          : coerce(raw, { decimal: plan.decimal });
-      });
-      if (Object.keys(values).length === 0) continue;
-      await this.backend.insertRow(plan.table.name, values);
-      imported += 1;
-    }
-
+    const reading = plan.table.columns.map((column, index) => reader(column.type, body.map((row) => row[index]), plan.decimal));
+    const rows = body.map((row) => reading.map((read, index) => (row[index] === undefined || row[index] === '' ? null : read(row[index]))))
+      .filter((row) => row.some((value) => value !== null));
+    // The table and its rows in one step: all of it comes in or nothing does, and one Undo takes it back.
+    await this.backend.importRows(sql, plan.table.name, plan.table.columns.map((column) => column.name), rows);
+    await this.afterSchemaChange();
     await this.showTable(plan.table.name);
-    return { ...created, imported };
+    this.onChange({ edited: true });
+    return { sql, problems: [], ran: true, imported: rows.length };
   }
 
   /** The current table, or the last query's result, as CSV. */
   async exportCsv({ fromQuery = false, separator = ',' } = {}) {
     const { columns, rows } = await this.allRows({ fromQuery });
     if (!fromQuery && !this.table) return '';
-    return toCsv([columns, ...rows], { separator, neutralise: true });
+    // The digits of a large number are a number, not a text that starts like a formula.
+    const counted = (value) => (typeof value === 'string' && /^-\d{16,19}$/.test(value) ? BigInt(value) : value);
+    return toCsv([columns, ...rows.map((row) => row.map(counted))], { separator, neutralise: true });
   }
 
   /**
@@ -400,10 +424,12 @@ export class TablesController {
 
   async objects(kind) {
     const result = await this.read(`SELECT name, body FROM ${OBJECTS} WHERE kind = ? ORDER BY name COLLATE NOCASE`, [kind]);
-    return (result?.rows ?? []).map(([name, body]) => {
+    return (result?.rows ?? []).map(([raw, body]) => {
+      // The name is the row's own as text, whatever the stored body or a hand-made file says.
+      const name = String(raw ?? '');
       try {
-        // The name is the row's own, whatever the stored body says.
-        return { ...JSON.parse(body), name };
+        const parsed = JSON.parse(body);
+        return { ...(parsed && typeof parsed === 'object' ? parsed : {}), name };
       } catch {
         return { name };
       }

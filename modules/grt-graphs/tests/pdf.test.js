@@ -3,7 +3,8 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument } from '../src/vendor/pdf-lib.esm.js';
 import { GraphModel } from '../src/js/model.js';
-import { toPrintPage } from '../src/js/export.js';
+import { toPrintPage, toSvg } from '../src/js/export.js';
+import { onPaper } from '../src/js/printing.js';
 import { renderToPdf } from '../src/js/core/pdf.js';
 import { auditBytes, readableForms } from '../src/js/core/metadata.js';
 
@@ -82,8 +83,8 @@ describe('The page handed to the engine', () => {
     const page = toPrintPage(sample());
 
     expect(page.primitives.filter((p) => p.type === 'polyline')).toHaveLength(2);
-    // Each node is one outline, whatever its shape.
-    expect(page.primitives.filter((p) => p.type === 'path')).toHaveLength(3);
+    // Each node is one outline, whatever its shape, and each connector ends in a filled head.
+    expect(page.primitives.filter((p) => p.type === 'path')).toHaveLength(5);
   });
 
   it('skips a connector whose endpoint is gone', () => {
@@ -123,5 +124,36 @@ describe('Filled shapes', () => {
 
     expect(auditBytes(bytes)).toEqual([]);
     expect(new TextDecoder('latin1').decode(bytes).split('%%EOF').length - 1).toBe(1);
+  });
+
+  it('puts the drawing on the page Print uses, fitted inside the margins and centred', async () => {
+    const drawn = toPrintPage(sample());
+    const page = onPaper(drawn, { size: 'A4', orientation: 'landscape', margin: 10 });
+    const doc = await PDFDocument.load(await renderToPdf(page, { audit: false }));
+    const { width, height } = doc.getPage(0).getSize();
+    expect([Math.round(width), Math.round(height)]).toEqual([842, 595]);
+    const margin = 10 * 72 / 25.4;
+    const { scale, x, y } = page.content;
+    expect(Math.min(x, y)).toBeCloseTo(margin, 3);
+    expect(x + drawn.width * scale).toBeCloseTo(width - x, 3);
+    expect(y + drawn.height * scale).toBeCloseTo(height - y, 3);
+    expect(Math.max(drawn.width * scale, 0)).toBeLessThanOrEqual(width - 2 * margin + 1e-6);
+  });
+
+  it('gives a page with a size of its own that size, its drawing where it lies on it, as Draw exports it', async () => {
+    const model = sample();
+    const MM = 96 / 25.4;
+    model.setPageFormat({ w: 297 * MM, h: 210 * MM });
+    model.setBackground({ type: 'solid', color: '#ffeedd' });
+    const shown = model.shownCopy({ print: true });
+    const page = onPaper(toPrintPage(shown, { page: true }), { size: 'A5', orientation: 'portrait', margin: 10 }, shown.pageFrame());
+    const doc = await PDFDocument.load(await renderToPdf(page, { audit: false }));
+    const { width, height } = doc.getPage(0).getSize();
+    expect([Math.round(width), Math.round(height)]).toEqual([842, 595]);
+    expect(page.content.scale).toBe(0.75);
+    const svg = toSvg(shown, { page: true });
+    expect(svg).toMatch(/^<svg [^>]*width="1122\.52" height="793\.7" viewBox="0 0 1122\.52 793\.7"/);
+    // Without a size of its own, the drawing with the room round it.
+    expect(toPrintPage(sample(), { page: true }).width).toBe(toPrintPage(sample()).width);
   });
 });

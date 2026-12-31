@@ -101,6 +101,12 @@ export function lengthOf(model, block, itemIndex = null) {
   return runs.reduce((total, run) => total + run.text.length, 0);
 }
 
+/** The offset one character on or back, so the two halves of an emoji go together. */
+export function besideOffset(text, offset, direction) {
+  const pair = direction < 0 ? text.codePointAt(offset - 2) : text.codePointAt(offset);
+  return offset + direction * (pair > 0xffff ? 2 : 1);
+}
+
 /**
  * Clamps a point to something that exists, after the document has changed.
  */

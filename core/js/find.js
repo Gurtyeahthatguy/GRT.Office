@@ -60,21 +60,35 @@ export function searchPattern(query, { matchCase = false, regex = false, wholeWo
 
 /** Where a pattern matches in a text, empty matches left out; at most `limit` of them. */
 export function findAll(text, pattern, limit = 10_000) {
+  return matchesOf(text, pattern, limit).map((match) => ({ from: match.index, to: match.index + match[0].length, text: match[0] }));
+}
+
+function matchesOf(text, pattern, limit = 10_000) {
   const out = [];
   pattern.lastIndex = 0;
   for (const match of String(text).matchAll(pattern)) {
     if (match[0] === '') continue;
-    out.push({ from: match.index, to: match.index + match[0].length, text: match[0] });
+    out.push(match);
     if (out.length >= limit) break;
   }
   return out;
 }
 
-/** What a match is replaced with: $1 and $& as JavaScript reads them for an expression, the text as it is otherwise. */
-function replacementFor(match, pattern, replacement, regex) {
+/** What a match is replaced with: $1, $<name>, $& and $$ as JavaScript reads them for an expression, the text as it is otherwise. */
+function replacementFor(match, replacement, regex) {
   if (!regex) return replacement;
-  const local = new RegExp(pattern.source, pattern.flags.replace('g', ''));
-  return match.text.replace(local, replacement);
+  return replacement.replace(/\$(?:([$&])|(\d\d?)|<([^>]*)>)/g, (all, sign, digits, name) => {
+    if (sign) return sign === '$' ? '$' : match[0];
+    if (name !== undefined) return match.groups ? match.groups[name] ?? '' : all;
+    // $12 is the twelfth group where there is one, and otherwise the first with a 2 after it.
+    for (const n of [digits, digits[0]]) if (Number(n) > 0 && Number(n) < match.length) return `${match[Number(n)] ?? ''}${digits.slice(n.length)}`;
+    return all;
+  });
+}
+
+/** Where a pattern matches in a text, and what each match is replaced with. */
+export function replacementsIn(text, pattern, replacement, { regex = false } = {}) {
+  return matchesOf(text, pattern).map((match) => ({ from: match.index, to: match.index + match[0].length, value: replacementFor(match, replacement, regex) }));
 }
 
 /**
@@ -83,7 +97,7 @@ function replacementFor(match, pattern, replacement, regex) {
  */
 export function replaceInRuns(runs, pattern, replacement, { regex = false } = {}) {
   const text = runs.map((r) => r.text).join('');
-  const matches = findAll(text, pattern);
+  const matches = replacementsIn(text, pattern, replacement, { regex });
   if (matches.length === 0) return { runs, count: 0 };
   // Each run as its stretch of the whole text.
   const spans = [];
@@ -104,8 +118,7 @@ export function replaceInRuns(runs, pattern, replacement, { regex = false } = {}
   for (const match of matches) {
     copy(cursor, match.from);
     const owner = spans.find((s) => match.from >= s.from && match.from < s.to)?.run ?? runs[0] ?? {};
-    const value = replacementFor(match, pattern, replacement, regex);
-    if (value !== '') out.push({ ...owner, text: value });
+    if (match.value !== '') out.push({ ...owner, text: match.value });
     cursor = match.to;
   }
   copy(cursor, text.length);
@@ -123,12 +136,12 @@ export function replaceInRuns(runs, pattern, replacement, { regex = false } = {}
 
 /** Replaces every match in plain text. */
 export function replaceInText(text, pattern, replacement, { regex = false } = {}) {
-  const matches = findAll(text, pattern);
+  const matches = replacementsIn(text, pattern, replacement, { regex });
   if (matches.length === 0) return { text, count: 0 };
   let out = '';
   let cursor = 0;
   for (const match of matches) {
-    out += text.slice(cursor, match.from) + replacementFor(match, pattern, replacement, regex);
+    out += text.slice(cursor, match.from) + match.value;
     cursor = match.to;
   }
   return { text: out + text.slice(cursor), count: matches.length };

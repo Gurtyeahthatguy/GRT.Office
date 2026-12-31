@@ -6,6 +6,7 @@ import { ROOT_NAMESPACES, ODF_VERSION } from './odf.js';
 import { fromOpenFormula, toOpenFormula } from './formulas.js';
 import { pointOf, anchorOf, KINDS, MAX_CHARTS, MAX_SERIES } from './chart-place.js';
 import { cleanColours } from './colour.js';
+import { splitOutsideQuotes } from './sheet-print.js';
 
 export const CHART_NS = 'urn:oasis:names:tc:opendocument:xmlns:chart:1.0';
 export const CHART_MIMETYPE = 'application/vnd.oasis.opendocument.chart';
@@ -16,7 +17,7 @@ const LEGEND_TO = { left: 'start', right: 'end', top: 'top', bottom: 'bottom' };
 
 /** A range of a chart, as Grid keeps it: `Sheet!$A$1:$A$9`; the first when the file lists several. */
 function rangeFrom(address) {
-  const first = String(address ?? '').trim().split(/\s+/)[0];
+  const first = splitOutsideQuotes(String(address ?? '').trim(), ' ')[0];
   if (!first) return null;
   const { formula } = fromOpenFormula(`of:=[${first}]`);
   return formula && !formula.includes('#REF!') ? formula.slice(1) : null;

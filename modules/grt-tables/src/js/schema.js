@@ -25,6 +25,12 @@ export function quoteLiteral(value) {
   return `'${String(value ?? '').replace(/'/g, "''")}'`;
 }
 
+/** A statement closed: on a line of its own when it may end in a comment, which would hide the semicolon. */
+export function closed(sql) {
+  const text = String(sql ?? '').trim();
+  return text.includes('--') ? `${text}\n;` : `${text.replace(/;\s*$/, '')};`;
+}
+
 /** Whether a name is usable. */
 export function checkName(name) {
   const text = String(name ?? '').trim();
@@ -108,7 +114,8 @@ function columnSql(column) {
   const parts = [quoteIdent(column.name), typeOf(column)];
 
   if (column.primaryKey) parts.push('PRIMARY KEY');
-  if (column.notNull && !column.primaryKey) parts.push('NOT NULL');
+  // SQLite takes a blank key unless it is told not to, whole numbers aside.
+  if (column.primaryKey ? typeOf(column) !== 'INTEGER' : column.notNull) parts.push('NOT NULL');
   if (column.unique && !column.primaryKey) parts.push('UNIQUE');
 
   if (column.default !== '' && column.default !== null && column.default !== undefined) {
@@ -222,12 +229,13 @@ export function guessType(declared) {
  * @param {string[][]} rows including the header row if there is one
  * @returns {{header: boolean, columns: Object[]}}
  */
-export function inferSchema(rows, { sampleSize = 200 } = {}) {
+export function inferSchema(rows) {
   if (!rows || rows.length === 0) return { header: false, columns: [] };
 
   const width = greatest(rows.map((row) => row.length));
   const header = looksLikeHeader(rows);
-  const body = (header ? rows.slice(1) : rows).slice(0, sampleSize);
+  // Every row, as one after the first few can still say the column is not a number, or has a blank.
+  const body = header ? rows.slice(1) : rows;
 
   const columns = [];
   for (let index = 0; index < width; index += 1) {
@@ -275,6 +283,8 @@ function typeFrom(values) {
     // words appear, because guessing wrong here changes what a sum means.
     if (values.some((value) => /^(true|false|yes|no)$/i.test(value))) return 'BOOLEAN';
   }
+  // A postcode or a card number is a text of digits: as a number it would lose its zeros or its last digits.
+  if (values.some((value) => /^-?0\d/.test(value) || (isNumeric(value) && value.replace(/[eE].*$/, '').replace(/\D/g, '').length > 15))) return 'TEXT';
   if (values.every((value) => /^-?\d+$/.test(value))) return 'INTEGER';
   if (values.every(isNumeric)) return 'REAL';
   if (values.every((value) => /^\d{4}-\d{2}-\d{2}$/.test(value))) return 'DATE';

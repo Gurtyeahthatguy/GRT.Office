@@ -35,6 +35,16 @@
   --rule: #332948;
 }
 
+:root[data-theme="contrast"] {
+  --mark: #0037c8;
+  --rule: #9a9a9a;
+}
+
+:root[data-theme="solarized"] {
+  --mark: #5c4b00;
+  --rule: #0b4250;
+}
+
 body {
   display: flex;
   flex-direction: column;
@@ -80,8 +90,8 @@ button {
 }
 
 button:hover { background: var(--bg-sunken); }
-button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.active { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 
 input[type="search"], input[type="text"], input[type="date"], input[type="time"],
 textarea, select, input:not([type]) {
@@ -369,3 +379,56 @@ main { flex: 1; min-height: 0; display: grid; grid-template-columns: 96px 210px 
 .report-chart { margin: 8px 0 16px; }
 .report-print { color: #111; background: #fff; font: 11px system-ui, sans-serif; }
 .report-print .dim { color: #666; }
+
+/* Edit › Database › Properties: a label and its value on each line. */
+dl.properties { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
+dl.properties dt { color: var(--text-dim); }
+dl.properties dd { margin: 0; overflow-wrap: anywhere; }
+.check-list { display: flex; flex-direction: column; max-height: 50vh; overflow: auto; }
+
+/* Query design: the tables over the grid of fields, as in Base. */
+.query-design { flex: 0 1 auto; display: flex; flex-direction: column; gap: 6px; max-height: 60%; overflow: auto; }
+.qd-tables { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+.qd-table { flex: 0 0 auto; min-width: 140px; max-width: 220px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-raised); }
+.qd-table header { display: flex; justify-content: space-between; align-items: center; gap: 4px; padding: 2px 6px; background: var(--bg-sunken); font-weight: 600; }
+.qd-columns { display: flex; flex-direction: column; max-height: 140px; overflow-y: auto; }
+.qd-columns button { text-align: left; border: 0; background: none; padding: 1px 6px; border-radius: 0; }
+.qd-columns button:hover, .qd-columns button:focus-visible { background: var(--bg-sunken); }
+.qd-bar, .qd-joins { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.qd-join { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border: 1px solid var(--border); border-radius: 4px; }
+.qd-grid { border-collapse: collapse; font-size: 13px; }
+.qd-grid th { text-align: left; color: var(--text-dim); font-weight: 600; padding: 2px 6px; white-space: nowrap; }
+.qd-grid td { padding: 1px 2px; min-width: 130px; }
+.qd-grid td input:not([type="checkbox"]), .qd-grid td select { width: 100%; }
+.query-input[readonly] { background: var(--bg-sunken); }
+
+/* View › Preview, under the lists of objects. */
+.preview { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 8px; overflow-x: auto; }
+.preview pre { white-space: pre-wrap; margin: 0; font-size: 12px; }
+.preview table { font-size: 12px; }
+.folder-row { font-weight: 600; }
+
+/* The Views tab: boards, galleries, calendars and forms of a table. */
+.tableview-host { flex: 1; overflow: auto; min-height: 0; }
+.kanban { display: flex; gap: 10px; align-items: flex-start; min-height: 100%; }
+.kanban-column { flex: 0 0 240px; background: var(--bg-sunken); border-radius: 6px; padding: 6px; display: flex; flex-direction: column; gap: 6px; max-height: 100%; }
+.kanban-column header { font-weight: 600; padding: 2px 4px; }
+.kanban-column.drop-here { outline: 2px dashed var(--accent); }
+.kanban-cards { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; }
+.card { background: var(--bg-raised); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; cursor: default; overflow-wrap: anywhere; }
+.card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.card-title { display: block; margin-bottom: 2px; }
+.card-field { font-size: 12px; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
+.card-cover { aspect-ratio: 4 / 3; background: var(--bg-sunken); border-radius: 4px; margin-bottom: 6px; overflow: hidden; }
+.card-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.calendar { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.calendar th { font-size: 12px; color: var(--text-dim); font-weight: 600; padding: 4px; }
+.calendar td.day { vertical-align: top; height: 92px; border: 1px solid var(--border); padding: 2px 4px; overflow: hidden; }
+.calendar td.other-month { background: var(--bg-sunken); color: var(--text-dim); }
+.calendar td.day:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.day-number { display: block; font-size: 12px; }
+.calendar .entry, .calendar .entry-more { display: block; width: 100%; text-align: left; font-size: 12px; padding: 0 4px; margin: 1px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.calendar-month { min-width: 140px; text-align: center; }
+.entry-form { max-width: 560px; display: flex; flex-direction: column; gap: 8px; }
+.entry-fields { display: flex; flex-direction: column; gap: 6px; }

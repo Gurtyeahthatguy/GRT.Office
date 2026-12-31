@@ -1,6 +1,7 @@
 /** What every Office Open XML format shares: parts, relationships and content types. */
 
 import { NS, parseXml, kids, attr, tag, xmlDocument } from '../xml.js';
+import { elementSpan, namespacesOf } from './xml-scan.js';
 
 export const REL = {
   officeDocument: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument',
@@ -95,14 +96,37 @@ const STRICT_NAMESPACES = [
   ['http://schemas.microsoft.com/office/excel/2006/2', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'],
 ];
 
-/** A part as XML; a Strict part is read as its transitional twin, which says the same. */
-export function readPart(pkg, part, what = part) {
+const MAX_PART = 256 * 1024 * 1024;
+
+/**
+ * A part as XML; a Strict part is read as its transitional twin, which says the same.
+ * With `scan`, the content of that element, such as a sheet's cells, is left out of the DOM: `doc.grtSource()`
+ * gives its text and where it lies, once, for a reader of its own.
+ */
+export function readPart(pkg, part, what = part, { scan = null } = {}) {
   let text = pkg.text(part);
   if (text === null) return null;
   if (text.includes('purl.oclc.org/ooxml/') || text.includes('office/excel/2006/2')) {
     for (const [strict, transitional] of STRICT_NAMESPACES) text = text.split(`"${strict}"`).join(`"${transitional}"`);
   }
-  return parseXml(text, what);
+  // A part whose element is not plainly there, as when a comment could hide where it ends, goes to the DOM whole.
+  const span = scan ? elementSpan(text, scan) : null;
+  if (!span) return parseXml(text, what);
+  if (text.length > MAX_PART) throw new Error(`${what} is too large to open`);
+  const doc = parseXml(text.slice(0, span.inner) + text.slice(span.close), what);
+  const element = doc.getElementsByTagNameNS('*', scan)[0];
+  if (!element) throw new Error(`${what} is not well-formed XML`);
+  const namespaces = namespacesOf(element);
+  // Handed over once, so the text of the part is let go as soon as the reader is done with it.
+  let pending = text;
+  doc.grtSource = () => {
+    const whole = pending;
+    pending = null;
+    doc.grtSource = null;
+    if (whole === null) throw new Error(`${what} was read twice`);
+    return { text: whole, start: span.inner, end: span.close, namespaces, what };
+  };
+  return doc;
 }
 
 /** A relationships part to write, ids in the order given. */
@@ -128,6 +152,8 @@ export const IMAGE_TYPES = {
   bmp: 'image/bmp',
   svg: 'image/svg+xml',
   webp: 'image/webp',
+  emf: 'image/x-emf',
+  wmf: 'image/x-wmf',
 };
 
 /** EMU, the unit DrawingML measures in. */

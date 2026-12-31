@@ -317,15 +317,30 @@ fn zip64_values(extra: &[u8], wanted: usize) -> io::Result<Vec<u64>> {
     Err(invalid("an entry needs ZIP64 values it does not carry"))
 }
 
-fn inflate(payload: &[u8], expected: u64) -> io::Result<Vec<u8>> {
+/// The entry inflated, and whether its deflated data ended exactly where the archive says.
+fn inflate(payload: &[u8], expected: u64) -> io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::with_capacity(usize::try_from(expected.min(64 << 20)).unwrap_or(0));
+    let mut decoder = DeflateDecoder::new(payload);
     // One byte past the expected size is enough to know it lied.
-    DeflateDecoder::new(payload).take(expected + 1).read_to_end(&mut out)?;
-    Ok(out)
+    (&mut decoder).take(expected + 1).read_to_end(&mut out)?;
+    let whole = decoder.total_in() == payload.len() as u64;
+    Ok((out, whole))
 }
 
 /// Reads an archive through its central directory, refusing damage and encryption.
 pub fn read_archive(bytes: &[u8]) -> io::Result<Vec<Entry>> {
+    Ok(read_archive_packed(bytes)?.into_iter().map(|packed| packed.entry).collect())
+}
+
+/// An entry read and checked, with where its deflated data lies in the archive when that data is one whole deflate stream.
+#[derive(Debug)]
+pub struct Packed {
+    pub entry: Entry,
+    pub deflated: Option<std::ops::Range<usize>>,
+}
+
+/// Reads an archive as `read_archive` does, noting where each deflated entry's data lies, so a reader may take it as it is.
+pub fn read_archive_packed(bytes: &[u8]) -> io::Result<Vec<Packed>> {
     let bytes = Bytes(bytes);
     let directory = find_directory(&bytes)?;
     // Each central record is at least 46 bytes.
@@ -392,10 +407,11 @@ pub fn read_archive(bytes: &[u8]) -> io::Result<Vec<Entry>> {
         }
         let local_name = u64::from(bytes.u16(local + 26)?);
         let local_extra = u64::from(bytes.u16(local + 28)?);
-        let payload = bytes.slice(local + 30 + local_name + local_extra, packed)?;
+        let payload_at = local + 30 + local_name + local_extra;
+        let payload = bytes.slice(payload_at, packed)?;
 
-        let data = match method {
-            METHOD_STORE => payload.to_vec(),
+        let (data, whole) = match method {
+            METHOD_STORE => (payload.to_vec(), false),
             METHOD_DEFLATE => inflate(payload, size).map_err(|e| invalid(format!("{name}: {e}")))?,
             other => return Err(invalid(format!("{name} uses compression method {other}, which is not supported"))),
         };
@@ -405,7 +421,10 @@ pub fn read_archive(bytes: &[u8]) -> io::Result<Vec<Entry>> {
         if crc32(&data) != crc {
             return Err(invalid(format!("{name} is damaged: its checksum does not match")));
         }
-        entries.push(Entry { name, data });
+        // Bytes::slice took this place and length, so both fit in a usize.
+        let start = payload_at as usize;
+        let deflated = whole.then(|| start..start + payload.len());
+        entries.push(Packed { entry: Entry { name, data }, deflated });
     }
     if at != directory.offset + directory.size {
         return Err(invalid("the central directory is not the size the archive says"));
@@ -470,7 +489,7 @@ fn recover_entry(data: &Bytes, at: u64) -> Option<(Entry, u64)> {
             }
             (start + decoder.total_in(), out)
         }
-        METHOD_DEFLATE => (start + packed, inflate(data.slice(start, packed).ok()?, size).ok()?),
+        METHOD_DEFLATE => (start + packed, inflate(data.slice(start, packed).ok()?, size).ok()?.0),
         METHOD_STORE if !streamed => (start + packed, data.slice(start, packed).ok()?.to_vec()),
         METHOD_STORE => {
             let end = stored_end(data, start)?;

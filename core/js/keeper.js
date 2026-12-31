@@ -5,6 +5,12 @@ import { showChoice, isDialogOpen, escapeHtml } from './panel.js';
 
 export const CLOSE_REQUESTED = 'grt://close-requested';
 
+/** Listens to an event sent to this page's own tab, not to the other documents of the window. */
+export function onlyMine(bridge, event, handler) {
+  const own = bridge.webview?.getCurrentWebview?.();
+  return own ? own.listen(event, handler) : bridge.event.listen(event, handler);
+}
+
 /** Where autosave puts unsaved work. */
 export const MODES = [
   { id: 'recovery', label: 'In a recovery copy, until you save' },
@@ -60,7 +66,7 @@ export class Keeper {
   /** Starts keeping; true when it reopened a recovered document. */
   async start({ ephemeral = false, mode = 'recovery', initialFile = null } = {}) {
     this.setMode(mode);
-    await this.bridge.event.listen(CLOSE_REQUESTED, () => this.closeRequested());
+    await onlyMine(this.bridge, CLOSE_REQUESTED, () => this.closeRequested());
     if (ephemeral) return false;
     try {
       this.slot = await this.invoke('recovery_begin', { extension: this.extension });
@@ -166,7 +172,9 @@ export class Keeper {
     if (this.mode === 'file' && this.host.canSaveInPlace()) {
       await this.auto.flush();
       if (!this.isDirty()) return true;
-      if (await this.host.save({ silent: true }) && !this.isDirty()) return true;
+      // A save that fails here is not the end: the question below still lets the person choose.
+      const saved = await this.host.save({ silent: true }).catch(() => false);
+      if (saved && !this.isDirty()) return true;
     }
     const choice = await showChoice(
       `Save changes to “${this.host.name()}”?`,
@@ -194,11 +202,13 @@ export class Keeper {
     if (this.asking) return;
     if (isDialogOpen()) {
       this.toast('Close the open panel first');
+      this.invoke('close_stay').catch(() => {});
       return;
     }
     this.asking = true;
     try {
       if (await this.confirmLeave()) await this.invoke('close_window');
+      else this.invoke('close_stay').catch(() => {});
     } catch (err) {
       this.toast(`Could not close: ${message(err)}`, true);
     } finally {
@@ -256,7 +266,11 @@ export class Keeper {
     }
     const left = orphans.length - 1;
     if (left > 0) {
-      this.toast(`${left} more unsaved document${left === 1 ? '' : 's'} will be offered next time`);
+      // The next copy is offered at once, in a tab of its own, so a crash with many tabs is recovered in one go.
+      const opened = await this.invoke('tab_open', { path: null }).then(() => true, () => false);
+      this.toast(opened
+        ? `${left} more unsaved document${left === 1 ? '' : 's'}: offered in a new tab`
+        : `${left} more unsaved document${left === 1 ? '' : 's'} will be offered next time`);
     }
     return true;
   }

@@ -8,17 +8,29 @@ import { SlidesModel, fontStack } from './model.js';
 import { fontFaceRules } from './fonts.js';
 import { splitParagraphs, parasFor, numbersFor, labelFor, indentOf, runCss } from './paragraphs.js';
 import { drawingSvg, pagePaths } from './core/draw/render.js';
+import { ungroup } from './core/draw/objects.js';
+import { svgPrimitives } from './core/images/svg-print.js';
+import { fromBase64, toBase64 } from './core/formats/odf.js';
+import { naturalSize } from './core/images.js';
+import { fieldShown } from './core/formats/slide-fields.js';
+import { textBoxFill, textBoxLine } from './core/formats/slide-look.js';
 
 /** A slide's background as CSS: its colour, and its picture over the colour when it has one. */
 export function backgroundCss(model, slideId, images = new Map()) {
   const colour = model.slideBackground(slideId);
-  const picture = model.slide(slideId)?.backgroundImage;
+  const picture = model.slidePicture(slideId);
   const source = picture && images.get(picture);
   return source ? `${colour} url("${source}") center / 100% 100% no-repeat` : colour;
 }
 
-/** The kinds the drawing core draws in full. */
-const DRAWN = new Set(['shape', 'path', 'connector', 'group']);
+/** The kinds the drawing core draws in full: shapes, 3D objects, sounds and films as their frames, and form controls. */
+const DRAWN = new Set(['shape', 'path', 'connector', 'group', 'scene3d', 'media', 'control']);
+
+/** Whether a group holds a text box, a table, a line, a chart or a formula, which the program draws itself. */
+const holdsOthers = (e) => e.kind === 'group' && (e.children ?? []).some((c) => (c.kind === 'group' ? holdsOthers(c) : !DRAWN.has(c.kind) && c.kind !== 'image'));
+
+/** The list with such groups opened, for what draws one element at a time. */
+const opened = (elements) => elements.flatMap((e) => (holdsOthers(e) ? opened(ungroup(e)) : [e]));
 
 /** What a drawing object looks like when it has no line or area of its own: Slides' fill and outline, or the theme's. */
 export function drawDefaults(element, model) {
@@ -30,8 +42,35 @@ export function drawDefaults(element, model) {
   };
 }
 
-/** Whether an image needs the drawing core: cropped, recoloured, flipped or outlined. */
-const drawnImage = (e) => e.kind === 'image' && (e.crop || e.adjust || e.flipH || e.flipV || e.line);
+/** Whether an image needs the drawing core: cropped, recoloured, flipped, outlined or shadowed. */
+const drawnImage = (e) => e.kind === 'image' && (e.crop || e.adjust || e.flipH || e.flipV || e.line || e.shadow);
+
+/** A colour with its transparency, as CSS. */
+function cssColour(colour, transparency = 0) {
+  if (!transparency) return colour;
+  const n = parseInt(colour.slice(1), 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${round(1 - transparency / 100)})`;
+}
+
+/** A text box's area, outline and shadow as CSS: a colour, a gradient or a hatch, as Format, Area gives them. */
+export function textBoxCss(element) {
+  const out = [];
+  const fill = textBoxFill(element);
+  if (fill) {
+    const a = cssColour(fill.color, fill.transparency);
+    if (fill.type === 'gradient') {
+      const b = cssColour(fill.color2, fill.transparency);
+      out.push(fill.shape === 'radial' ? `background:radial-gradient(circle,${a},${b})` : `background:linear-gradient(${round(90 - fill.angle + 90)}deg,${a},${b})`);
+    } else if (fill.type === 'hatch') {
+      out.push(`background:repeating-linear-gradient(${round(fill.angle)}deg,${a} 0 1px,transparent 1px ${round(fill.spacing ?? 8)}px)`);
+    } else out.push(`background:${a}`);
+  }
+  const line = textBoxLine(element);
+  if (line) out.push(`outline:${round(line.width)}px ${line.style === 'solid' ? 'solid' : line.style === 'dot' ? 'dotted' : 'dashed'} ${cssColour(line.color, line.transparency)}`, `outline-offset:-${round(line.width)}px`);
+  if (element.shadow) out.push('box-shadow:3px 3px 2px rgba(0,0,0,.35)');
+  if (element.hyphenate) out.push('hyphens:auto', '-webkit-hyphens:auto');
+  return out.join(';');
+}
 
 const escape = (value) => String(value ?? '')
   .replace(/[<>&"']/g, (c) => ({
@@ -54,8 +93,6 @@ function boxStyle(element) {
 }
 
 /** Font stack for a name. */
-let stackFor = fontStack;
-
 /** How an element's text looks: its named style, with what the element sets for itself. */
 export function textLook(element, model) {
   const style = model.styles[element.style] ?? model.styles.body ?? {};
@@ -67,6 +104,7 @@ export function textLook(element, model) {
     bold: !!style.bold,
     italic: !!style.italic,
     font: element.font ?? style.font,
+    stack: model.stackFor(element.font ?? style.font),
   };
 }
 
@@ -80,7 +118,7 @@ function textStyle(look) {
     `text-align:${look.align}`,
     `font-weight:${look.bold ? '700' : '400'}`,
     `font-style:${look.italic ? 'italic' : 'normal'}`,
-    `font-family:${stackFor(look.font)}`,
+    `font-family:${look.stack ?? fontStack(look.font)}`,
     ...(look.valign !== 'top' ? ['display:flex', 'flex-direction:column', `justify-content:${JUSTIFY[look.valign] ?? 'flex-start'}`] : []),
   ].join(';');
 }
@@ -106,7 +144,7 @@ function paragraphsMarkup(element) {
 
 /** One run of text, with its own formatting. */
 export function runMarkup(run) {
-  let html = escape(run.text).replace(/\n/g, '<br>');
+  let html = escape(run.object?.type === 'field' ? fieldShown(run.object) : run.text).replace(/\n/g, '<br>');
   if (run.bold) html = `<strong>${html}</strong>`;
   if (run.italic) html = `<em>${html}</em>`;
   if (run.underline && !run.double) html = `<u>${html}</u>`;
@@ -125,8 +163,14 @@ export function runMarkup(run) {
  * @param {Map<string, string>} images resource path to data URL
  */
 export function elementMarkup(element, model, images = new Map(), objects = null) {
+  // A group holding what the drawing core does not draw is a box with its members in it, each drawn as on the slide.
+  if (holdsOthers(element)) {
+    const members = ungroup({ ...element, rotation: 0 }).map((c) => ({ ...c, x: c.x - element.x, y: c.y - element.y }));
+    const label = element.description || element.name ? ` role="img" aria-label="${escape([element.name, element.description].filter(Boolean).join(': '))}"` : '';
+    return `<div class="el group"${label} style="${boxStyle(element)}">${members.map((c) => elementMarkup(c, model, images, members)).join('')}</div>`;
+  }
   if (DRAWN.has(element.kind) || drawnImage(element)) {
-    const svg = drawingSvg(element, { objects: objects ?? model.slides.find((s) => s.elements.includes(element))?.elements ?? [], image: (o) => images.get(o.resource), defaults: drawDefaults(element, model), idPrefix: 'el' });
+    const svg = drawingSvg(element, { objects: objects ?? model.slides.find((s) => s.elements.includes(element))?.elements ?? [], image: (o) => images.get(o.resource), defaults: drawDefaults(element, model), idPrefix: 'el', text: element.textPath ? element.pathText ?? '' : undefined });
     const label = element.description || element.name ? ` role="img" aria-label="${escape([element.name, element.description].filter(Boolean).join(': '))}"` : '';
     return `<div class="el drawn"${label} style="${boxStyle(element)}">${svg}</div>`;
   }
@@ -136,12 +180,12 @@ export function elementMarkup(element, model, images = new Map(), objects = null
   }
 
   if (element.kind === 'formula') {
-    const svg = mathSvg({ tex: element.tex, mathml: element.mathml, display: true });
+    const svg = mathSvg({ tex: element.tex, mathml: element.mathml, display: true, format: element.format });
     const look = textLook({ ...element, style: element.style ?? 'body' }, model);
     // The formula fills its box, in the colour of the text it sits among.
     const body = svg ? svg.replace(/<svg ([^>]*?)width="[^"]*" height="[^"]*"/, '<svg $1width="100%" height="100%" preserveAspectRatio="xMidYMid meet"')
       : `<code style="font-size:28px">${escape(element.tex ?? '')}</code>`;
-    return `<div class="el formula" style="${escape(`${boxStyle(element)};color:${look.color ?? '#222'};display:flex;align-items:center;justify-content:center`)}">${body}</div>`;
+    return `<div class="el formula" style="${escape(`${boxStyle(element)};color:${look.color ?? '#222'};display:flex;align-items:center;justify-content:${{ left: 'flex-start', right: 'flex-end' }[element.format?.align] ?? 'center'}`)}">${body}</div>`;
   }
 
   if (element.kind === 'text') {
@@ -151,7 +195,10 @@ export function elementMarkup(element, model, images = new Map(), objects = null
     const body = look.valign !== 'top' ? `<div class="text-body">${runs}</div>` : runs;
     // An empty placeholder says what it is for, on screen only.
     const hint = element.placeholder ? ` data-placeholder="${{ title: 'Click to add a title', subtitle: 'Click to add a subtitle' }[element.placeholder] ?? 'Click to add text'}"` : '';
-    return `<div class="el text"${hint} style="${escape(`${boxStyle(element)};${textStyle(look)}`)}">${body}</div>`;
+    // Vertical text runs top to bottom, its lines from right to left, as in Impress.
+    const vertical = element.vertical ? ';writing-mode:vertical-rl' : '';
+    const area = textBoxCss(element);
+    return `<div class="el text"${hint} style="${escape(`${boxStyle(element)};${textStyle(look)}${vertical}${area ? `;${area}` : ''}`)}">${body}</div>`;
   }
 
   if (element.kind === 'image') {
@@ -230,7 +277,6 @@ export function toHtml(model, images = new Map(), options = {}) {
 
   // Custom fonts are embedded only when asked for.
   const embed = options.embedFonts !== false;
-  stackFor = (name) => model.stackFor(name);
   const faces = embed ? fontFaceRules(model.fonts ?? [], images) : '';
 
   const slides = model.slides.map((slide, index) => {
@@ -247,7 +293,7 @@ export function toHtml(model, images = new Map(), options = {}) {
   const title = escape(options.title ?? 'Presentation');
 
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="${model.language && model.language !== 'zxx' ? escape(model.language) : 'en'}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -347,83 +393,172 @@ export function slideToSvg(model, slideId, images = new Map()) {
     `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
     `<rect width="${w}" height="${h}" fill="${escape(model.slideBackground(slideId))}"/>`,
   ];
-  const picture = model.slide(slideId)?.backgroundImage;
+  const picture = model.slidePicture(slideId);
   if (picture && images.get(picture)) parts.push(`<image width="${w}" height="${h}" href="${images.get(picture)}" preserveAspectRatio="none"/>`);
 
-  const elements = model.renderList(slideId);
+  const elements = opened(model.renderList(slideId));
   for (const element of elements) {
-    if (DRAWN.has(element.kind) || drawnImage(element)) {
-      const inner = drawingSvg(element, { objects: elements, image: (o) => images.get(o.resource), defaults: drawDefaults(element, model), idPrefix: `s${parts.length}` });
-      const turn = element.rotation ? ` rotate(${round(element.rotation)} ${round(element.w / 2)} ${round(element.h / 2)})` : '';
-      parts.push(`<g transform="translate(${round(element.x)} ${round(element.y)})${turn}">${inner}</g>`);
-      continue;
-    }
-    if (element.kind === 'image') {
-      const source = images.get(element.resource);
-      if (source) {
-        parts.push(`<image x="${round(element.x)}" y="${round(element.y)}" `
-          + `width="${round(element.w)}" height="${round(element.h)}" href="${source}"/>`);
-      }
-      continue;
-    }
-
-
-    if (element.kind === 'table') {
-      const look = textLook(element, model);
-      const stroke = escape(model.theme.text ?? '#666666');
-      const { cells } = tableGrid(element);
-      // Each shown cell is a box of its own, so merged cells have no line through them.
-      for (const cell of cells) {
-        const size = Math.min(look.size, cell.h * 0.5);
-        parts.push(`<rect x="${round(element.x + cell.x)}" y="${round(element.y + cell.y)}" width="${round(cell.w)}" height="${round(cell.h)}" fill="none" stroke="${stroke}"/>`);
-        if (!cell.text) continue;
-        parts.push(`<text x="${round(element.x + cell.x + 8)}" `
-          + `y="${round(element.y + cell.y + cell.h / 2 + size / 3)}" `
-          + `font-family="sans-serif" font-size="${round(size)}" `
-          + `fill="${escape(look.color)}"`
-          + `${element.header && cell.row === 0 ? ' font-weight="700"' : ''}>`
-          + `${escape(cell.text)}</text>`);
-      }
-      continue;
-    }
-
-    if (element.kind === 'line') {
-      const stroke = escape(element.fill ?? model.theme.accent ?? '#1f6feb');
-      const [x1, y1, x2, y2] = lineEnds(element);
-      parts.push(`<line x1="${round(x1)}" y1="${round(y1)}" `
-        + `x2="${round(x2)}" y2="${round(y2)}" `
-        + `stroke="${stroke}" stroke-width="${element.thickness ?? 4}"/>`);
-      continue;
-    }
-
-    if (element.kind !== 'text') continue;
-
-    const look = textLook(element, model);
-    const { size } = look;
-    const lines = wrapText(SlidesModel.plainText(element), element.w, size);
-    const top = textTop(element, look, lines.length);
-    const anchor = { left: 'start', center: 'middle', right: 'end' }[look.align] ?? 'start';
-    const x = look.align === 'center' ? element.x + element.w / 2 : look.align === 'right' ? element.x + element.w : element.x;
-
-    lines.forEach((line, i) => {
-      const family = look.font === 'serif' ? 'serif' : look.font === 'mono' ? 'monospace' : 'sans-serif';
-      parts.push(`<text x="${round(x)}" y="${round(top + size * (1 + i * 1.25))}" text-anchor="${anchor}" `
-        + `font-family="${family}" font-size="${size}" `
-        + `fill="${escape(look.color)}"`
-        + `${look.bold ? ' font-weight="700"' : ''}${look.italic ? ' font-style="italic"' : ''}>${escape(line)}</text>`);
-    });
+    // The drawing core turns its own objects; everything else is turned here, as the window turns it.
+    const turned = element.rotation && !DRAWN.has(element.kind) && !drawnImage(element);
+    if (turned) parts.push(`<g transform="rotate(${round(element.rotation)} ${round(element.x + element.w / 2)} ${round(element.y + element.h / 2)})">`);
+    elementSvg(element, elements, model, images, parts);
+    if (turned) parts.push('</g>');
   }
 
   parts.push('</svg>');
   return `${parts.join('\n')}\n`;
 }
 
-/** Where a box's text begins, anchored at the top, middle or bottom. */
-function textTop(element, look, lineCount) {
-  const height = lineCount * look.size * 1.25;
-  if (look.valign === 'middle') return element.y + (element.h - height) / 2;
-  if (look.valign === 'bottom') return element.y + element.h - height;
-  return element.y;
+/** One element put into an SVG's parts, where it is on the slide and not yet turned. */
+function elementSvg(element, elements, model, images, parts) {
+  if (DRAWN.has(element.kind) || drawnImage(element)) {
+    const inner = drawingSvg(element, { objects: elements, image: (o) => images.get(o.resource), defaults: drawDefaults(element, model), idPrefix: `s${parts.length}`, text: element.textPath ? element.pathText ?? '' : undefined });
+    const turn = element.rotation ? ` rotate(${round(element.rotation)} ${round(element.w / 2)} ${round(element.h / 2)})` : '';
+    parts.push(`<g transform="translate(${round(element.x)} ${round(element.y)})${turn}">${inner}</g>`);
+    return;
+  }
+  if (element.kind === 'image') {
+    const source = images.get(element.resource);
+    if (source) {
+      parts.push(`<image x="${round(element.x)}" y="${round(element.y)}" `
+        + `width="${round(element.w)}" height="${round(element.h)}" href="${source}"${ASPECT[element.fit] ? ` preserveAspectRatio="${ASPECT[element.fit]}"` : ''}/>`);
+    }
+    return;
+  }
+
+
+  if (element.kind === 'table') {
+    const look = textLook(element, model);
+    const stroke = escape(model.theme.text ?? '#666666');
+    const { cells } = tableGrid(element);
+    // Each shown cell is a box of its own, so merged cells have no line through them.
+    for (const cell of cells) {
+      const size = Math.min(look.size, cell.h * 0.5);
+      parts.push(`<rect x="${round(element.x + cell.x)}" y="${round(element.y + cell.y)}" width="${round(cell.w)}" height="${round(cell.h)}" fill="none" stroke="${stroke}"/>`);
+      cellLines(cell, size).forEach(({ text, dy }) => parts.push(`<text x="${round(element.x + cell.x + 8)}" `
+        + `y="${round(element.y + cell.y + cell.h / 2 + size / 3 + dy)}" `
+        + `font-family="sans-serif" font-size="${round(size)}" `
+        + `fill="${escape(look.color)}"`
+        + `${element.header && cell.row === 0 ? ' font-weight="700"' : ''}>`
+        + `${escape(text)}</text>`));
+    }
+    return;
+  }
+
+  if (element.kind === 'line') {
+    const stroke = escape(element.fill ?? model.theme.accent ?? '#1f6feb');
+    const [x1, y1, x2, y2] = lineEnds(element);
+    parts.push(`<line x1="${round(x1)}" y1="${round(y1)}" `
+      + `x2="${round(x2)}" y2="${round(y2)}" `
+      + `stroke="${stroke}" stroke-width="${element.thickness ?? 4}"/>`);
+    if (element.arrow) parts.push(`<polygon points="${arrowHead(element).map((p) => p.map(round).join(',')).join(' ')}" fill="${stroke}"/>`);
+    return;
+  }
+
+  if (element.kind === 'chart' || element.kind === 'formula') {
+    parts.push(objectSvg(element, model));
+    return;
+  }
+
+  if (element.kind !== 'text') return;
+
+  const area = textBoxFill(element);
+  const edge = textBoxLine(element);
+  if (area || edge) {
+    parts.push(`<rect x="${round(element.x)}" y="${round(element.y)}" width="${round(element.w)}" height="${round(element.h)}" fill="${area ? escape(area.color) : 'none'}"${area?.transparency ? ` fill-opacity="${round(1 - area.transparency / 100)}"` : ''}${edge ? ` stroke="${escape(edge.color)}" stroke-width="${round(edge.width)}"` : ''}/>`);
+  }
+  const look = textLook(element, model);
+  const { size } = look;
+  const anchor = { left: 'start', center: 'middle', right: 'end' }[look.align] ?? 'start';
+  const family = look.font === 'serif' ? 'serif' : look.font === 'mono' ? 'monospace' : 'sans-serif';
+
+  for (const line of textLines(element, look)) {
+    if (line.label) parts.push(`<text x="${round(element.x + line.indent - 28)}" y="${round(line.y + size)}" font-family="${family}" font-size="${size}" fill="${escape(look.color)}">${escape(line.label)}</text>`);
+    parts.push(`<text x="${round(line.x)}" y="${round(line.y + size)}" text-anchor="${anchor}" `
+      + `font-family="${family}" font-size="${size}" `
+      + `fill="${escape(look.color)}"`
+      + `${look.bold ? ' font-weight="700"' : ''}${look.italic ? ' font-style="italic"' : ''}>${line.runs ? line.runs.map((r) => `<tspan${r.bold ? ' font-weight="700"' : ''}${r.italic ? ' font-style="italic"' : ''}${r.color ? ` fill="${escape(r.color)}"` : ''} xml:space="preserve">${escape(r.text)}</tspan>`).join('') : escape(line.text)}</text>`);
+  }
+}
+
+/** A chart or a formula as an SVG in its place on the slide; a formula whose engine has not loaded is written as its TeX. */
+function objectSvg(element, model) {
+  const place = `x="${round(element.x)}" y="${round(element.y)}" width="${round(element.w)}" height="${round(element.h)}"`;
+  if (element.kind === 'chart') {
+    const svg = chartSvg(ownChartSpec(element), { width: element.w, height: element.h, text: model.theme.text ?? '#222222' });
+    return svg.replace(/<svg ([^>]*?)width="[^"]*" height="[^"]*"/, `<svg $1${place}`);
+  }
+  const colour = escape(textLook({ ...element, style: element.style ?? 'body' }, model).color);
+  const svg = mathSvg({ tex: element.tex, mathml: element.mathml, display: true, format: element.format });
+  if (!svg) return `<text x="${round(element.x)}" y="${round(element.y + element.h / 2)}" font-family="monospace" font-size="28" fill="${colour}">${escape(element.tex ?? '')}</text>`;
+  const side = { left: 'xMinYMid', right: 'xMaxYMid' }[element.format?.align] ?? 'xMidYMid';
+  return `<g color="${colour}">${svg.replace(/<svg ([^>]*?)width="[^"]*" height="[^"]*"/, `<svg $1${place} preserveAspectRatio="${side} meet"`)}</g>`;
+}
+
+/** How a picture sits in its box: whole, stretched over it, or covering it. */
+const ASPECT = { fill: 'none', cover: 'xMidYMid slice' };
+
+/** A text box's lines where they are drawn: list items with their bullet or number, indents and spacing kept. */
+function textLines(element, look) {
+  const { size } = look;
+  if (!SlidesModel.plainText(element)) return [];
+  const paras = parasFor(element);
+  const numbers = numbersFor(paras);
+  const step = size * (element.lineHeight ? element.lineHeight * 1.2 : 1.25);
+  const lines = [];
+  let y = 0;
+  splitParagraphs(element.content).forEach((runs, i) => {
+    const indent = indentOf(paras[i].level, element) + (paras[i].list ? 28 : 0);
+    const label = labelFor(paras[i], numbers[i]);
+    y += element.spaceBefore ?? 0;
+    const x = element.x + (look.align === 'center' ? (element.w + indent) / 2 : look.align === 'right' ? element.w : indent);
+    const words = runs.map((run) => run.text).join('');
+    const take = runTaker(runs);
+    (words ? wrapText(words, element.w - indent, size) : ['']).forEach((text, n) => {
+      lines.push({ text, runs: take(text), x, y, indent, ...(label && n === 0 ? { label } : {}) });
+      y += step;
+    });
+    y += element.spaceAfter ?? 0;
+  });
+  const top = look.valign === 'middle' ? (element.h - y) / 2 : look.valign === 'bottom' ? element.h - y : 0;
+  return lines.map((line) => ({ ...line, y: element.y + top + line.y }));
+}
+
+/** Gives each wrapped line of a paragraph the runs its characters came from; lines without a look of their own give none. */
+function runTaker(runs) {
+  const letters = runs.flatMap((run) => [...run.text].map((ch) => ({ ch, run })));
+  const plain = !runs.some((r) => r.bold || r.italic || r.color);
+  let at = 0;
+  return (line) => {
+    if (plain) return undefined;
+    const out = [];
+    for (const ch of line) {
+      // Wrapping makes one space of several, and none at a line's end.
+      while (at < letters.length && letters[at].ch !== ch && /\s/.test(letters[at].ch)) at += 1;
+      const { run } = letters[Math.min(at, letters.length - 1)];
+      at += 1;
+      const last = out[out.length - 1];
+      if (last?.run === run) last.text += ch; else out.push({ run, text: ch });
+    }
+    return out.map(({ run, text }) => ({ text, bold: Boolean(run.bold), italic: Boolean(run.italic), color: run.color }));
+  };
+}
+
+/** A table cell's lines, wrapped to its width, each with how far it stands from the middle of the cell. */
+function cellLines(cell, size) {
+  if (!cell.text) return [];
+  const lines = wrapText(cell.text, cell.w - 16, size);
+  return lines.map((text, i) => ({ text, dy: (i - (lines.length - 1) / 2) * size * 1.25 }));
+}
+
+/** The head at the end of an arrow, as large as the window draws it. */
+function arrowHead(element) {
+  const [x1, y1, x2, y2] = lineEnds(element);
+  const long = Math.hypot(x2 - x1, y2 - y1) || 1;
+  const [ux, uy] = [(x2 - x1) / long, (y2 - y1) / long];
+  const t = element.thickness ?? 4;
+  const at = (along, across) => [x2 + ux * along * t - uy * across * t, y2 + uy * along * t + ux * across * t];
+  return [at(0.5, 0), at(-4.5, 2.5), at(-4.5, -2.5)];
 }
 
 /** Wraps text by character count. */
@@ -448,22 +583,82 @@ export function wrapText(text, width, size) {
   return lines;
 }
 
-/** One slide as primitives for the shared print engine. */
-export function slideToPrintPage(model, slideId, imageBytes = new Map()) {
+/** The SVG the window shows for a picture, a Windows metafile's among them; null for a bitmap. */
+function shownSvg(url) {
+  const m = /^data:image\/svg\+xml;base64,(.*)$/.exec(url ?? '');
+  return m ? new TextDecoder().decode(fromBase64(m[1])) : null;
+}
+
+/** The box of an SVG kept in proportion inside another, as the window fits a picture that is not stretched. */
+function fittedBox(svg, box) {
+  const root = /<svg\b[^>]*>/.exec(svg)?.[0] ?? '';
+  const view = /\bviewBox="([^"]+)"/.exec(root)?.[1].trim().split(/[\s,]+/).map(Number);
+  const side = (name) => Number.parseFloat(new RegExp(`\\s${name}="([\\d.]+)(?:px|pt|mm|cm|in)?"`).exec(root)?.[1]);
+  const w = view?.[2] || side('width');
+  const h = view?.[3] || side('height');
+  if (!(w > 0 && h > 0)) return box;
+  const scale = Math.min(box.w / w, box.h / h);
+  return { x: box.x + (box.w - w * scale) / 2, y: box.y + (box.h - h * scale) / 2, w: w * scale, h: h * scale };
+}
+
+/** The part of a picture that shows when it covers its box, as a crop. */
+function covering(element, bytes) {
+  const size = element.fit === 'cover' && !drawnImage(element) ? naturalSize(bytes) : null;
+  if (!(size?.w > 0 && size.h > 0)) return {};
+  const scale = Math.max(element.w / size.w, element.h / size.h);
+  const x = Math.max(0, (1 - element.w / (size.w * scale)) / 2);
+  const y = Math.max(0, (1 - element.h / (size.h * scale)) / 2);
+  return { stretch: true, crop: { l: x, r: x, t: y, b: y } };
+}
+
+/** One slide as primitives for the shared print engine; `images`, what the window shows, gives the SVG of a vector picture. */
+export function slideToPrintPage(model, slideId, imageBytes = new Map(), images = new Map()) {
   const { w, h } = model.canvas;
   const primitives = [{
     type: 'rect', x: 0, y: 0, w, h, fill: model.slideBackground(slideId),
   }];
-  const picture = model.slide(slideId)?.backgroundImage;
+  const picture = model.slidePicture(slideId);
   if (picture && imageBytes.get(picture)) primitives.push({ type: 'image', bytes: imageBytes.get(picture), x: 0, y: 0, w, h, stretch: true });
 
-  const elements = model.renderList(slideId);
+  const elements = opened(model.renderList(slideId));
+  /** An element as the exported picture draws it, for what the page has no primitive of its own for. */
+  const drawn = (element, sources) => {
+    const parts = [];
+    elementSvg(element, elements, model, sources, parts);
+    const turn = `rotate(${element.rotation || 0} ${element.x + element.w / 2} ${element.y + element.h / 2})`;
+    return svgPrimitives(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${w} ${h}"><g transform="${turn}">${parts.join('')}</g></svg>`, { x: 0, y: 0, w, h });
+  };
   for (const element of elements) {
+    if (element.kind === 'media' || element.kind === 'control') {
+      // A sound, a film or a control prints as its frame and its name.
+      primitives.push({ type: 'rect', x: element.x, y: element.y, w: element.w, h: element.h, fill: '#f4f4f4', stroke: '#999999', strokeWidth: 1 });
+      const label = element.kind === 'media' ? element.media?.name ?? 'Media' : element.control?.label || element.control?.name || 'Control';
+      primitives.push({ type: 'text', x: element.x + 6, y: element.y + Math.max(0, element.h / 2 - 7), text: label, size: 12, fill: '#000000' });
+      continue;
+    }
     if (DRAWN.has(element.kind)) {
       for (const p of pagePaths(element, elements, drawDefaults(element, model))) {
         primitives.push({ type: 'path', d: p.d, fill: p.fill, ...(p.stroke ? { stroke: p.stroke, strokeWidth: p.strokeWidth } : {}) });
       }
       continue;
+    }
+    if (element.kind === 'chart' || element.kind === 'formula') {
+      primitives.push(...drawn(element, images));
+      continue;
+    }
+    if (element.rotation && ['text', 'table', 'line'].includes(element.kind)) {
+      primitives.push(...drawn(element, images));
+      continue;
+    }
+    if (element.rotation && element.kind === 'image') {
+      // The picture's own bytes, unless the window draws it as vectors.
+      const bytes = imageBytes.get(element.resource);
+      const vector = shownSvg(images.get(element.resource));
+      if (vector) { primitives.push(...drawn(element, images)); continue; }
+      if (bytes && !/^\s*</.test(new TextDecoder('latin1').decode(bytes.subarray(0, 64)))) {
+        primitives.push(...drawn(element, new Map([[element.resource, `data:image/png;base64,${toBase64(bytes)}`]])));
+        continue;
+      }
     }
 
     if (element.kind === 'table') {
@@ -478,12 +673,13 @@ export function slideToPrintPage(model, slideId, imageBytes = new Map()) {
           stroke: model.theme.text ?? '#666666',
           strokeWidth: 1,
         });
-        if (!cell.text) continue;
         const size = Math.min(look.size, cell.h * 0.45);
-        primitives.push({
-          type: 'text', x: x + 8, y: y + cell.h / 2 - size / 2, text: cell.text, size, fill: look.color,
-          bold: element.header && cell.row === 0,
-        });
+        for (const { text, dy } of cellLines(cell, size)) {
+          primitives.push({
+            type: 'text', x: x + 8, y: y + cell.h / 2 - size / 2 + dy, text, size, fill: look.color,
+            bold: element.header && cell.row === 0,
+          });
+        }
       }
       continue;
     }
@@ -496,16 +692,23 @@ export function slideToPrintPage(model, slideId, imageBytes = new Map()) {
         stroke: element.fill ?? model.theme.accent ?? '#1f6feb',
         strokeWidth: element.thickness ?? 4,
       });
+      if (element.arrow) primitives.push({ type: 'polygon', points: arrowHead(element), fill: element.fill ?? model.theme.accent ?? '#1f6feb' });
       continue;
     }
 
     if (element.kind === 'image') {
       const bytes = imageBytes.get(element.resource);
+      const svg = shownSvg(images.get(element.resource));
+      if (svg) {
+        const box = { x: element.x, y: element.y, w: element.w, h: element.h };
+        primitives.push(...svgPrimitives(svg, drawnImage(element) ? box : fittedBox(svg, box)));
+        continue;
+      }
       primitives.push(bytes
         ? {
           type: 'image', bytes,
           x: element.x, y: element.y, w: element.w, h: element.h,
-          ...(element.crop ? { crop: element.crop } : {}), ...(drawnImage(element) ? { stretch: true } : {}),
+          ...(element.crop ? { crop: element.crop } : {}), ...(drawnImage(element) || element.fit === 'fill' ? { stretch: true } : {}), ...covering(element, bytes),
         }
         : {
           // Only when the picture itself is missing.
@@ -517,17 +720,20 @@ export function slideToPrintPage(model, slideId, imageBytes = new Map()) {
 
     if (element.kind !== 'text') continue;
 
+    const area = textBoxFill(element);
+    const edge = textBoxLine(element);
+    if (area || edge) primitives.push({ type: 'rect', x: element.x, y: element.y, w: element.w, h: element.h, ...(area ? { fill: area.color } : {}), ...(edge ? { stroke: edge.color, strokeWidth: edge.width } : {}) });
     const look = textLook(element, model);
     const { size } = look;
-    const lines = wrapText(SlidesModel.plainText(element), element.w, size);
-    const top = textTop(element, look, lines.length);
 
-    lines.forEach((line, i) => {
+    textLines(element, look).forEach((line) => {
+      if (line.label) primitives.push({ type: 'text', x: element.x + line.indent - 28, y: line.y, text: line.label, size, fill: look.color });
       primitives.push({
         type: 'text',
-        x: look.align === 'center' ? element.x + element.w / 2 : look.align === 'right' ? element.x + element.w : element.x,
-        y: top + i * size * 1.25,
-        text: line,
+        x: line.x,
+        y: line.y,
+        text: line.text,
+        ...(line.runs ? { runs: line.runs.map((r) => ({ text: r.text, bold: r.bold || look.bold, italic: r.italic || look.italic, fill: r.color ?? look.color })) } : {}),
         size,
         align: look.align === 'center' || look.align === 'right' ? look.align : 'left',
         bold: look.bold,

@@ -1,9 +1,11 @@
 /** Drawing objects in OpenDocument: custom shapes, paths, lines, connectors, pictures and groups, with their graphic styles. */
 
+import { cleanMedia, mediaType } from '../draw/media.js';
+import { readImageMap, writeImageMap } from '../draw/image-map.js';
 import { NS, kids, kid, attr, tag } from '../xml.js';
 import { parsePath } from '../paths.js';
 import { presetDefinition, odfType, shapeGeometry, pathData, ownForOoxml } from '../draw/geometry.js';
-import { cleanLine, cleanFill, cleanSubpaths, gluePoints } from '../draw/objects.js';
+import { cleanLine, cleanFill, cleanSubpaths, gluePoints, ungroup } from '../draw/objects.js';
 import { sceneAsGroup } from '../draw/three.js';
 import { hexColour } from './colour.js';
 
@@ -130,7 +132,16 @@ export function subpathsFromSvg(d, box, w, h) {
     else if (s[0] === 'C' && current) {
       current.nodes[current.nodes.length - 1].out = p(s[1], s[2]);
       current.nodes.push({ ...p(s[5], s[6]), in: p(s[3], s[4]) });
-    } else if (s[0] === 'Z' && current) current.closed = true;
+    } else if (s[0] === 'Z' && current) {
+      current.closed = true;
+      // A last point drawn again on the first is the first, or each saving would leave one more.
+      const first = current.nodes[0];
+      const last = current.nodes[current.nodes.length - 1];
+      if (current.nodes.length > 1 && Math.hypot(first.x - last.x, first.y - last.y) < 0.01) {
+        if (last.in) first.in = last.in;
+        current.nodes.pop();
+      }
+    }
   }
   return cleanSubpaths(out);
 }
@@ -194,7 +205,7 @@ export function readOdfDrawing(node, ctx) {
     const end = (shape, glue) => (shape ? { odfId: shape, glue: num(glue, 0) } : null);
     return common({
       id: ctx.id(), kind: 'connector', x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.max(Math.abs(x2 - x1), 1), h: Math.max(Math.abs(y2 - y1), 1), rotation: 0,
-      routing, ...ctx.look(node), fromOdf: end(attr(node, NS.draw, 'start-shape'), attr(node, NS.draw, 'start-glue-point')), toOdf: end(attr(node, NS.draw, 'end-shape'), attr(node, NS.draw, 'end-glue-point')),
+      ...(x1 > x2 ? { flipH: true } : {}), ...(y1 > y2 ? { flipV: true } : {}), routing, ...ctx.look(node), fromOdf: end(attr(node, NS.draw, 'start-shape'), attr(node, NS.draw, 'start-glue-point')), toOdf: end(attr(node, NS.draw, 'end-shape'), attr(node, NS.draw, 'end-glue-point')),
       ends: { x1, y1, x2, y2 },
     });
   }
@@ -202,10 +213,24 @@ export function readOdfDrawing(node, ctx) {
   if (!box) return null;
   if (kind === 'frame') {
     const image = kid(node, NS.draw, 'image');
+    const plugin = kid(node, NS.draw, 'plugin');
+    if (!image && plugin && ctx.media) {
+      // A sound or a film, the file in the package or a link GRT never follows.
+      const href = attr(plugin, NS.xlink, 'href') ?? '';
+      const mime = attr(plugin, NS.draw, 'mime-type') ?? mediaType(href);
+      if (!/^(audio|video)\//.test(mime ?? '')) return null;
+      const found = ctx.media(href, mime);
+      if (!found) return null;
+      const param = (name) => kids(plugin, NS.draw, 'param').find((p) => attr(p, NS.draw, 'name') === name);
+      const value = (name) => attr(param(name), NS.draw, 'value');
+      const media = cleanMedia({ ...found, mime, name: href.split('/').pop(), loop: value('Loop') === 'true', mute: value('Mute') === 'true', volume: value('VolumeDB') });
+      return common({ id: ctx.id(), kind: 'media', ...box, media });
+    }
     if (!image) return null;
     const resource = ctx.picture(attr(image, NS.xlink, 'href'));
     if (!resource) return null;
-    return common({ id: ctx.id(), kind: 'image', ...box, resource, ...ctx.imageLook?.(node) });
+    const imageMap = readImageMap(node, ctx.toPx);
+    return common({ id: ctx.id(), kind: 'image', ...box, resource, ...ctx.imageLook?.(node), ...(imageMap.length ? { imageMap } : {}) });
   }
   if (kind === 'path' || kind === 'polygon' || kind === 'polyline' || kind === 'rect' || kind === 'ellipse' || kind === 'circle') {
     let subpaths;
@@ -331,6 +356,7 @@ export function graphicProperties(o, ctx, defaults = {}) {
       'draw:color-mode': { standard: 'standard', grey: 'greyscale', mono: 'mono', watermark: 'watermark' }[a.mode],
     });
   }
+  if (o.kind === 'image' && (o.flipH || o.flipV)) props['style:mirror'] = [o.flipH && 'horizontal', o.flipV && 'vertical'].filter(Boolean).join(' ');
   if (o.kind === 'image' && o.crop && o.natural) {
     // fo:clip in lengths of the picture at its own size: top, right, bottom, left.
     const c = o.crop;
@@ -348,6 +374,8 @@ export function graphicProperties(o, ctx, defaults = {}) {
 /** Image look from a frame's graphic properties. */
 export function imageLookFromProperties(props, natural) {
   const out = {};
+  if (/horizontal/.test(props.mirror ?? '')) out.flipH = true;
+  if (/vertical/.test(props.mirror ?? '')) out.flipV = true;
   const p = (k, d = 0) => num(String(props[k] ?? d).replace('%', ''), d);
   if (['luminance', 'contrast', 'red', 'green', 'blue', 'gamma', 'image-opacity', 'color-mode'].some((k) => props[k] !== undefined)) {
     out.adjust = {
@@ -355,6 +383,13 @@ export function imageLookFromProperties(props, natural) {
       gamma: p('gamma', 100) / 100, transparency: 100 - p('image-opacity', 100),
       mode: { greyscale: 'grey', mono: 'mono', watermark: 'watermark' }[props['color-mode']] ?? 'standard',
     };
+  }
+  // fo:clip is in lengths of the picture at its own size: top, right, bottom, left.
+  const clip = natural && /^rect\(([^)]*)\)$/.exec(String(props.clip ?? '').trim());
+  if (clip) {
+    const [t, r, b, l] = clip[1].split(/[\s,]+/).filter(Boolean).map((v) => natural.px(v) ?? 0);
+    const crop = { l: l / natural.w, t: t / natural.h, r: r / natural.w, b: b / natural.h };
+    if (Object.values(crop).every((v) => Number.isFinite(v) && v > -0.001 && v < 1) && Object.values(crop).some((v) => v > 0.0005)) out.crop = Object.fromEntries(Object.entries(crop).map(([k, v]) => [k, Math.max(0, v)]));
   }
   return out;
 }
@@ -373,7 +408,7 @@ export function writeOdfDrawing(o, ctx) {
   if (o.kind === 'scene3d') return writeOdfDrawing(sceneAsGroup(o), ctx);
   const id = ctx.odfId(o.id);
   if (o.kind === 'group') {
-    return tag('draw:g', named({ 'draw:id': id, 'xml:id': id }), titled(), (o.children ?? []).map((c) => writeOdfDrawing(c, ctx)));
+    return tag('draw:g', named({ 'draw:id': id, 'xml:id': id }), titled(), ungroup(o).map((c) => ctx.member?.(c) ?? (ctx.child ? ctx.child(c, o) : writeOdfDrawing(c, ctx))));
   }
   if (o.kind === 'connector') {
     const pts = ctx.connectorPoints?.(o) ?? [{ x: o.x, y: o.y }, { x: o.x + o.w, y: o.y + o.h }];
@@ -386,11 +421,19 @@ export function writeOdfDrawing(o, ctx) {
       'draw:start-shape': from?.shape ?? null, 'draw:start-glue-point': from?.glue ?? null, 'draw:end-shape': to?.shape ?? null, 'draw:end-glue-point': to?.glue ?? null,
     }), titled());
   }
+  if (o.kind === 'media') {
+    const href = ctx.media?.(o);
+    if (!href) return null;
+    const m = cleanMedia(o.media);
+    return tag('draw:frame', named({ 'draw:style-name': ctx.style(o), ...ctx.placement(o), 'draw:id': id, 'xml:id': id }),
+      tag('draw:plugin', { 'xlink:href': href, 'xlink:type': 'simple', 'xlink:show': 'embed', 'xlink:actuate': 'onLoad', 'draw:mime-type': m.mime },
+        [['Loop', String(m.loop)], ['Mute', String(m.mute)], ['VolumeDB', String(m.volume)]].map(([n, v]) => tag('draw:param', { 'draw:name': n, 'draw:value': v }))), titled());
+  }
   if (o.kind === 'image') {
     const href = ctx.picture(o.resource);
     if (!href) return null;
     return tag('draw:frame', named({ 'draw:style-name': ctx.style(o), ...ctx.placement(o), 'draw:id': id, 'xml:id': id }),
-      tag('draw:image', { 'xlink:href': href, 'xlink:type': 'simple', 'xlink:show': 'embed', 'xlink:actuate': 'onLoad' }), titled());
+      tag('draw:image', { 'xlink:href': href, 'xlink:type': 'simple', 'xlink:show': 'embed', 'xlink:actuate': 'onLoad' }), writeImageMap(o.imageMap, ctx.len), titled());
   }
   if (o.kind === 'path') {
     // Flips are drawn into the nodes, which every reader then sees the same way.

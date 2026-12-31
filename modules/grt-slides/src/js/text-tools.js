@@ -3,7 +3,8 @@
 import { changeCase, stepSize, FORMATTING_MARKS } from './core/text-case.js';
 import { specialCharacter } from './core/special-chars.js';
 import { showPanel, readFields, escapeHtml } from './core/panel.js';
-import { MARKS } from './core/editor/model.js';
+import { MARKS, OBJECT } from './core/editor/model.js';
+import { applyEdits } from './core/autocorrect.js';
 import {
   editMarkup, readEdit, offsetIn, selectIn, formatPart, mapPart, paragraphsIn, parasFor, setList, shiftLevel, moveParagraphs,
 } from './paragraphs.js';
@@ -53,7 +54,7 @@ export function textTools(app) {
     const value = readEdit(at.edit.node);
     const next = op(value, at.from, at.to, element);
     if (!next) return true;
-    at.edit.node.innerHTML = editMarkup({ ...element, content: next.content, paras: next.paras });
+    at.edit.node.innerHTML = editMarkup({ ...element, content: next.content, paras: next.paras }, app.shown);
     selectIn(at.edit.node, next.from ?? at.from, next.to ?? at.to);
     return true;
   }
@@ -119,6 +120,38 @@ export function textTools(app) {
       if (end > from && at < to && run.text.trim() !== '' && !run[name]) return false;
       at = end;
     }
+    return true;
+  }
+
+  /**
+   * Tools, Thesaurus: the word at the caret or selected in the box being edited, or a box holding one word,
+   * replaced by the synonym `pick` gives back for it.
+   */
+  async function thesaurus(pick) {
+    const at = editRange();
+    if (at) {
+      const all = readEdit(at.edit.node).content.map((r) => r.text).join('');
+      let { from, to } = at;
+      if (from === to) {
+        while (from > 0 && WORD.test(all[from - 1])) from -= 1;
+        while (to < all.length && WORD.test(all[to])) to += 1;
+      }
+      const word = all.slice(from, to);
+      if (!word.trim() || word.includes('\n')) { app.toast('Put the cursor in a word'); return false; }
+      const next = await pick(word.trim());
+      if (!next || next === word) return false;
+      onRange({ edit: at.edit, from, to }, (v, f, t) => ({ ...v, content: applyEdits(v.content, [{ from: f, to: t, text: next }]), from: f + next.length, to: f + next.length }));
+      return true;
+    }
+    const list = app.chosen().filter((e) => e.kind === 'text');
+    const all = list.length === 1 ? list[0].content.map((r) => r.text).join('') : '';
+    const word = /^\s*([\p{L}\p{M}'’-]+)\s*$/u.exec(all)?.[1];
+    if (!word) { app.toast('Put the cursor in a word, or choose a text box holding one word'); return false; }
+    const next = await pick(word);
+    if (!next || next === word) return false;
+    const from = all.indexOf(word);
+    const box = list[0];
+    app.change(() => model().setContent(app.slideId(), box.id, applyEdits(box.content, [{ from, to: from + word.length, text: next }]), parasFor(box)));
     return true;
   }
 
@@ -190,6 +223,77 @@ export function textTools(app) {
   function insertChars(text) {
     if (!editRange()) return app.toast('Click into a text box to type there');
     document.execCommand('insertText', false, text);
+  }
+
+  /** The look of the text a new piece takes on: the first run of what it replaces, without its field. */
+  const lookOf = (runs) => {
+    const { object: _field, text: _text, ...look } = runs[0] ?? {};
+    return look;
+  };
+
+  /** Insert › Field: the field at the caret of the box being edited; false when no box is edited. */
+  function insertField(object) {
+    const at = editRange();
+    if (!at) return false;
+    onRange(at, (v, from, to) => ({ ...v, content: mapPart(v.content, from, to, (runs) => [{ ...lookOf(runs), text: OBJECT, object }]), from: from + 1, to: from + 1 }));
+    return true;
+  }
+
+  /** Text put in at the caret as it is, its lines as paragraphs; false when no box is edited. */
+  function insertText(value) {
+    const at = editRange();
+    if (!at) return false;
+    const clean = String(value).replace(/\r\n?/g, '\n').replaceAll(OBJECT, '');
+    onRange(at, (v, from, to) => {
+      const content = mapPart(v.content, from, to, (runs) => [{ ...lookOf(runs), text: clean }]);
+      // Each line pasted is a paragraph of the level and list of the one it went into.
+      const [first] = paragraphsIn(v.content, from, from);
+      const added = clean.split('\n').length - 1 - (v.content.map((r) => r.text).join('').slice(from, to).split('\n').length - 1);
+      const paras = [...(v.paras ?? [])];
+      if (added > 0) paras.splice(first + 1, 0, ...Array(added).fill(paras[first] ?? { level: 0 }));
+      else if (added < 0) paras.splice(first + 1, -added);
+      return { content, paras, from: from + clean.length, to: from + clean.length };
+    });
+    return true;
+  }
+
+  /** Formatted runs put in at the caret; false when no box is edited. */
+  function insertRuns(runs) {
+    const at = editRange();
+    if (!at) return false;
+    const length = runs.reduce((n, r) => n + r.text.length, 0);
+    onRange(at, (v, from, to) => {
+      const content = mapPart(v.content, from, to, () => runs);
+      const [first] = paragraphsIn(v.content, from, from);
+      const added = runs.map((r) => r.text).join('').split('\n').length - 1 - (v.content.map((r) => r.text).join('').slice(from, to).split('\n').length - 1);
+      const paras = [...(v.paras ?? [])];
+      if (added > 0) paras.splice(first + 1, 0, ...Array(added).fill(paras[first] ?? { level: 0 }));
+      else if (added < 0) paras.splice(first + 1, -added);
+      return { content, paras, from: from + length, to: from + length };
+    });
+    return true;
+  }
+
+  /** The field just after the caret of the box edited, or just before it, with where it is. */
+  function fieldNearCaret() {
+    const at = editRange();
+    if (!at) return null;
+    const content = readEdit(at.edit.node).content;
+    let offset = 0;
+    const found = [];
+    for (const run of content) {
+      if (run.object?.type === 'field') found.push({ index: offset, object: run.object });
+      offset += run.text.length;
+    }
+    const hit = found.find((f) => f.index === at.from) ?? found.find((f) => f.index === at.from - 1) ?? found.find((f) => f.index >= at.from && f.index < at.to);
+    return hit ? { ...hit, at } : null;
+  }
+
+  /** One field of the box edited made another. */
+  function replaceField(near, object) {
+    onRange({ ...near.at, from: near.index, to: near.index + 1 }, (v, from, to) => ({
+      ...v, content: mapPart(v.content, from, to, (runs) => [{ ...lookOf(runs), text: OBJECT, object }]), from: to, to,
+    }));
   }
 
   async function special() {
@@ -315,7 +419,7 @@ export function textTools(app) {
   }
 
   return {
-    mark, markOn, listOn, textCase, resize, clearDirect, list, level, move, lineSpacing, paragraphSpacing, indent,
-    insertChars, special, characterDialog, paragraphDialog, hyperlink, remember, marks: FORMATTING_MARKS,
+    mark, markOn, listOn, textCase, thesaurus, resize, clearDirect, list, level, move, lineSpacing, paragraphSpacing, indent,
+    insertChars, insertField, insertText, insertRuns, fieldNearCaret, replaceField, special, characterDialog, paragraphDialog, hyperlink, remember, marks: FORMATTING_MARKS,
   };
 }

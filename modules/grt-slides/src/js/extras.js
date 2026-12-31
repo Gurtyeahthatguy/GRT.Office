@@ -9,9 +9,9 @@ const option = (value, label, chosen) => `<option value="${escapeHtml(value)}"${
 export { chartDialog } from './core/chart-dialog.js';
 
 /** The formula of a slide: TeX typed, the formula drawn as it is typed. */
-export async function slideFormulaDialog(existing = null) {
-  const object = await formulaDialog(existing ? { tex: existing.tex, display: true } : { display: true });
-  return object ? { tex: object.tex, ...(object.mathml ? { mathml: object.mathml } : {}) } : null;
+export async function slideFormulaDialog(existing = null, options = {}) {
+  const object = await formulaDialog(existing ? { tex: existing.tex, display: true, ...(existing.format ? { format: existing.format } : {}) } : { display: true }, { ...options, placement: false });
+  return object ? { tex: object.tex, ...(object.mathml ? { mathml: object.mathml } : {}), format: object.format ?? null } : null;
 }
 
 /** Which layout a slide gets: its placeholders put where the layout says. */
@@ -19,7 +19,7 @@ export async function layoutDialog(current = 'titleContent') {
   const choice = await showChoice('Layout', `
     <div class="layout-grid">${Object.entries(LAYOUTS).map(([id, layout]) => `
       <label class="layout-option"><input type="radio" name="layout" data-field="layout-${id}"${id === current ? ' checked' : ''}>
-        <span class="layout-sketch">${layout.places.map(([name, , x, y, w, h]) => `<i class="${name}" style="left:${x * 100}%;top:${y * 100}%;width:${w * 100}%;height:${h * 100}%"></i>`).join('')}</span>
+        <span class="layout-sketch">${layout.places.map(([name, , x, y, w, h, vertical]) => `<i class="${name}${vertical ? ' vertical' : ''}" style="left:${x * 100}%;top:${y * 100}%;width:${w * 100}%;height:${h * 100}%"></i>`).join('')}</span>
         <span>${escapeHtml(layout.label)}</span></label>`).join('')}</div>`, [
     { id: 'cancel', label: 'Cancel' }, { id: 'apply', label: 'Apply', primary: true },
   ]);

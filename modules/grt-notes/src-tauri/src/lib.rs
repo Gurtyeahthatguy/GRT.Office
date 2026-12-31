@@ -4,9 +4,7 @@ mod history;
 mod index;
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use percent_encoding::percent_decode_str;
 use tauri::ipc::{InvokeBody, Request, Response};
@@ -22,13 +20,22 @@ fn is_ephemeral() -> bool {
 // Files.
 
 #[tauri::command(async)]
-fn read_file(path: String) -> Result<Response, String> {
-    let bytes = fs::read(&path).map_err(|e| format!("Cannot read {path}: {e}"))?;
+fn read_file(webview: tauri::Webview, path: String) -> Result<Response, String> {
+    let bytes = grt_app::disk::read_whole(&path)?;
+    grt_app::disk::opened(webview.label(), Path::new(&path));
     Ok(Response::new(bytes))
 }
 
+/// Writes a file that must not be there yet, leaving nothing behind when the write fails.
+fn write_new(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    grt_app::disk::claim(target)?;
+    atomic_write(target, bytes).inspect_err(|_| {
+        let _ = fs::remove_file(target);
+    })
+}
+
 #[tauri::command(async)]
-fn write_file_atomic(request: Request<'_>) -> Result<(), String> {
+fn write_file_atomic(webview: tauri::Webview, request: Request<'_>) -> Result<(), String> {
     let encoded = request
         .headers()
         .get("x-grt-path")
@@ -50,7 +57,14 @@ fn write_file_atomic(request: Request<'_>) -> Result<(), String> {
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
     }
-    atomic_write(target, bytes)
+    if grt_app::disk::new_asked(&request) {
+        write_new(target, bytes)?;
+    } else {
+        grt_app::disk::before_write(webview.label(), target, grt_app::disk::overwrite_asked(&request))?;
+        atomic_write(target, bytes)?;
+    }
+    grt_app::disk::written(webview.label(), target);
+    Ok(())
 }
 
 #[tauri::command]
@@ -365,8 +379,15 @@ fn read_vault(root: String) -> Result<serde_json::Value, String> {
 // Documents.
 
 #[tauri::command(async)]
-fn read_grt(path: String, password: Option<String>) -> Result<serde_json::Value, String> {
-    let entries = grt_app::package::read_document(Path::new(&path), password.as_deref())?;
+fn read_grt(webview: tauri::Webview, path: String, password: Option<String>) -> Result<serde_json::Value, String> {
+    let parts = grt_parts(&path, password)?;
+    grt_app::disk::opened(webview.label(), Path::new(&path));
+    Ok(parts)
+}
+
+/// The text parts of a `.grt` document, and the names of the others.
+fn grt_parts(path: &str, password: Option<String>) -> Result<serde_json::Value, String> {
+    let entries = grt_app::package::read_document(Path::new(path), password.as_deref())?;
 
     let mut parts = serde_json::Map::new();
     let mut resources = Vec::new();
@@ -399,6 +420,9 @@ fn write_grt(
     path: String,
     parts: serde_json::Value,
     password: Option<String>,
+    overwrite: Option<bool>,
+    new: Option<bool>,
+    webview: tauri::Webview,
 ) -> Result<(), String> {
     let map = parts
         .as_object()
@@ -425,7 +449,14 @@ fn write_grt(
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
     }
-    atomic_write(target, &bytes)
+    if new.unwrap_or(false) {
+        write_new(target, &bytes)?;
+    } else {
+        grt_app::disk::before_write(webview.label(), target, overwrite.unwrap_or(false))?;
+        atomic_write(target, &bytes)?;
+    }
+    grt_app::disk::written(webview.label(), target);
+    Ok(())
 }
 
 // Earlier versions of notes.
@@ -499,7 +530,7 @@ fn history_read(
         &history::note_dir(&history_data(&app)?, &notebook, &note)?,
         &id,
     )?;
-    read_grt(path.to_string_lossy().to_string(), password)
+    grt_parts(&path.to_string_lossy(), password)
 }
 
 /// Moves a note's versions with it, or drops them when it goes where none are kept.
@@ -532,6 +563,12 @@ fn history_forget(app: AppHandle, notebook: Option<String>) -> Result<(), String
         Some(key) => history::remove(&history::notebook_dir(&data, &key)?),
         None => history::remove(&history::root_in(&data)),
     }
+}
+
+/// Forgets the versions of every notebook but those named; returns how many notebooks had some.
+#[tauri::command]
+fn history_prune(app: AppHandle, keep: Vec<String>) -> Result<usize, String> {
+    history::prune(&history::root_in(&history_data(&app)?), &keep)
 }
 
 // Search.
@@ -638,11 +675,11 @@ fn index_forget(app: AppHandle, state: State<'_, Index>) -> Result<(), String> {
 // Settings and startup.
 
 #[tauri::command]
-fn runtime_info(app: AppHandle) -> serde_json::Value {
+fn runtime_info(webview: tauri::Webview, app: AppHandle) -> serde_json::Value {
     serde_json::json!({
         "ephemeral": is_ephemeral(),
         "version": env!("CARGO_PKG_VERSION"),
-        "initialFile": initial_file(),
+        "initialFile": grt_app::commands::start_file(&webview, initial_file),
         "defaultRoot": default_root(&app).ok().map(|p| p.to_string_lossy().to_string()),
     })
 }
@@ -666,11 +703,7 @@ fn read_settings(app: AppHandle) -> serde_json::Value {
     if is_ephemeral() {
         return serde_json::json!({});
     }
-    settings_path(&app)
-        .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+    settings_path(&app).map(|path| grt_app::settings::read(&path)).unwrap_or_else(|_| serde_json::json!({}))
 }
 
 #[tauri::command]
@@ -678,14 +711,7 @@ fn write_settings(app: AppHandle, settings: serde_json::Value) -> Result<bool, S
     if is_ephemeral() {
         return Ok(false);
     }
-    let path = settings_path(&app)?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    }
-    let text = serde_json::to_string_pretty(&settings)
-        .map_err(|e| format!("Cannot serialise settings: {e}"))?;
-    atomic_write(&path, text.as_bytes())?;
-    Ok(true)
+    grt_app::settings::write(&settings_path(&app)?, settings)
 }
 
 /// Deletes the settings **and** the search index.
@@ -710,54 +736,9 @@ fn forget_settings(app: AppHandle, state: State<'_, Index>) -> Result<(), String
 
 // Atomic writing.
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn temp_path_beside(target: &Path) -> PathBuf {
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = format!(".grt-write-{}-{}", std::process::id(), n);
-    match target.parent() {
-        Some(dir) => dir.join(name),
-        None => PathBuf::from(name),
-    }
-}
-
+/// Replaces a file whole or not at all, through the one writer every GRT program shares.
 fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let temp = temp_path_beside(target);
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("Cannot write {}: {e}", target.display()));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(target) {
-            let mode = meta.permissions().mode();
-            let _ = fs::set_permissions(&temp, fs::Permissions::from_mode(mode));
-        }
-    }
-
-    if let Err(e) = fs::rename(&temp, target) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("Cannot replace {}: {e}", target.display()));
-    }
-
-    #[cfg(unix)]
-    if let Some(dir) = target.parent() {
-        if let Ok(handle) = fs::File::open(dir) {
-            let _ = handle.sync_all();
-        }
-    }
-
-    Ok(())
+    grt_app::package::write_atomically(target, bytes).map_err(|e| format!("Cannot write {}: {e}", target.display()))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -772,6 +753,13 @@ pub fn run() {
         .manage(grt_app::everywhere::Everywhere::default())
         .manage(grt_app::spelling::Spelling::default())
         .invoke_handler(tauri::generate_handler![
+            grt_app::commands::close_stay,
+            grt_app::commands::tab_open,
+            grt_app::commands::tab_show,
+            grt_app::commands::tab_step,
+            grt_app::commands::tab_close,
+            grt_app::commands::tab_title,
+            grt_app::commands::tab_list,
             grt_app::spelling::spell_check,
             grt_app::spelling::spell_suggest,
             grt_app::spelling::spell_languages,
@@ -790,6 +778,8 @@ pub fn run() {
             grt_app::commands::write_package,
             grt_app::backup::backup_create,
             grt_app::backup::backup_restore,
+            grt_app::clipboard::clipboard_write,
+            grt_app::clipboard::clipboard_read,
             read_file,
             write_file_atomic,
             file_exists,
@@ -814,6 +804,7 @@ pub fn run() {
             history_read,
             history_move,
             history_forget,
+            history_prune,
             runtime_info,
             read_settings,
             write_settings,

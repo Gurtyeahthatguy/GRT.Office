@@ -1,9 +1,10 @@
 /** Rich Text Format into the editor's document model. */
 
-import { normaliseRuns, pageSizeFields } from '../editor/model.js';
+import { normaliseRuns, pageSizeFields, OBJECT } from '../editor/model.js';
 import { toMm } from '../units.js';
 import { Losses } from '../losses.js';
 import { fittedSize } from '../images.js';
+import { readMathType } from './mathtype.js';
 
 const PX_PER_TWIP = 96 / 1440;
 
@@ -25,6 +26,26 @@ function decoderFor(codepage) {
     return new TextDecoder(ENCODINGS[codepage] ?? 'windows-1252');
   } catch {
     return new TextDecoder('windows-1252');
+  }
+}
+
+/** An Equation Editor 3 object's formula, from the raw text of an \\object group: its OLE 1 data holds the OLE file. */
+function equationOf(raw) {
+  if (!/\\objclass\s+Equation\./.test(raw)) return null;
+  const hex = /\{\\\*\\objdata\s*([0-9a-fA-F\s]+)\}/.exec(raw)?.[1].replace(/\s+/g, '');
+  if (!hex || hex.length > 32 * 1024 * 1024) return null;
+  const bytes = new Uint8Array(hex.length >> 1);
+  for (let i = 0; i < bytes.length; i += 1) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+  const view = new DataView(bytes.buffer);
+  try {
+    // OLE 1: version, format, then the class, topic and item names, each after its length, then the data.
+    let at = 8;
+    for (let i = 0; i < 3; i += 1) at += 4 + view.getUint32(at, true);
+    const size = view.getUint32(at, true);
+    const mathml = readMathType(bytes.subarray(at + 4, at + 4 + size));
+    return mathml ? { type: 'math', mathml } : null;
+  } catch {
+    return null;
   }
 }
 
@@ -334,8 +355,7 @@ class RtfReader {
           this.emit(' ', state);
           return false;
         }
-        this.losses.add('Line breaks inside a paragraph, made into new paragraphs');
-        this.endParagraph(false, state);
+        this.emit('\n', state);
         return false;
       case 'tab': this.emit('\t', state); return false;
       case 'emdash': this.emit('\u2014', state); return false;
@@ -389,9 +409,21 @@ class RtfReader {
         }
         return false;
       case 'shppict': return false;
-      case 'object':
+      case 'object': {
+        if (first) {
+          // A formula of Equation Editor 3 is read from its OLE data; any other object keeps its picture.
+          const start = this.at;
+          const object = equationOf(this.rawGroup());
+          if (object) {
+            if (state.sink !== 'body') state.sink.push({ text: OBJECT, object });
+            else this.runs.push({ run: { text: OBJECT, object }, para: state.para });
+            return true;
+          }
+          this.at = start;
+        }
         this.losses.add('Charts, formulas and other embedded objects');
         return false;
+      }
       default:
         if (first && BAND_KINDS[word]) {
           this.band(word, state);
@@ -573,7 +605,10 @@ class RtfReader {
     const raw = this.rawGroup();
     const png = /\\pngblip/.test(raw);
     const jpeg = /\\jpegblip/.test(raw);
-    if (!png && !jpeg) {
+    // Windows metafiles are kept as they came and shown as GRT draws them.
+    const emf = /\\emfblip/.test(raw);
+    const wmf = /\\wmetafile\d*/.test(raw);
+    if (!png && !jpeg && !emf && !wmf) {
       this.losses.add('Pictures in a format the program cannot show, such as WMF or EMF');
       return;
     }
@@ -586,7 +621,7 @@ class RtfReader {
     for (let i = 0; i < bytes.length; i += 1) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
     if (bytes.length === 0) return;
 
-    const resource = `resources/image${this.images.size + 1}.${png ? 'png' : 'jpg'}`;
+    const resource = `resources/image${this.images.size + 1}.${png ? 'png' : jpeg ? 'jpg' : emf ? 'emf' : 'wmf'}`;
     this.images.set(resource, bytes);
     const size = goalW && goalH
       ? { w: Math.round(Number(goalW[1]) * scaleX * PX_PER_TWIP), h: Math.round(Number(goalH[1]) * scaleY * PX_PER_TWIP) }

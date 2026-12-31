@@ -1,5 +1,7 @@
 /** Formulas: TeX or MathML in, SVG out, by MathJax, loaded the first time a formula is shown and never from the network. */
 
+import { formattedMathml, formulaBoxStyle, cleanFormulaFormat } from './formula-format.js';
+
 let loading = null;
 /** Whether MathJax has finished starting, after which it may load nothing but parts of its font. */
 let started = false;
@@ -46,9 +48,17 @@ export function loadMath(url = new URL('../../vendor/mathjax-tex-mml-svg.js', im
     const script = document.createElement('script');
     script.src = url;
     script.async = true;
-    script.onload = () => window.MathJax.startup.promise.then(() => { started = true; resolve(window.MathJax); }, reject);
+    script.onload = () => {
+      if (!window.MathJax?.startup?.promise) { reject(new Error('The formula engine could not be loaded')); return; }
+      window.MathJax.startup.promise.then(() => { started = true; resolve(window.MathJax); }, reject);
+    };
     script.onerror = () => reject(new Error('The formula engine could not be loaded'));
-    document.head.append(script);
+    // A program that does not carry the engine is answered with its own page, which is not run as a script.
+    const missing = () => reject(new Error('This program does not carry the formula engine'));
+    fetch(url, { method: 'HEAD' }).then((answer) => {
+      if (!answer.ok || /html/i.test(answer.headers.get('content-type') ?? '')) missing();
+      else document.head.append(script);
+    }, () => document.head.append(script));
   }).then((mathjax) => {
     for (const listener of listeners) listener();
     return mathjax;
@@ -64,7 +74,7 @@ export function whenMathReady(listener) {
 
 export const mathReady = () => !!window.MathJax?.tex2svg;
 
-const keyOf = (object) => JSON.stringify([object.tex ?? null, object.tex ? null : object.mathml ?? null, !!object.display]);
+const keyOf = (object) => JSON.stringify([object.tex ?? null, object.tex ? null : object.mathml ?? null, !!object.display, object.format ?? null]);
 
 /** A formula as SVG markup, or null until the engine has loaded; loading starts here. */
 export function mathSvg(object) {
@@ -74,15 +84,38 @@ export function mathSvg(object) {
     loadMath().catch(() => {});
     return null;
   }
-  const options = { display: !!object.display };
-  const source = object.tex ? String(object.tex).slice(0, MAX_TEX) : String(object.mathml ?? '').slice(0, MAX_MATHML);
+  const format = cleanFormulaFormat(object.format);
+  const options = { display: !!object.display && !format?.textMode };
+  let source = object.tex ? String(object.tex).slice(0, MAX_TEX) : String(object.mathml ?? '').slice(0, MAX_MATHML);
+  let fromTex = !!object.tex;
+  // Format › Fonts, Font Size and Spacing change the MathML, so a formula typed as TeX goes through MathML first.
+  if (format) {
+    try {
+      const mathml = fromTex ? window.MathJax.tex2mml(source, options) : source;
+      if (fromTex && /merror/.test(mathml)) return remember(key, null);
+      source = formattedMathml(mathml, format);
+      fromTex = false;
+    } catch (error) {
+      if (!error?.retry) return remember(key, null);
+    }
+  }
+  const box = formulaBoxStyle(format);
+  // The base size and borders go on the SVG itself, after MathJax's own style, so every program draws them.
+  const styled = (svg) => {
+    if (!svg || !box) return svg;
+    const head = /^<svg\b[^>]*>/.exec(svg)?.[0];
+    if (!head) return svg;
+    const own = /\sstyle="([^"]*)"/.exec(head);
+    const next = own ? head.replace(own[0], ` style="${own[1].replace(/;?\s*$/, ';')}${box}"`) : head.replace(/^<svg\b/, `<svg style="${box}"`);
+    return next + svg.slice(head.length);
+  };
   try {
-    return remember(key, svgOf(object.tex ? window.MathJax.tex2svg(source, options) : window.MathJax.mathml2svg(source, options)));
+    return remember(key, styled(svgOf(fromTex ? window.MathJax.tex2svg(source, options) : window.MathJax.mathml2svg(source, options))));
   } catch (error) {
     // A character in a rarer part of the font: that part is loaded, then the formula is drawn again.
     if (error?.retry) {
-      const later = object.tex ? window.MathJax.tex2svgPromise(source, options) : window.MathJax.mathml2svgPromise(source, options);
-      later.then((node) => remember(key, svgOf(node)), () => remember(key, null)).then(() => { for (const listener of listeners) listener(); });
+      const later = fromTex ? window.MathJax.tex2svgPromise(source, options) : window.MathJax.mathml2svgPromise(source, options);
+      later.then((node) => remember(key, styled(svgOf(node))), () => remember(key, null)).then(() => { for (const listener of listeners) listener(); });
       return null;
     }
     return remember(key, null);

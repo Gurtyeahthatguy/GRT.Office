@@ -4,9 +4,10 @@
 # For 0.4.0, by the user's choice: binaries, .deb packages and Windows installers raised for the dictionaries, synonyms, Hanja, MathJax 4's font and OpenCC; AppImages lowered, since they take WebKitGTK from the system.
 # For 0.5.0, by the user's choice: Read carries Tesseract with Italian and English for OCR, Dates the encrypted backup; their AppImages and Windows installers are raised by what their .deb grew, not yet measured.
 # Also for 0.5.0, by the user's choice: Grid and Graphs packages raised by 100 KB for drawings, 3D and the statistical functions, after the release build measured them over.
+# For 1.0, by the user's choice (23 December): Grid raised by about 8 MB for the synonyms, Hanja and OpenCC Paper already carries.
 grt-dates binary 4550
 grt-graphs binary 6700
-grt-grid binary 6800
+grt-grid binary 15000
 grt-notes binary 9950
 grt-paper binary 17700
 grt-read binary 12450
@@ -14,7 +15,7 @@ grt-slides binary 9950
 grt-tables binary 5950
 grt-dates deb 2000
 grt-graphs deb 3350
-grt-grid deb 3400
+grt-grid deb 11600
 grt-notes deb 6450
 grt-paper deb 14300
 grt-read deb 9800
@@ -22,7 +23,7 @@ grt-slides deb 6500
 grt-tables deb 2650
 grt-dates setup 2100
 grt-graphs setup 3400
-grt-grid setup 3500
+grt-grid setup 11700
 grt-notes setup 6650
 grt-paper setup 14600
 grt-read setup 9900
@@ -30,7 +31,7 @@ grt-slides setup 6650
 grt-tables setup 2600
 grt-dates appimage 3200
 grt-graphs appimage 4600
-grt-grid appimage 4700
+grt-grid appimage 12900
 grt-notes appimage 7750
 grt-paper appimage 15500
 grt-read appimage 11000

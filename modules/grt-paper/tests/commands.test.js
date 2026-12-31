@@ -156,7 +156,7 @@ describe('Block kinds and styles', () => {
     expect(runsText(block.items[0].runs)).toBe('First paragraph');
   });
 
-  it('collapsing a list back joins its items rather than losing them', () => {
+  it('a list made plain gives every item a paragraph of its own', () => {
     const model = new PaperModel({
       blocks: [{
         id: 'l1', kind: 'list',
@@ -165,7 +165,8 @@ describe('Block kinds and styles', () => {
     });
 
     model.setBlockKind('l1', 'paragraph');
-    expect(runsText(model.block('l1').runs)).toBe('one two');
+    const at = model.indexOf('l1');
+    expect(model.blocks.slice(at, at + 2).map((b) => runsText(b.runs))).toEqual(['one', 'two']);
   });
 
   it('alignment applies per block and rejects nonsense', () => {

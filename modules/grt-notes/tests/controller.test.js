@@ -191,6 +191,28 @@ describe('formatting', () => {
     expect(firstBlock().runs[firstBlock().runs.length - 1].bold).toBe(true);
   });
 
+  it('holds a size for what is typed next, and leaves the words before it alone', () => {
+    caretAt(firstBlock().id, 5);
+    editor.hold('size', 30);
+    editor.handlers.toggleMark('bold');
+    expect(editor.activeMarks()).toEqual({ size: 30, bold: true });
+    editor.handlers.insertText(' b');
+    caretAt(firstBlock().id, 7);
+    editor.handlers.insertText('ig');
+    expect(firstBlock().runs).toEqual([{ text: 'hello' }, { text: ' big', size: 30, bold: true }]);
+  });
+
+  it('puts Select All back when the webview drops it, and lets go at the next key', () => {
+    editor.handlers.selectAll();
+    window.getSelection().collapseToEnd();
+    document.dispatchEvent(new window.Event('selectionchange'));
+    expect(String(window.getSelection())).toBe('hello');
+    document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'End' }));
+    window.getSelection().collapseToEnd();
+    document.dispatchEvent(new window.Event('selectionchange'));
+    expect(String(window.getSelection())).toBe('');
+  });
+
   it('keeps the mark for the characters typed after it', () => {
     caretAt(firstBlock().id, 5);
     editor.handlers.toggleMark('bold');

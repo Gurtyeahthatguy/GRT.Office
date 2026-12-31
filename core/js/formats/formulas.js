@@ -56,6 +56,9 @@ const LIBREOFFICE = {
   'FORECAST.ETS.SEASONALITY': 'COM.MICROSOFT.FORECAST.ETS.SEASONALITY', 'FORECAST.ETS.STAT.ADD': 'COM.MICROSOFT.FORECAST.ETS.STAT',
   'FORECAST.ETS.MULT': 'ORG.LIBREOFFICE.FORECAST.ETS.MULT', 'FORECAST.ETS.PI.MULT': 'ORG.LIBREOFFICE.FORECAST.ETS.PI.MULT',
   'FORECAST.ETS.STAT.MULT': 'ORG.LIBREOFFICE.FORECAST.ETS.STAT.MULT',
+  // The older distributions whose meaning OpenFormula changed are kept under LEGACY.
+  CHIDIST: 'LEGACY.CHIDIST', CHIINV: 'LEGACY.CHIINV', CHITEST: 'LEGACY.CHITEST', FDIST: 'LEGACY.FDIST', FINV: 'LEGACY.FINV',
+  NORMSDIST: 'LEGACY.NORMSDIST', NORMSINV: 'LEGACY.NORMSINV', TDIST: 'LEGACY.TDIST',
 };
 
 /** Names in an ODF file that are not Grid's name with a prefix taken off. */
@@ -71,7 +74,8 @@ const FROM_LIBREOFFICE = {
 
 /** A sheet name as a reference writes it: quoted when it has to be. */
 export function quoteSheet(name) {
-  return /^[A-Za-z_][\w.]*$/.test(name) && !CELL.test(name) ? name : `'${name.replace(/'/g, "''")}'`;
+  // A dot parts the sheet from the cell in OpenDocument, so a name with one is quoted; Excel reads it quoted too.
+  return /^[A-Za-z_]\w*$/.test(name) && !CELL.test(name) ? name : `'${name.replace(/'/g, "''")}'`;
 }
 
 /**
@@ -212,7 +216,7 @@ export function fromOpenFormula(text) {
   // Microsoft's own functions, by their plain names.
   out = out.replace(/\b((?:COM|ORG)\.[A-Z][A-Z0-9._]*)\s*\(/gi,
     (whole, name) => (FROM_LIBREOFFICE[name.toUpperCase()] ? `${FROM_LIBREOFFICE[name.toUpperCase()]}(` : whole));
-  out = out.replace(/\b(?:COM\.MICROSOFT|ORG\.OPENOFFICE|ORG\.LIBREOFFICE)\.([A-Z][A-Z0-9._]*)\s*\(/gi, '$1(');
+  out = out.replace(/\b(?:COM\.MICROSOFT|ORG\.OPENOFFICE|ORG\.LIBREOFFICE|LEGACY)\.([A-Z][A-Z0-9._]*)\s*\(/gi, '$1(');
   return { formula: `=${out}`, problems };
 }
 
@@ -226,7 +230,8 @@ function odfReference(inner, problems) {
   const parts = splitOutsideQuotes(inner, ':');
   let sheet = null;
   const cells = parts.map((part) => {
-    const match = /^\$?(?:'((?:[^']|'')*)'|([^.']*))?\.(.*)$/.exec(part);
+    // Without quotes the last dot is the one before the cell: files GRT wrote before had such names bare.
+    const match = /^\$?(?:'((?:[^']|'')*)'|([^']*))?\.([^.]*)$/.exec(part);
     if (!match) return part;
     const named = match[1] !== undefined ? match[1].replace(/''/g, "'") : (match[2] || null);
     if (named) {
@@ -314,10 +319,63 @@ const FROM_EXCEL = {
   'FORECAST.ETS.STAT': 'FORECAST.ETS.STAT.ADD',
 };
 
+/** Calc's older functions whose optional arguments Excel lacks, written in full as LibreOffice writes them. */
+const FILLED = {
+  HYPGEOMDIST: (a) => `_xlfn.HYPGEOM.DIST(${[...a.slice(0, 4), a[4] ?? '0'].join(',')})`,
+  LOGINV: (a) => `LOGINV(${[a[0], a[1] ?? '0', a[2] ?? '1'].join(',')})`,
+  LOGNORMDIST: (a) => (a.length >= 4 ? `_xlfn.LOGNORM.DIST(${a.join(',')})` : `LOGNORMDIST(${[a[0], a[1] ?? '0', a[2] ?? '1'].join(',')})`),
+  NORMDIST: (a) => `NORMDIST(${[...a.slice(0, 3), a[3] ?? '1'].join(',')})`,
+};
+
+/** Where a text in double quotes, or a sheet name in single ones, ends; a doubled quote stays inside. */
+function quoteEnd(text, at) {
+  const q = text[at];
+  let j = at + 1;
+  while (j < text.length && !(text[j] === q && text[j + 1] !== q)) j += text[j] === q ? 2 : 1;
+  return j;
+}
+
+/** The calls to those functions in an Excel formula, rewritten, the ones inside them too. */
+function fillCalls(text) {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '"' || text[i] === "'") {
+      const end = quoteEnd(text, i);
+      out += text.slice(i, end + 1);
+      i = end + 1;
+      continue;
+    }
+    const call = /^([A-Za-z_][\w.]*)\(/.exec(text.slice(i));
+    if (!call || /[\w.$]/.test(text[i - 1] ?? '')) { out += text[i]; i += 1; continue; }
+    const rule = FILLED[call[1].toUpperCase()];
+    // The arguments, split where a comma stands outside brackets, braces and quotes.
+    const args = [];
+    let depth = 0;
+    let start = i + call[0].length;
+    let j = start;
+    for (; j < text.length; j += 1) {
+      const c = text[j];
+      if (c === '"' || c === "'") { j = quoteEnd(text, j); continue; }
+      if (c === '(' || c === '{') depth += 1;
+      else if ((c === ')' || c === '}') && depth > 0) depth -= 1;
+      else if (c === ')') break;
+      else if (c === ',' && depth === 0) { args.push(text.slice(start, j)); start = j + 1; }
+    }
+    if (j >= text.length) { out += text.slice(i); break; }
+    const last = text.slice(start, j);
+    if (args.length || last !== '') args.push(last);
+    const inner = args.map(fillCalls);
+    out += rule ? rule(inner) : `${call[1]}(${inner.join(',')})`;
+    i = j + 1;
+  }
+  return out;
+}
+
 /** `=CONCAT(A1;B1)` to `_xlfn.CONCAT(A1,B1)`, as Excel stores it. */
 export function toExcelFormula(formula) {
   const body = String(formula).replace(/^=/, '');
-  return scanExcel(body, (piece) => {
+  const written = scanExcel(body, (piece) => {
     if (piece.kind === 'word') {
       const reference = readReference(piece.text);
       if (reference) return { out: piece.text.slice(0, reference.length), length: reference.length };
@@ -336,6 +394,7 @@ export function toExcelFormula(formula) {
     if (piece.char === ';') return ',';
     return null;
   });
+  return /(HYPGEOMDIST|LOGINV|LOGNORMDIST|NORMDIST)\(/i.test(written) ? fillCalls(written) : written;
 }
 
 /**
@@ -401,7 +460,34 @@ export function columnLetters(index) {
 
 /** `B3` as a zero-based row and column. */
 export function parseCell(address) {
-  const match = /^\$?([A-Za-z]{1,3})\$?(\d+)$/.exec(address);
-  if (!match) return null;
-  return { row: Number(match[2]) - 1, col: columnIndex(match[1]) };
+  const text = typeof address === 'string' ? address : String(address);
+  const out = { row: 0, col: 0 };
+  return parseCellIn(text, 0, text.length, out) ? out : null;
+}
+
+/** Reads a cell's name between two places of a text into `out`, without copying it; false when it is not one. */
+export function parseCellIn(text, from, to, out) {
+  // Read a character at a time: a large sheet names a million cells this way.
+  let i = text.charCodeAt(from) === 36 && from < to ? from + 1 : from;
+  const start = i;
+  let col = 0;
+  for (; i < to; i += 1) {
+    let c = text.charCodeAt(i);
+    if (c >= 97 && c <= 122) c -= 32;
+    if (c < 65 || c > 90) break;
+    col = col * 26 + (c - 64);
+  }
+  if (i - start < 1 || i - start > 3) return false;
+  if (i < to && text.charCodeAt(i) === 36) i += 1;
+  const digits = i;
+  let row = 0;
+  for (; i < to; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+    row = row * 10 + (c - 48);
+  }
+  if (i === digits) return false;
+  out.row = row - 1;
+  out.col = col - 1;
+  return true;
 }

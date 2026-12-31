@@ -5,6 +5,7 @@ import { DocumentModel } from './document-model.js';
 import { Viewer } from './viewer.js';
 import { Thumbnails } from './thumbnails.js';
 import { UndoStack } from './core/undo.js';
+import { unwritable } from './operations.js';
 import { buildBytesFromPlan } from './save.js';
 import { LEVELS } from './compress.js';
 import { encodeSession, decodeSession } from './session.js';
@@ -14,9 +15,12 @@ import {
   loadSettings, updateSettings, settings, canPersist, forgetSettings,
 } from './settings.js';
 import { openPalette, isPaletteOpen } from './core/palette.js';
+import { installHelp, openHelp } from './core/help.js';
+import { Tabs } from './core/tabs.js';
 import { printPreview, isPrintPreviewOpen } from './core/print.js';
 import { PAGE_SIZES } from './core/editor/model.js';
-import { pageRenderer, printablePages } from './printing.js';
+import { pageRenderer, printablePages, pagePictures, boxOf } from './printing.js';
+import { picturePdf, recognisedWords } from './clean.js';
 import { escapeHtml, showChoice } from './core/panel.js';
 import { readPackage, writePackage } from './core/package.js';
 import { withPassword, passwordFields, wirePasswordFields, passwordFrom } from './core/protection.js';
@@ -25,7 +29,7 @@ import {
   stampForm, cropForm, metadataForm, splitForm, settingsForm,
 } from './dialogs.js';
 import {
-  pickPdfToOpen, pickPdfToSave, pickDirectory, readFileBytes, writeFileBytes, readPdf, writePdf, fileExists,
+  pickPdfToOpen, pickDocumentToOpen, pickPdfToSave, pickDirectory, readFileBytes, writeFileBytes, readPdf, writePdf, fileExists,
   runtimeInfo, onFilesDropped, baseName, withSuffix, joinPath, pickImageToOpen, pickCertificateToOpen,
 } from './io.js';
 import { formFields } from './forms.js';
@@ -33,6 +37,8 @@ import { isSignedPdf, verifyPdfSignatures } from './core/signatures/pdf.js';
 import { showSignatures, signatureLine, trustedOf } from './core/signatures/ui.js';
 import { recogniser, wordsOf, OCR_LANGUAGES } from './ocr.js';
 import { stripMetadata as stripPictureMetadata } from './core/image-metadata.js';
+import { BookView } from './books/view.js';
+import { openBook, isBookPath } from './books/open.js';
 
 const el = (id) => document.getElementById(id);
 
@@ -46,10 +52,19 @@ const ui = {
   pageIndicator: el('page-indicator'),
   searchInput: el('search-input'),
   searchStatus: el('search-status'),
+  book: el('book'),
+  bookContents: el('book-contents'),
 };
 
 const viewer = new Viewer(ui.pages);
 const thumbs = new Thumbnails(ui.thumbs, viewer);
+/** An EPUB, XPS or CBZ open to read; while one is, there is no PDF model. */
+const bookView = new BookView({
+  area: ui.book,
+  contents: ui.bookContents,
+  onChange: () => { updatePageIndicator(); refreshControls(); },
+  onError: (error) => toast(String(error?.message ?? error), true),
+});
 
 let model = null;
 /** The password the document is saved with, or null. */
@@ -60,6 +75,8 @@ let undo = null;
 let busy = false;
 let searchHits = [];
 let searchCursor = -1;
+/** The pages searched, in their order: once they change, the results are looked for again. */
+let searchedPages = '';
 
 /** Decorations and metadata that get applied when bytes are produced. */
 let exportOptions = { watermark: null, pageNumbers: null, metadata: null };
@@ -91,11 +108,14 @@ const keeper = new Keeper({
 async function guard(label, action) {
   if (busy) return;
   busy = true;
+  notices.length = 0;
   try {
     await action();
   } catch (err) {
     console.error(`[GRT] ${label} failed`, err);
-    toast(`${label} failed: ${err.message ?? err}`, true);
+    // PDF.js may refuse a damaged file without a word.
+    const why = err?.name === 'InvalidPDFException' ? 'the file is damaged or is not a PDF' : err?.message || err?.name || String(err);
+    toast(`${label} failed: ${why}`, true);
   } finally {
     busy = false;
     refreshControls();
@@ -105,23 +125,29 @@ async function guard(label, action) {
 // Opening
 
 async function openPath(path) {
+  if (isBookPath(path)) {
+    await openBookPath(path);
+    return;
+  }
   const opened = await withPassword(baseName(path), (given) => readPdf(path, given));
   if (!opened) return;
   const bytes = opened.value;
+  // Read before anything of the document open is given up: a damaged file leaves it as it was.
+  const doc = await viewer.load(bytes);
+  await leaveBook();
   password = opened.password;
+  signedBytes = null;
 
   await viewer.reset();
   // The page count comes from PDF.js, so the model is built already knowing
   // its size rather than being resized afterwards.
-  const pageCount = await viewer.addSource(0, bytes);
+  const pageCount = viewer.adopt(0, doc);
   model = new DocumentModel(bytes, pageCount, path);
   await showDocument({ watermark: null, pageNumbers: null, metadata: null });
 
   document.title = `${baseName(path)} - GRT Read`;
-  // The signatures are over the file as stored, so a file opened with a password is checked in its sealed form.
-  signedBytes = null;
-  const stored = password ? await readFileBytes(path).catch(() => null) : bytes;
-  if (stored && isSignedPdf(stored)) {
+  const stored = await signedOnDisk(path, password ? null : bytes);
+  if (stored) {
     signedBytes = stored;
     const results = await verifyPdfSignatures(stored, trustedOf(settings())).catch(() => []);
     const ok = results.length > 0 && results.every((r) => r.intact && r.whole !== false);
@@ -129,6 +155,53 @@ async function openPath(path) {
     return;
   }
   toast(`Opened ${baseName(path)}: ${pageCount} page${pageCount === 1 ? '' : 's'}`);
+}
+
+/** The file as stored when it is signed, or null: signatures are over the sealed form, whether or not it asks for a password to open. */
+async function signedOnDisk(path, clear = null) {
+  if (clear && !isSignedPdf(clear)) return null;
+  const stored = await readFileBytes(path).catch(() => null);
+  return stored && isSignedPdf(stored) ? stored : null;
+}
+
+/** Opens an EPUB, XPS or CBZ to read: it is shown cleaned, and nothing of it can be edited or saved. */
+async function openBookPath(path) {
+  const book = await openBook(await readFileBytes(path));
+  forgetPdf();
+  await viewer.reset();
+  document.body.classList.add('reading-book');
+  await bookView.show(book);
+  if (bookView.paged) await bookView.setScale(settings().openZoom === 'actual' ? 1 : bookView.fitWidth());
+  ui.empty.classList.add('hidden');
+  document.title = `${baseName(path)} - GRT Read`;
+  refreshControls();
+  updatePageIndicator();
+  const what = book.kind === 'epub' ? 'chapter' : 'page';
+  toast(`Opened ${baseName(path)}: ${book.count} ${what}${book.count === 1 ? '' : 's'}, to read only`);
+}
+
+/** Drops the PDF and everything that belongs to it, so a book takes its place. */
+function forgetPdf() {
+  model = null;
+  undo = null;
+  password = null;
+  signedBytes = null;
+  exportOptions = { watermark: null, pageNumbers: null, metadata: null };
+  // The keeper follows a document with nothing to keep.
+  keeper.watch({ dirty: false });
+  if (viewer.markMode !== 'select') setMarkMode(viewer.markMode);
+  clearSearch();
+  thumbs.observer.disconnect();
+  thumbs.clearSelection();
+  thumbs.elements = [];
+  ui.thumbs.replaceChildren();
+}
+
+/** Closes the book on screen, if there is one, and gives the space back to PDF pages. */
+async function leaveBook() {
+  if (!bookView.open) return;
+  await bookView.close();
+  document.body.classList.remove('reading-book');
 }
 
 /** Digital Signatures: the opened PDF's signatures, checked again against the trusted authorities. */
@@ -163,16 +236,17 @@ async function openRecovered(file, meta) {
     sealedWith = opened.password;
   }
   const session = decodeSession(raw);
-  signedBytes = null;
-
-  await viewer.reset();
-  const counts = [];
-  for (const [id, source] of session.sources.entries()) {
-    counts.push(await viewer.addSource(id, source));
-  }
+  const docs = [];
+  for (const source of session.sources) docs.push(await viewer.load(source));
+  const counts = docs.map((doc) => doc.numPages);
   if (session.pages.some((page) => page.originalIndex >= counts[page.sourceId])) {
     throw new Error('The recovery copy does not match its own pages');
   }
+  // The file it came from may still be signed: it is not saved over without asking.
+  signedBytes = meta.path && await fileExists(meta.path).catch(() => false) ? await signedOnDisk(meta.path) : null;
+  await leaveBook();
+  await viewer.reset();
+  docs.forEach((doc, id) => viewer.adopt(id, doc));
 
   model = new DocumentModel(session.sources[0], counts[0], meta.path ?? null);
   password = sealedWith;
@@ -189,7 +263,11 @@ async function openRecovered(file, meta) {
 
 /** Puts a freshly built model on screen. */
 async function showDocument(options) {
-  undo = new UndoStack(model);
+  // The watermark, the numbers and the metadata are undone with the pages.
+  undo = new UndoStack({
+    snapshot: () => ({ ...model.snapshot(), exportOptions: structuredClone(exportOptions) }),
+    restore: (state) => { model.restore(state); exportOptions = state.exportOptions; },
+  });
   keeper.watch(model);
   exportOptions = options;
   if (viewer.markMode !== 'select') setMarkMode(viewer.markMode);
@@ -209,9 +287,12 @@ async function appendPath(path) {
   const sourceId = model.sources.length;
   const pageCount = await viewer.addSource(sourceId, bytes);
 
+  // Pages that came sealed are not written in the clear, to the recovery copy or to the file.
+  const sealed = opened.password && !password;
+  if (sealed) password = opened.password;
   undo.do(() => model.appendSource(bytes, pageCount));
   await rebuild();
-  toast(`Appended ${pageCount} page${pageCount === 1 ? '' : 's'} from ${baseName(path)}`);
+  toast(`Appended ${pageCount} page${pageCount === 1 ? '' : 's'} from ${baseName(path)}${sealed ? '; this document now has its password, Save as… changes it' : ''}`);
 }
 
 // View refresh
@@ -219,6 +300,7 @@ async function appendPath(path) {
 async function rebuild() {
   await viewer.layout(model);
   if (settings().showThumbnails) await thumbs.layout(model);
+  else if (thumbs.selected.length) thumbs.clearSelection();
   refreshControls();
   updatePageIndicator();
 }
@@ -231,10 +313,14 @@ function refreshControls() {
   el('btn-undo').disabled = !hasDoc || busy || !undo?.canUndo;
   el('btn-redo').disabled = !hasDoc || busy || !undo?.canRedo;
   el('btn-extract').disabled = !hasDoc || busy || thumbs.selected.length === 0;
-  ui.zoomLabel.textContent = `${Math.round(viewer.scale * 100)}%`;
+  ui.zoomLabel.textContent = `${Math.round((bookView.open ? bookView.scale : viewer.scale) * 100)}%`;
 }
 
 function updatePageIndicator() {
+  if (bookView.open) {
+    ui.pageIndicator.textContent = `${bookView.label()} • to read only`;
+    return;
+  }
   if (!model) {
     ui.pageIndicator.textContent = '';
     return;
@@ -259,11 +345,13 @@ ui.pageIndicator.addEventListener('keydown', (event) => {
 });
 
 // Ctrl and the wheel zoom, as in every viewer; the plain wheel still scrolls.
-ui.pages.addEventListener('wheel', (event) => {
-  if (!(event.ctrlKey || event.metaKey) || !model) return;
-  event.preventDefault();
-  guard('Zoom', () => zoomBy(event.deltaY < 0 ? 1.1 : 1 / 1.1));
-}, { passive: false });
+for (const area of [ui.pages, ui.book]) {
+  area.addEventListener('wheel', (event) => {
+    if (!(event.ctrlKey || event.metaKey) || !(model || bookView.open)) return;
+    event.preventDefault();
+    guard('Zoom', () => zoomBy(event.deltaY < 0 ? 1.1 : 1 / 1.1));
+  }, { passive: false });
+}
 
 viewer.onPageChange = (viewIndex) => {
   thumbs.setCurrent(viewIndex);
@@ -410,6 +498,8 @@ async function recogniseText() {
       results.push({ viewIndex, words: await wordsOf(worker, canvas) });
       canvas.width = 0;
       canvas.height = 0;
+      // pdf.js keeps a page's decoded pictures until told otherwise: a long scan would hold every one of them.
+      page.cleanup();
       done += 1;
     }
   } finally {
@@ -501,6 +591,10 @@ function cropPages() {
 
 /** Shows a page by its number, as Ctrl+G does in LibreOffice. */
 async function goToPage() {
+  if (bookView.open) {
+    await goToPlace();
+    return;
+  }
   if (!model) return;
   const count = model.visibleCount;
   const form = `<div class="form-grid">
@@ -516,8 +610,30 @@ async function goToPage() {
   viewer.scrollToPage(page - 1);
 }
 
+/** Go to page in a book: a page of XPS or a comic, a chapter of EPUB. */
+async function goToPlace() {
+  const count = bookView.count;
+  const what = bookView.paged ? 'Page' : 'Chapter';
+  const form = `<div class="form-grid">
+      <label for="goto-page">${what} (1 to ${count})</label>
+      <input id="goto-page" type="number" data-field="page" min="1" max="${count}" step="1" value="${bookView.index + 1}" />
+    </div>`;
+  if (!(await showPanel(`Go to ${what.toLowerCase()}`, form, 'Go'))) return;
+  const number = Math.round(readFields().page);
+  if (!Number.isFinite(number) || number < 1 || number > count) {
+    toast(`There is no ${what.toLowerCase()} ${number}; this book has ${count}`);
+    return;
+  }
+  await bookView.go(number - 1);
+}
+
 /** Moves to another page: by a step, or to the first or the last. */
 function turnPage(to) {
+  if (bookView.open) {
+    const turn = to === 'first' ? bookView.first() : to === 'last' ? bookView.last() : bookView.go(bookView.index + to);
+    turn.catch((error) => toast(String(error?.message ?? error), true));
+    return;
+  }
   if (!model) return;
   const last = model.visibleCount - 1;
   const target = to === 'first' ? 0 : to === 'last' ? last : Math.max(0, Math.min(last, viewer.currentPage + to));
@@ -527,16 +643,23 @@ function turnPage(to) {
 // Zoom steps wait for the page to be drawn, so a fast wheel does not queue a long line of them.
 let zooming = false;
 async function zoomBy(factor) {
-  if (!model || zooming) return;
+  if (!(model || bookView.open) || zooming) return;
   zooming = true;
   try {
-    await setZoom(Math.max(0.25, Math.min(6, viewer.scale * factor)));
+    const scale = bookView.open ? bookView.scale : viewer.scale;
+    await setZoom(Math.max(0.25, Math.min(6, scale * factor)));
   } finally {
     zooming = false;
   }
 }
 
 async function setZoom(scale) {
+  if (bookView.open) {
+    await bookView.setScale(scale);
+    refreshControls();
+    return;
+  }
+  if (!model) return;
   await viewer.setScale(scale, model);
   if (settings().showThumbnails) await thumbs.layout(model);
   refreshControls();
@@ -567,13 +690,15 @@ function runSearch() {
     // Repeating the same query steps through the results instead of searching
     // again, which on a long document is the difference between instant and
     // several seconds.
-    if (searchHits.length > 0 && ui.searchInput.dataset.lastQuery === query) {
+    const pages = model.visiblePages.map((p) => `${p.sourceId}:${p.originalIndex}`).join();
+    if (searchHits.length > 0 && ui.searchInput.dataset.lastQuery === query && searchedPages === pages) {
       searchCursor = (searchCursor + 1) % searchHits.length;
     } else {
       ui.searchStatus.textContent = 'Searching…';
       searchHits = await viewer.findText(query, model);
       searchCursor = 0;
       ui.searchInput.dataset.lastQuery = query;
+      searchedPages = pages;
     }
 
     if (searchHits.length === 0) {
@@ -590,12 +715,36 @@ function runSearch() {
 // Producing bytes
 
 function buildOptions(audit = true) {
+  lostPictures = [];
   return {
     audit, ...exportOptions, forms: model?.forms ?? {},
-    onDropped: (count) => toast(`${count} character(s) the standard font cannot write were left out of added text`),
-    onRefused: (names) => toast(`Fields that could not be written: ${names.slice(0, 5).join(', ')}`),
+    onDropped: (count) => { notices.push(`${count} character(s) the standard font cannot write were left out`); },
+    onRefused: (names) => { notices.push(`fields that could not be written: ${names.slice(0, 5).join(', ')}`); },
+    onLeftBehind: ({ bookmarks, files }) => {
+      const what = [bookmarks && 'bookmarks', files && `${files} attached file${files === 1 ? '' : 's'}`].filter(Boolean);
+      if (what.length) notices.push(`${what.join(' and ')} left out, as they may repeat what is covered`);
+    },
+    onPictures: (list) => { lostPictures = list; },
   };
 }
+
+/** The pages where the last bytes made lost a whole picture to a box over part of it. */
+let lostPictures = [];
+
+/** Asks before such pictures are lost, since GRT cannot take out only the part covered; false when the person cancels. */
+async function acceptLostPictures() {
+  if (!lostPictures.length) return true;
+  const pages = lostPictures.map((each) => each.page);
+  const count = lostPictures.reduce((n, each) => n + each.count, 0);
+  const choice = await showChoice('Take out the whole picture?', `<p>A box covers part of ${count === 1 ? 'a picture' : `${count} pictures`} on page${pages.length === 1 ? '' : 's'}
+    ${pages.slice(0, 10).join(', ')}${pages.length > 10 ? '…' : ''}. So that nothing under the box stays in the file, the whole picture is taken out: a scanned page would be left blank.</p>`, [
+    { id: 'cancel', label: 'Cancel', primary: true }, { id: 'save', label: 'Take it out and save' }]);
+  return choice === 'save';
+}
+
+/** What the last bytes made left out, to be said with the outcome rather than under it. */
+const notices = [];
+const withNotices = (message) => [message, ...notices.splice(0)].join('; ');
 
 /** Counts the panel needs, which the bytes alone cannot reveal. */
 function reportContext() {
@@ -608,6 +757,7 @@ function reportContext() {
 
 /** The path every write goes through. */
 async function writeWithConfirmation(bytes, path, title, sealWith = password) {
+  if (!await acceptLostPictures()) return false;
   if (settings().fingerprintBeforeSave) {
     const report = await inspectBytes(bytes);
     const approved = await showPanel(title, renderReport(report, reportContext()), 'Save');
@@ -659,6 +809,7 @@ async function saveDocument(forceDialog, { silent = false } = {}) {
 
   const revision = keeper.revision;
   const bytes = await buildBytesFromPlan(model, model.buildPlan(), buildOptions());
+  if (silent && lostPictures.length) return false;
   if (silent) {
     await writePdf(bytes, path, sealWith);
   } else if (!await writeWithConfirmation(bytes, path, `Fingerprint: ${baseName(path)}`, sealWith)) {
@@ -673,7 +824,7 @@ async function saveDocument(forceDialog, { silent = false } = {}) {
   undo.markSaved();
   document.title = `${baseName(path)} - GRT Read`;
   updatePageIndicator();
-  if (!silent) toast(`Saved ${baseName(path)}`);
+  if (!silent) toast(withNotices(`Saved ${baseName(path)}`));
   await keeper.saved();
   return true;
 }
@@ -696,7 +847,7 @@ function extract() {
     const written = await writeWithConfirmation(
       bytes, path, `Fingerprint: ${targets.length} extracted page(s)`,
     );
-    if (written) toast(`Extracted ${targets.length} page(s)${password ? ', with the password of the document' : ''}`);
+    if (written) toast(withNotices(`Extracted ${targets.length} page(s)${password ? ', with the password of the document' : ''}`));
   });
 }
 
@@ -715,7 +866,41 @@ function saveSmaller() {
     const before = model.sources.reduce((n, source) => n + (source?.bytes?.length ?? 0), 0);
     const written = await writeWithConfirmation(bytes, path, `Fingerprint: ${baseName(path)}`);
     const size = (n) => `${(n / 1048576).toFixed(n < 1048576 ? 2 : 1)} MB`;
-    if (written) toast(`Saved ${baseName(path)}: ${size(before)} became ${size(bytes.length)}`);
+    if (written) toast(withNotices(`Saved ${baseName(path)}: ${size(before)} became ${size(bytes.length)}`));
+  });
+}
+
+/** A copy to share safely: scripts, attached files and links outside taken out, or every page made a picture. */
+function saveClean() {
+  return guard('Clean copy', async () => {
+    const plan = model.buildPlan();
+    const recognised = plan.some((step) => step.marks?.some((m) => m.type === 'ocr'));
+    const confirmed = await showPanel('Save a clean copy', `
+      <p>Scripts, programs to start, attached files and links that lead outside the file are taken out; links to its own pages stay.</p>
+      <label class="check"><input type="checkbox" data-field="pictures"> Make every page a picture</label>
+      <p class="hint">A copy made of pictures keeps only what is seen: no hidden text, layers or data survive.
+      ${recognised ? 'The words recognised by OCR are laid over the pictures, so the copy can still be searched.' : 'Its text can no longer be searched or copied unless Recognise Text is run first.'}</p>`, 'Choose file');
+    if (!confirmed) return;
+    const { pictures } = readFields();
+    const path = await pickPdfToSave(withSuffix(model.path, '-clean'), 'Save the clean copy');
+    if (!path) return;
+    let removed = { scripts: 0, links: 0, files: 0 };
+    let bytes = await buildBytesFromPlan(model, plan, { ...buildOptions(), clean: true, onRemoved: (r) => { removed = r; } });
+    if (pictures) {
+      const drawn = await pagePictures(bytes, 150, (n, total) => toast(`Drawing page ${n} of ${total}`));
+      // Words were read off each page as the viewer shows its source, so they carry that page's box and turn.
+      const seen = await Promise.all(plan.map(async (step) => {
+        const page = await viewer.docs.get(step.sourceId)?.getPage(step.originalIndex + 1);
+        return page ? { box: boxOf(page.view), rotation: page.rotate } : null;
+      }));
+      bytes = await picturePdf(drawn.map((page, i) => ({
+        ...page, words: recognisedWords(plan[i], seen[i]), seen: seen[i], onto: { box: page.box, rotation: page.rotation },
+      })));
+    }
+    if (!await writeWithConfirmation(bytes, path, `Fingerprint: ${baseName(path)}`)) return;
+    const taken = [[removed.scripts, 'script'], [removed.links, 'outside link'], [removed.files, 'attached file']]
+      .filter(([n]) => n > 0).map(([n, what]) => `${n} ${what}${n === 1 ? '' : 's'}`);
+    toast(withNotices(`Saved ${baseName(path)}${pictures ? ' as pictures' : ''}${taken.length ? `; taken out: ${taken.join(', ')}` : ''}`));
   });
 }
 
@@ -735,6 +920,25 @@ function split() {
     const chunks = Math.ceil(total / size);
     // Zero-padded so the pieces sort correctly in a file manager.
     const width = String(chunks).length;
+    const pathOf = (chunk) => joinPath(directory, `${prefix}-${String(chunk + 1).padStart(width, '0')}.pdf`);
+
+    // Every name is looked at before anything is written.
+    const there = [];
+    for (let chunk = 0; chunk < chunks; chunk += 1) if (await fileExists(pathOf(chunk))) there.push(pathOf(chunk));
+    if (there.includes(model.path)) throw new Error(`“${baseName(model.path)}” is the PDF open now; choose another name or folder`);
+    if (there.length) {
+      const names = there.slice(0, 5).map(baseName).join(', ');
+      const choice = await showChoice('Replace files?', `<p>${there.length} of the ${chunks} files are already in this folder: ${escapeHtml(names)}${there.length > 5 ? '…' : ''}</p>`, [
+        { id: 'cancel', label: 'Cancel', primary: true }, { id: 'over', label: 'Replace them' }]);
+      if (choice !== 'over') return;
+    }
+
+    if (model.countMarks('redact')) {
+      // Asked once, for all the pieces, before the first is written.
+      await buildBytesFromPlan(model, model.buildPlan(), buildOptions(false));
+      notices.length = 0;
+      if (!await acceptLostPictures()) return;
+    }
 
     for (let chunk = 0; chunk < chunks; chunk += 1) {
       const indices = [];
@@ -744,11 +948,10 @@ function split() {
       const bytes = await buildBytesFromPlan(
         model, model.buildPlanFor(indices), buildOptions(false),
       );
-      const name = `${prefix}-${String(chunk + 1).padStart(width, '0')}.pdf`;
-      await writePdf(bytes, joinPath(directory, name), password);
+      await writePdf(bytes, pathOf(chunk), password);
     }
 
-    toast(`Wrote ${chunks} file${chunks === 1 ? '' : 's'} into ${baseName(directory)}${password ? ', with the password of the document' : ''}`);
+    toast([...new Set([`Wrote ${chunks} file${chunks === 1 ? '' : 's'} into ${baseName(directory)}${password ? ', with the password of the document' : ''}`, ...notices.splice(0)])].join('; '));
   });
 }
 
@@ -776,20 +979,17 @@ function editStamp() {
     if (!confirmed) return;
 
     const f = readFields();
-    exportOptions.watermark = f.watermarkText?.trim()
-      ? { text: f.watermarkText.trim(), opacity: f.watermarkOpacity }
-      : null;
-    exportOptions.pageNumbers = f.numbersOn
-      ? {
-        start: f.numbersStart,
-        format: f.numbersFormat || '{n}',
-        position: f.numbersPosition,
-      }
-      : null;
-
-    model.dirty = true;
+    undo.do(() => {
+      exportOptions = {
+        ...exportOptions,
+        watermark: f.watermarkText?.trim() ? { text: f.watermarkText.trim(), opacity: f.watermarkOpacity } : null,
+        pageNumbers: f.numbersOn ? { start: f.numbersStart, format: f.numbersFormat || '{n}', position: f.numbersPosition } : null,
+      };
+      model.dirty = true;
+    });
     updatePageIndicator();
-    toast('Applied to the next save; the pages on screen are unchanged');
+    const missing = await unwritable(`${exportOptions.watermark?.text ?? ''}${exportOptions.pageNumbers?.format ?? ''}`);
+    toast(`Applied to the next save; the pages on screen are unchanged${missing.length ? `. The standard font cannot write ${missing.slice(0, 12).join(' ')}${missing.length > 12 ? ' …' : ''}, which will be left out` : ''}`);
   });
 }
 
@@ -802,8 +1002,10 @@ function editMetadata() {
     const f = readFields();
     const any = ['title', 'author', 'subject', 'keywords', 'creator', 'producer']
       .some((key) => f[key]?.trim());
-    exportOptions.metadata = any ? f : null;
-    model.dirty = true;
+    undo.do(() => {
+      exportOptions = { ...exportOptions, metadata: any ? f : null };
+      model.dirty = true;
+    });
     updatePageIndicator();
     toast(any ? 'Metadata will be written on save' : 'Metadata will stay cleared');
   });
@@ -879,9 +1081,12 @@ async function printDocument() {
 async function compareWithPdf() {
   const path = await pickPdfToOpen('Compare with another PDF');
   if (!path) return;
-  const other = await readFileBytes(path);
+  const opened = await withPassword(baseName(path), (given) => readPdf(path, given));
+  if (!opened) return;
   toast('Comparing…');
-  const { pages, truncated } = await comparePdfs(model.originalBytes, other);
+  // The document as it is now, not as it was opened.
+  const mine = await buildBytesFromPlan(model, model.buildPlan(), buildOptions(false));
+  const { pages, truncated } = await comparePdfs(mine, opened.value);
   const differing = pages.filter((p) => p.only || p.added || p.removed || p.drawn > 0.002);
   const context = (list) => {
     // Each change with a few words around it, the rest left out.
@@ -907,17 +1112,44 @@ async function compareWithPdf() {
     : `<p>The ${pages.length} page(s) are the same, in their words and their drawing.</p>`, [{ id: 'ok', label: 'Close', primary: true }]);
 }
 
+const tabs = new Tabs({ pickFile: () => pickDocumentToOpen('Open in a new tab'), toast });
+tabs.install().catch(() => {});
+/** What the guide says about books, which open beside PDFs. */
+const BOOK_PAGES = [{
+  id: 'books',
+  title: 'EPUB, XPS and comics',
+  body: [
+    'Open (Ctrl+O) or a drop opens an EPUB book, an XPS or OpenXPS document, or a CBZ comic, to read only. The side panel lists the contents or the pages.',
+    'The arrow keys, Page Up and Page Down turn the pages or the chapters; Home and End go to the first and the last. Zoom makes the words of a book larger, or its pages.',
+    'Each chapter or page is rebuilt from a short list of what may be shown: no script runs, no form can be filled, no film or sound plays, nothing outside the file is fetched and no link out of the book is followed; it is shown with its address.',
+    'The fonts an XPS document carries are not loaded: its text is set in a font of this computer, at the places the document gives. TIFF and JPEG XR pictures are shown as grey boxes, and CBR and CB7 comics do not open.',
+  ],
+}];
+
+installHelp({ name: 'GRT Read', about: 'PDF', pages: BOOK_PAGES, commands });
+
 function commands() {
   const entry = (label, hint, run) => ({ id: label, label, hint, run });
   const needsDoc = (label, hint, run) => entry(label, hint, () => {
     if (!model) {
-      toast('Open a PDF first');
+      toast(bookView.open ? 'A book is open to read only: this works on a PDF' : 'Open a PDF first');
       return;
     }
     run();
   });
+  // Moving about and zooming work in a book as in a PDF.
+  const viewable = (label, hint, run, aliases = []) => ({ ...entry(label, hint, () => {
+    if (!model && !bookView.open) {
+      toast('Open a PDF or a book first');
+      return;
+    }
+    run();
+  }), aliases });
+  const fitWidth = () => setZoom(bookView.open ? bookView.fitWidth() : viewer.fitWidth(model));
 
   return [
+    ...tabs.commands(),
+    entry('Help', 'F1', () => openHelp()),
     entry('Open…', 'Ctrl+O', () => el('btn-open').click()),
     entry('Settings…', 'Ctrl+,', () => openSettings()),
 
@@ -927,6 +1159,7 @@ function commands() {
     needsDoc('Split into several files…', '', () => split()),
     needsDoc('Extract selected pages…', '', () => extract()),
     needsDoc('Save a smaller copy…', 'Compress', () => saveSmaller()),
+    needsDoc('Save a clean copy…', 'Sanitize', () => saveClean()),
     needsDoc('Fingerprint', '', () => showFingerprint()),
     needsDoc('Compare with another PDF…', 'Compare', () => guard('Compare', compareWithPdf)),
     needsDoc('Print…', 'Ctrl+P', () => guard('Print', printDocument)),
@@ -950,13 +1183,15 @@ function commands() {
     needsDoc('Watermark and page numbers…', '', () => editStamp()),
     needsDoc('Metadata to write…', '', () => editMetadata()),
 
-    needsDoc('Go to page…', 'Ctrl+G', () => guard('Go to page', goToPage)),
-    needsDoc('First page', 'Home', () => turnPage('first')),
-    needsDoc('Last page', 'End', () => turnPage('last')),
-    needsDoc('Zoom in', 'Ctrl++', () => guard('Zoom', () => zoomBy(1.25))),
-    needsDoc('Zoom out', 'Ctrl+-', () => guard('Zoom', () => zoomBy(1 / 1.25))),
-    needsDoc('Fit page width', 'Ctrl+0', () => setZoom(viewer.fitWidth(model))),
-    needsDoc('Actual size', '', () => setZoom(1)),
+    viewable('Go to page…', 'Ctrl+G', () => guard('Go to page', goToPage), ['Go to chapter']),
+    viewable('Next page', '→', () => turnPage(1), ['Next chapter', 'Turn the page']),
+    viewable('Previous page', '←', () => turnPage(-1), ['Previous chapter']),
+    viewable('First page', 'Home', () => turnPage('first'), ['First chapter', 'Beginning of the book']),
+    viewable('Last page', 'End', () => turnPage('last'), ['Last chapter', 'End of the book']),
+    viewable('Zoom in', 'Ctrl++', () => guard('Zoom', () => zoomBy(1.25)), ['Larger text']),
+    viewable('Zoom out', 'Ctrl+-', () => guard('Zoom', () => zoomBy(1 / 1.25)), ['Smaller text']),
+    viewable('Fit page width', 'Ctrl+0', () => fitWidth()),
+    viewable('Actual size', '', () => setZoom(1)),
     needsDoc('Undo', 'Ctrl+Z', () => step(-1)),
     needsDoc('Redo', 'Ctrl+Y', () => step(1)),
   ];
@@ -965,7 +1200,7 @@ function commands() {
 // Events
 
 el('btn-open').onclick = () => guard('Open', async () => {
-  const path = await pickPdfToOpen();
+  const path = await pickDocumentToOpen();
   if (path) await openConfirmed(path);
 });
 
@@ -998,9 +1233,9 @@ el('btn-redo').onclick = () => step(1);
 el('btn-rotate-left').onclick = () => rotate(-90);
 el('btn-rotate-right').onclick = () => rotate(90);
 el('btn-delete').onclick = () => deletePages();
-el('btn-zoom-in').onclick = () => guard('Zoom', () => setZoom(viewer.scale * 1.25));
-el('btn-zoom-out').onclick = () => guard('Zoom', () => setZoom(viewer.scale / 1.25));
-el('btn-zoom-fit').onclick = () => guard('Zoom', () => setZoom(viewer.fitWidth(model)));
+el('btn-zoom-in').onclick = () => guard('Zoom', () => zoomBy(1.25));
+el('btn-zoom-out').onclick = () => guard('Zoom', () => zoomBy(1 / 1.25));
+el('btn-zoom-fit').onclick = () => guard('Zoom', () => setZoom(bookView.open ? bookView.fitWidth() : viewer.fitWidth(model)));
 el('btn-search').onclick = () => runSearch();
 
 ui.searchInput.addEventListener('keydown', (event) => {
@@ -1037,15 +1272,21 @@ document.addEventListener('keydown', (event) => {
   } else if (ctrl && event.key.toLowerCase() === 'g') {
     event.preventDefault();
     guard('Go to page', goToPage);
-  } else if (ctrl && (event.key === '+' || event.key === '=') && model) {
+  } else if (ctrl && (event.key === '+' || event.key === '=') && (model || bookView.open)) {
     event.preventDefault();
     guard('Zoom', () => zoomBy(1.25));
-  } else if (ctrl && event.key === '-' && model) {
+  } else if (ctrl && event.key === '-' && (model || bookView.open)) {
     event.preventDefault();
     guard('Zoom', () => zoomBy(1 / 1.25));
-  } else if (ctrl && event.key === '0' && model) {
+  } else if (ctrl && event.key === '0' && (model || bookView.open)) {
     event.preventDefault();
-    guard('Zoom', () => setZoom(viewer.fitWidth(model)));
+    guard('Zoom', () => setZoom(bookView.open ? bookView.fitWidth() : viewer.fitWidth(model)));
+  } else if (!typing && bookView.open && (['ArrowRight', 'ArrowLeft'].includes(event.key) || (ctrl && ['PageDown', 'PageUp'].includes(event.key)))) {
+    event.preventDefault();
+    turnPage(['ArrowRight', 'PageDown'].includes(event.key) ? 1 : -1);
+  } else if (!typing && !ctrl && bookView.open && ['PageDown', 'PageUp', 'Home', 'End'].includes(event.key)) {
+    event.preventDefault();
+    readOn(event.key);
   } else if (!typing && !ctrl && model && ['PageDown', 'PageUp', 'Home', 'End'].includes(event.key)) {
     event.preventDefault();
     turnPage({ PageDown: 1, PageUp: -1, Home: 'first', End: 'last' }[event.key]);
@@ -1074,9 +1315,29 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
+/** Page Down and Page Up in a book: the next screen of a chapter, the next chapter at its end; a page of XPS or a comic. */
+function readOn(key) {
+  if (key === 'Home' || key === 'End' || bookView.paged) {
+    turnPage({ PageDown: 1, PageUp: -1, Home: 'first', End: 'last' }[key]);
+    return;
+  }
+  const area = ui.book;
+  const atEnd = area.scrollTop + area.clientHeight >= area.scrollHeight - 2;
+  const atStart = area.scrollTop <= 0;
+  if (key === 'PageDown' && atEnd) turnPage(1);
+  else if (key === 'PageUp' && atStart) turnPage(-1);
+  else area.scrollBy({ top: (key === 'PageDown' ? 1 : -1) * area.clientHeight * 0.9 });
+}
+
 // Dropping a file opens it; dropping onto an open document appends it, which
-// is the gesture people expect from a viewer that can merge.
+// is the gesture people expect from a viewer that can merge. A book is opened in place of what is shown.
 onFilesDropped((paths) => guard('Open', async () => {
+  const book = paths.find(isBookPath);
+  if (book) {
+    if (await keeper.confirmLeave()) await openPath(book);
+    if (paths.length > 1) toast('A book opens alone: the other files were not opened');
+    return;
+  }
   if (!model) {
     await openPath(paths[0]);
     for (const path of paths.slice(1)) await appendPath(path);

@@ -2,4 +2,3 @@ Vendored third-party code shared by every module, copied into each by scripts/sy
 
 pdf-lib      1.17.1  (MIT), with a 256 MB limit on one unpacked stream added by modules/grt-read/scripts/vendor.mjs
 markdown-it  15.0.3  (MIT)
-mathjax      3.2.2   (Apache-2.0)  only in Paper, Slides and Notes, from core/vendor-math

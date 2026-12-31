@@ -1,5 +1,6 @@
 /** Grid's charts: series read from ranges of the sheets, drawn by the core's SVG engine. */
 
+import { themeAccents } from './themes.js';
 import { parse } from './parser/parser.js';
 import { evaluate } from './engine/evaluate.js';
 import { isMatrix, isError, isBlank } from './engine/values.js';
@@ -26,6 +27,8 @@ function valuesOf(ref, engine, sheetId) {
 /** What the chart engine draws for one of Grid's charts, from the current values of its ranges. */
 export function chartSpec(chart, engine, model) {
   const sheetId = chart.sheet ?? model.sheets[0]?.id;
+  // Format › Theme: series with no colour of their own take the theme's accents.
+  const accents = themeAccents(model.theme);
   let categories = null;
   const series = (chart.series ?? []).map((s, i) => {
     const values = valuesOf(s.values, engine, sheetId).map((v) => (typeof v === 'number' ? v : typeof v === 'boolean' ? Number(v) : null));
@@ -38,7 +41,7 @@ export function chartSpec(chart, engine, model) {
       values,
       x: s.x ? valuesOf(s.x, engine, sheetId).map((v) => (typeof v === 'number' ? v : null)) : null,
       type: s.type,
-      color: s.color,
+      color: s.color ?? accents?.[i % accents.length],
     };
   });
   return {

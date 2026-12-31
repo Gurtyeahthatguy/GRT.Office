@@ -7,6 +7,13 @@ const isWhite = (b) => WHITESPACE.has(b);
 const isDelimiter = (b) => DELIMITERS.has(b);
 const isRegular = (b) => !isWhite(b) && !isDelimiter(b);
 
+/** Bytes as characters of the same number; the platform's latin1 decoder reads 0x80 to 0x9F as other characters. */
+export function byteText(bytes) {
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += 0x8000) parts.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
+  return parts.join('');
+}
+
 /**
  * Splits a content stream into tokens.
  * @param {Uint8Array} bytes
@@ -14,7 +21,7 @@ const isRegular = (b) => !isWhite(b) && !isDelimiter(b);
  *   type is one of: number, name, string, array-open, array-close,
  */
 export function tokenize(bytes) {
-  const text = new TextDecoder('latin1').decode(bytes);
+  const text = byteText(bytes);
   const tokens = [];
   let i = 0;
 
@@ -133,9 +140,10 @@ function findInlineImageEnd(text, from) {
 
   let i = idIndex + 3;   // ID plus the single whitespace byte that follows.
   while (i < text.length - 1) {
+    // Encoded data may end right before EI; what follows a real one is more content, which is plain text.
     if (text[i] === 'E' && text[i + 1] === 'I'
-      && isWhite(text.charCodeAt(i - 1))
-      && (i + 2 >= text.length || isWhite(text.charCodeAt(i + 2)))) {
+      && (i + 2 >= text.length || isWhite(text.charCodeAt(i + 2)))
+      && /^[\t\n\f\r\x20-\x7e]*$/.test(text.slice(i + 2, i + 10))) {
       return i + 2;
     }
     i += 1;

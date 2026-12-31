@@ -35,15 +35,21 @@ export function readOdb(pkg) {
   const queries = [...doc.getElementsByTagNameNS(NS_DB, 'query')].map((q) => ({
     name: attr(q, NS_DB, 'name') ?? 'Query', sql: attr(q, NS_DB, 'command') ?? '',
   })).filter((q) => q.sql);
-  const components = (kind) => [...doc.getElementsByTagNameNS(NS_DB, kind)].flatMap((holder) => collect(holder, ''));
-  const collect = (holder, prefix) => kids(holder).flatMap((child) => {
-    const name = attr(child, NS_DB, 'name') ?? '';
-    if (child.localName === 'component-collection') return collect(child, `${prefix}${name}/`);
+  // Base's folders: a form in one is named with the folder's path before it, as GRT keeps it.
+  const folders = { forms: [], reports: [] };
+  const components = (kind) => [...doc.getElementsByTagNameNS(NS_DB, kind)].flatMap((holder) => collect(holder, '', folders[kind], 0));
+  const collect = (holder, prefix, found, depth) => (depth > 20 ? [] : kids(holder).flatMap((child) => {
+    const name = (attr(child, NS_DB, 'name') ?? '').replace(/\//g, '-');
+    if (child.localName === 'component-collection') {
+      if (name && found.length < 500) found.push(`${prefix}${name}`);
+      return name ? collect(child, `${prefix}${name}/`, found, depth + 1) : [];
+    }
     if (child.localName !== 'component') return [];
     return [{ name: `${prefix}${name}`, href: attr(child, NS_XLINK, 'href') ?? '' }];
-  });
+  }));
   const forms = components('forms').map((f) => readForm(pkg, f)).filter(Boolean);
   const reports = components('reports').map((r) => readReport(pkg, r)).filter(Boolean);
+  const dataSource = readDataSource(doc);
 
   let database;
   if (/embedded:hsqldb/i.test(url) || pkg.bytes('database/script')) {
@@ -54,7 +60,42 @@ export function readOdb(pkg) {
   } else {
     fail('That database keeps its data on a server or in another file, which GRT does not connect to');
   }
-  return { ...database, queries, forms, reports, losses };
+  return { ...database, queries, forms, reports, folders, dataSource, losses };
+}
+
+// The data source's settings: Edit › Database › Advanced Settings and Tools › Table Filter in Base.
+
+const CONNECTION_ATTRIBUTES = ['is-table-name-length-limited', 'enable-sql92-check', 'append-table-alias-name', 'ignore-driver-privileges', 'boolean-comparison-mode', 'use-catalog', 'max-row-count', 'suppress-version-columns'];
+const SETTING_TYPES = ['boolean', 'short', 'int', 'long', 'double', 'string'];
+const SOURCE_LIMITS = { patterns: 2000, settings: 200, values: 100, text: 64 * 1024 };
+
+/** What content.xml says of the data source, within limits: the known attributes, the filter's patterns and the named settings. */
+function readDataSource(doc) {
+  const holder = doc.getElementsByTagNameNS(NS_DB, 'application-connection-settings')[0];
+  if (!holder) return { attributes: {}, filter: [], settings: [] };
+  const attributes = {};
+  for (const name of CONNECTION_ATTRIBUTES) {
+    const value = attr(holder, NS_DB, name);
+    if (value !== null && value !== undefined) attributes[name] = value.slice(0, 100);
+  }
+  const include = [...holder.getElementsByTagNameNS(NS_DB, 'table-include-filter')][0];
+  const filter = include ? [...include.getElementsByTagNameNS(NS_DB, 'table-filter-pattern')].slice(0, SOURCE_LIMITS.patterns).map((p) => (p.textContent ?? '').slice(0, 1000)) : [];
+  const settings = [...holder.getElementsByTagNameNS(NS_DB, 'data-source-setting')].slice(0, SOURCE_LIMITS.settings).map((s) => ({
+    name: (attr(s, NS_DB, 'data-source-setting-name') ?? '').slice(0, 200),
+    type: SETTING_TYPES.includes(attr(s, NS_DB, 'data-source-setting-type')) ? attr(s, NS_DB, 'data-source-setting-type') : 'string',
+    list: attr(s, NS_DB, 'data-source-setting-is-list') === 'true',
+    values: [...s.getElementsByTagNameNS(NS_DB, 'data-source-setting-value')].slice(0, SOURCE_LIMITS.values).map((v) => (v.textContent ?? '').slice(0, SOURCE_LIMITS.text)),
+  })).filter((s) => s.name);
+  return { attributes, filter, settings };
+}
+
+/** The data source's settings as content.xml keeps them, in the order of the schema. */
+function writeDataSource({ attributes = {}, filter = ['%'], settings = [] } = {}) {
+  const shown = { 'is-table-name-length-limited': 'false', 'append-table-alias-name': 'false', 'max-row-count': '100', ...attributes };
+  const attrs = CONNECTION_ATTRIBUTES.filter((name) => shown[name] !== undefined).map((name) => ` db:${name}="${escapeAttr(String(shown[name]))}"`).join('');
+  const patterns = (filter.length ? filter : ['%']).map((p) => `<db:table-filter-pattern>${escapeAttr(p)}</db:table-filter-pattern>`).join('');
+  const listed = settings.map((s) => `<db:data-source-setting db:data-source-setting-is-list="${s.list ? 'true' : 'false'}" db:data-source-setting-name="${escapeAttr(s.name)}" db:data-source-setting-type="${SETTING_TYPES.includes(s.type) ? s.type : 'string'}">${s.values.map((v) => `<db:data-source-setting-value>${escapeAttr(String(v))}</db:data-source-setting-value>`).join('')}</db:data-source-setting>`).join('');
+  return `<db:application-connection-settings${attrs}><db:table-filter><db:table-include-filter>${patterns}</db:table-include-filter></db:table-filter>${listed ? `<db:data-source-settings>${listed}</db:data-source-settings>` : ''}</db:application-connection-settings>`;
 }
 
 // HSQLDB 1.8: the script holds the schema and the rows of MEMORY tables; cached rows are in database/data.
@@ -65,7 +106,7 @@ const unescape = (text) => text.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => Stri
 /** A statement cut into tokens: quoted names, strings, numbers, words and punctuation. */
 function tokens(line) {
   const out = [];
-  const re = /\s*(?:"((?:[^"]|"")*)"|'((?:[^']|'')*)'|(-?\d+(?:\.\d+)?(?:E[-+]?\d+)?)|([A-Za-z_][\w$]*)|(\S))/gy;
+  const re = /\s*(?:"((?:[^"]|"")*)"|'((?:[^']|'')*)'|(-?\d+(?:\.\d+)?(?:[Ee][-+]?\d+)?)|([A-Za-z_][\w$]*)|(\S))/gy;
   let match;
   while ((match = re.exec(line)) && match[0].trim()) {
     if (match[1] !== undefined) out.push({ name: unescape(match[1].replace(/""/g, '"')) });
@@ -164,8 +205,8 @@ function constraint(table, part, losses, name) {
     const targetOpen = part.findIndex((t, i) => i > ref && t.punct === '(');
     const to = targetOpen === -1 ? [] : namesIn(bracket(part, targetOpen).inside);
     const words = part.map((t) => t.word);
-    const onDelete = words.includes('DELETE') ? words.slice(words.indexOf('DELETE') + 1, words.indexOf('DELETE') + 3).filter((w) => ['CASCADE', 'SET', 'NULL', 'DEFAULT', 'NO', 'ACTION', 'RESTRICT'].includes(w)).join(' ') : null;
-    table.foreignKeys.push({ name, columns, table: target, toColumns: to, onDelete });
+    const action = (what) => (words.includes(what) ? words.slice(words.indexOf(what) + 1, words.indexOf(what) + 3).filter((w) => ['CASCADE', 'SET', 'NULL', 'DEFAULT', 'NO', 'ACTION', 'RESTRICT'].includes(w)).join(' ') : null);
+    table.foreignKeys.push({ name, columns, table: target, toColumns: to, onDelete: action('DELETE'), onUpdate: action('UPDATE') });
   } else {
     losses.push(`The check "${name ?? 'unnamed'}" on ${table.name} was left out`);
   }
@@ -265,7 +306,10 @@ function readHsqldb(pkg, losses) {
   }
   for (const table of tables.values()) {
     for (const column of table.columns) {
-      if (column.autoIncrement && column.next === undefined) column.next = Math.max(column.start ?? 0, ...table.rows.map((r) => Number(r[table.columns.indexOf(column)]) + 1).filter(Number.isFinite));
+      if (column.autoIncrement && column.next === undefined) {
+        const at = table.columns.indexOf(column);
+        column.next = Math.max(column.start ?? 0, greatest(table.rows.map((r) => Number(r[at]) + 1).filter(Number.isFinite)));
+      }
     }
   }
   return { engine: 'hsqldb', tables: [...tables.values()], views };
@@ -626,7 +670,7 @@ function readFirebird(backup, losses) {
     } else if (type === REC.relConstraint) {
       constraints.push({ name: text(get(1)), kind: text(get(2)), table: text(get(3)), index: get(6) ? text(get(6)) : null });
     } else if (type === REC.refConstraint) {
-      refs.set(text(get(1)), { onDelete: get(5) ? text(get(5)) : null });
+      refs.set(text(get(1)), { onUpdate: get(4) ? text(get(4)) : null, onDelete: get(5) ? text(get(5)) : null });
     }
   }
   for (const table of tables) if (!table.columns.length) finishColumns(table, losses);
@@ -638,7 +682,7 @@ function readFirebird(backup, losses) {
     else if (c.kind === 'UNIQUE') table.indexes.push({ name: c.name, columns: index.columns, unique: true });
     else if (c.kind === 'FOREIGN KEY') {
       const target = indexes.get(index.references);
-      if (target) table.foreignKeys.push({ name: c.name, columns: index.columns, table: target.table, toColumns: target.columns, onDelete: refs.get(c.name)?.onDelete ?? null });
+      if (target) table.foreignKeys.push({ name: c.name, columns: index.columns, table: target.table, toColumns: target.columns, onDelete: refs.get(c.name)?.onDelete ?? null, onUpdate: refs.get(c.name)?.onUpdate ?? null });
     }
   }
   const owned = new Set(constraints.map((c) => c.index));
@@ -774,7 +818,7 @@ export function sqliteLiteral(value) {
   if (value instanceof Uint8Array) return `X'${[...value].map((b) => b.toString(16).padStart(2, '0')).join('')}'`;
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'NULL';
   if (typeof value === 'bigint') return value.toString();
-  if (typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value)) return value;
+  // Digits stay in quotes: a number column reads them as its number, a text column keeps their zeros.
   return sqlText(value);
 }
 
@@ -792,8 +836,8 @@ export function sqliteImport(database) {
     });
     if (table.primaryKey.length && !(single && table.columns.find((c) => c.name === single && /INT/.test(c.kind)))) lines.push(`  PRIMARY KEY (${table.primaryKey.map(quoteIdent).join(', ')})`);
     for (const key of table.foreignKeys) {
-      const onDelete = /^(CASCADE|SET NULL|SET DEFAULT|RESTRICT|NO ACTION)$/i.test(key.onDelete ?? '') ? ` ON DELETE ${key.onDelete.toUpperCase()}` : '';
-      lines.push(`  FOREIGN KEY (${key.columns.map(quoteIdent).join(', ')}) REFERENCES ${quoteIdent(key.table)}${key.toColumns.length ? ` (${key.toColumns.map(quoteIdent).join(', ')})` : ''}${onDelete}`);
+      const action = (what, value) => (/^(CASCADE|SET NULL|SET DEFAULT|RESTRICT|NO ACTION)$/i.test(value ?? '') ? ` ON ${what} ${value.toUpperCase()}` : '');
+      lines.push(`  FOREIGN KEY (${key.columns.map(quoteIdent).join(', ')}) REFERENCES ${quoteIdent(key.table)}${key.toColumns.length ? ` (${key.toColumns.map(quoteIdent).join(', ')})` : ''}${action('UPDATE', key.onUpdate)}${action('DELETE', key.onDelete)}`);
     }
     schema.push(`CREATE TABLE ${quoteIdent(table.name)} (\n${lines.join(',\n')}\n);`);
     table.indexes.forEach((index, i) => {
@@ -811,17 +855,100 @@ export function sqliteImport(database) {
 // Out to HSQLDB: MEMORY tables, the rows as INSERT lines in the script, which LibreOffice reopens as it is.
 
 /** A string as the script writes it: quotes doubled, anything outside ASCII as \uXXXX. */
-const hsqlString = (value) => `'${String(value).replace(/\0/g, '').replace(/'/g, "''").replace(/[^\x20-\x7e]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)}'`;
-const hsqlName = (name) => `"${String(name).replace(/"/g, '""').replace(/[^\x20-\x7e]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)}"`;
+const hsqlString = (value) => `'${String(value).replace(/\0/g, '').replace(/'/g, "''").replace(/[^\x20-\x7e]|\\/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)}'`;
+// Views: written into the script only when HSQLDB reads them as SQLite does, as a broken view stops Base opening the file.
 
-/** A SQLite declared type as HSQLDB's: sizes kept where they were given, text without one unbounded. */
-export function hsqlTypeOf(declared, values = []) {
+const VIEW_WORDS = new Set(['SELECT', 'DISTINCT', 'ALL', 'FROM', 'WHERE', 'AND', 'OR', 'NOT', 'AS', 'INNER', 'LEFT', 'RIGHT', 'OUTER', 'CROSS', 'JOIN', 'ON',
+  'GROUP', 'BY', 'HAVING', 'ORDER', 'ASC', 'DESC', 'IS', 'NULL', 'LIKE', 'BETWEEN', 'IN', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX']);
+const VIEW_TOKEN = /\s+|'(?:[^'\r\n\t]|'')*'|"(?:[^"]|"")+"|\d+(?:\.\d+)?|[A-Za-z_][A-Za-z_0-9]*|<>|<=|>=|\|\||[=<>,.()*+\-/]/y;
+
+/**
+ * Whether a view's SELECT means the same in HSQLDB: plain SQL words only, every name quoted and one of the file's tables, columns or the query's own aliases.
+ * @param {Set<string>} names the tables and columns written to the file
+ */
+export function hsqlPortable(sql, names) {
+  const text = String(sql ?? '').trim();
+  if (!/^SELECT\b/i.test(text) || text.length > 100_000) return false;
+  const tokens = [];
+  VIEW_TOKEN.lastIndex = 0;
+  while (VIEW_TOKEN.lastIndex < text.length) {
+    const at = VIEW_TOKEN.lastIndex;
+    const m = VIEW_TOKEN.exec(text);
+    if (!m || m.index !== at) return false;
+    if (!/^\s/.test(m[0])) tokens.push(m[0]);
+  }
+  const unquote = (t) => t.slice(1, -1).replace(/""/g, '"');
+  const own = new Set();
+  tokens.forEach((t, i) => {
+    // An alias follows AS, or follows a table's name straight away.
+    if (t.startsWith('"') && (tokens[i - 1]?.toUpperCase() === 'AS' || tokens[i - 1]?.startsWith('"'))) own.add(unquote(t));
+  });
+  return tokens.every((t) => {
+    if (t.startsWith('"')) return names.has(unquote(t)) || own.has(unquote(t));
+    if (/^[A-Za-z_]/.test(t)) return VIEW_WORDS.has(t.toUpperCase());
+    return true;
+  });
+}
+
+/** A view's SELECT on one line of the script, everything outside ASCII escaped as HSQLDB writes it. */
+const hsqlLine = (sql) => String(sql).trim().replace(/[\r\n\t]+/g, ' ')
+  .replace(/[^\x20-\x7e]|\\/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
+const hsqlName = (name) => `"${String(name).replace(/"/g, '""').replace(/[^\x20-\x7e]|\\/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)}"`;
+
+const DAY_TEXT = /^\d{4}-\d{2}-\d{2}$/;
+const MOMENT_TEXT = /^\d{4}-\d{2}-\d{2}[ T]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,9})?)?$/;
+const CLOCK_TEXT = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
+
+/** Whether a text starts with a day of the calendar: Java moves 31 February to March. */
+function realDay(text) {
+  const [y, m, d] = text.slice(0, 10).split('-').map(Number);
+  const day = new Date(Date.UTC(2000, 0, 1));
+  day.setUTCFullYear(y, m - 1, d);
+  return day.getUTCMonth() === m - 1 && day.getUTCDate() === d;
+}
+
+const isNumber = (v) => (typeof v === 'number' ? Number.isFinite(v) : typeof v === 'boolean' || typeof v === 'bigint' || (typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v)));
+const isWhole = (v) => (typeof v === 'number' ? Number.isInteger(v) : typeof v !== 'string' || /^-?\d+$/.test(v));
+
+/** The type a column goes out as: the one wanted when it holds every value, or the narrowest one that does. SQLite lets a column hold anything, and HSQLDB opens nothing with a value out of place. */
+function holding(type, values) {
+  const filled = values.filter((v) => v !== null && v !== undefined && v !== '');
+  const every = (test) => filled.every(test);
+  if (!filled.length || /BINARY/.test(type)) return type;
+  if (filled.some((v) => v instanceof Uint8Array)) return 'LONGVARBINARY';
+  if (/^(SMALLINT|INTEGER|BIGINT)$/.test(type)) {
+    if (!every(isNumber)) return 'LONGVARCHAR';
+    if (!every(isWhole)) return holding('DOUBLE', values);
+    const fits = (limit) => every((v) => Number(v) <= limit && Number(v) >= -limit - 1);
+    return type === 'SMALLINT' && fits(32767) ? type : type !== 'BIGINT' && fits(2147483647) ? 'INTEGER' : fits(9223372036854775807) ? 'BIGINT' : holding('DOUBLE', values);
+  }
+  if (/^(NUMERIC|DECIMAL)/.test(type)) {
+    const [, digits, places] = /\((\d+)(?:,(\d+))?\)/.exec(type).map((v) => Number(v ?? 0));
+    const kept = (v) => (typeof v === 'string' ? (/\.(\d+)$/.exec(v)?.[1].length ?? 0) <= places : Number(Number(v).toFixed(Math.min(places, 100))) === Number(v));
+    return every((v) => isNumber(v) && Math.abs(Number(v)) < 10 ** (digits - places) && kept(v)) ? type : holding('DOUBLE', values);
+  }
+  // Digits a double would round are kept as text.
+  if (type === 'DOUBLE') return every((v) => isNumber(v) && (typeof v !== 'string' || v.replace(/\D/g, '').length <= 15)) ? type : 'LONGVARCHAR';
+  if (type === 'BOOLEAN') return every((v) => ['0', '1', 'true', 'false'].includes(String(v))) ? type : holding('INTEGER', values);
+  if (type === 'DATE' && every((v) => DAY_TEXT.test(v) && realDay(v))) return type;
+  if (type === 'DATE' || type === 'TIMESTAMP') return every((v) => (DAY_TEXT.test(v) || MOMENT_TEXT.test(v)) && realDay(v)) ? 'TIMESTAMP' : 'LONGVARCHAR';
+  if (type === 'TIME') return every((v) => CLOCK_TEXT.test(v)) ? type : 'LONGVARCHAR';
+  const size = Number(/^(?:VAR)?CHAR\((\d+)\)$/.exec(type)?.[1] ?? Infinity);
+  return every((v) => String(v).length <= size && (!type.startsWith('CHAR') || !/ $/.test(v))) ? type : 'LONGVARCHAR';
+}
+
+/** A SQLite declared type as HSQLDB's, wide enough for the values the column holds. */
+export const hsqlTypeOf = (declared, values = []) => holding(declaredType(declared, values), values);
+
+/** A declared type alone: sizes kept where they were given, text without one unbounded. */
+function declaredType(declared, values) {
   const text = String(declared ?? '').toUpperCase().trim();
   const size = /\(([\d\s,]+)\)/.exec(text)?.[1]?.replace(/\s/g, '') ?? null;
-  if (/^(NUMERIC|DECIMAL)/.test(text)) return size ? `${text.startsWith('DEC') ? 'DECIMAL' : 'NUMERIC'}(${size})` : 'NUMERIC(38,10)';
+  if (/^(NUMERIC|DECIMAL)/.test(text)) return size ? `${text.startsWith('DEC') ? 'DECIMAL' : 'NUMERIC'}(${size.includes(',') ? size : `${size},0`})` : 'NUMERIC(38,10)';
   if (/^(BIGINT)/.test(text)) return 'BIGINT';
   if (/^(SMALLINT|TINYINT)/.test(text)) return 'SMALLINT';
-  if (/INT/.test(text)) return values.some((v) => typeof v === 'number' && Math.abs(v) > 2147483647) ? 'BIGINT' : 'INTEGER';
+  if (/INT/.test(text)) return 'INTEGER';
   if (/^BOOL/.test(text)) return 'BOOLEAN';
   if (/^TIMESTAMP|^DATETIME/.test(text)) return 'TIMESTAMP';
   if (/^DATE/.test(text)) return 'DATE';
@@ -836,8 +963,9 @@ export function hsqlTypeOf(declared, values = []) {
 
 function hsqlValue(value, type) {
   if (value === null || value === undefined || value === '') return value === '' && /CHAR/.test(type) ? "''" : 'NULL';
-  if (type === 'BOOLEAN') return value === true || Number(value) ? 'TRUE' : 'FALSE';
-  if (/BINARY/.test(type)) return value instanceof Uint8Array ? `'${[...value].map((b) => b.toString(16).padStart(2, '0')).join('')}'` : hsqlString(String(value));
+  if (type === 'BOOLEAN') return value === true || String(value) === 'true' || Number(value) ? 'TRUE' : 'FALSE';
+  // A text among files goes as its own bytes: the script writes this column in hex.
+  if (/BINARY/.test(type)) return `'${[...(value instanceof Uint8Array ? value : new TextEncoder().encode(String(value)))].map((b) => b.toString(16).padStart(2, '0')).join('')}'`;
   if (/INT|NUMERIC|DECIMAL|DOUBLE/.test(type)) {
     const n = typeof value === 'number' ? value : Number(value);
     // A decimal goes in with as many places as its column keeps, or HSQLDB keeps the places it was given.
@@ -845,39 +973,100 @@ function hsqlValue(value, type) {
     if (places !== undefined && Number.isFinite(n) && Math.abs(n) < 1e15) return n.toFixed(Number(places));
     if (typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value.trim())) return value.trim();
     if (!Number.isFinite(n)) return 'NULL';
+    // 1e+21 as Java writes it, 1.0E21.
+    const [digits, power] = String(n).split('e');
+    if (power !== undefined) return `${digits.includes('.') ? digits : `${digits}.0`}E${Number(power)}`;
     return type === 'DOUBLE' && Number.isInteger(n) ? `${n}.0E0` : String(n);
   }
   if (type === 'DATE') return hsqlString(String(value).slice(0, 10));
-  if (type === 'TIME') return hsqlString(String(value).slice(0, 8));
+  if (type === 'TIME') return hsqlString(String(value).length === 5 ? `${value}:00` : value);
   if (type === 'TIMESTAMP') {
     const text = String(value).replace('T', ' ');
-    return hsqlString(/\.\d+$/.test(text) ? text : `${text.length === 10 ? `${text} 00:00:00` : text}.0`);
+    const whole = text.length === 10 ? `${text} 00:00:00` : text.length === 16 ? `${text}:00` : text;
+    return hsqlString(/\.\d+$/.test(whole) ? whole : `${whole}.0`);
   }
   return hsqlString(value);
 }
 
+const WIDTH = ['SMALLINT', 'INTEGER', 'BIGINT', 'DOUBLE', 'LONGVARCHAR'];
+const wider = (a, b) => (a === b ? a : WIDTH.includes(a) && WIDTH.includes(b) ? WIDTH[Math.max(WIDTH.indexOf(a), WIDTH.indexOf(b))] : 'LONGVARCHAR');
+
+/** A foreign key by the places of its columns, those it leaves unsaid being the target's key; null when the table it points at is not in the file. SQLite reads names in any case, HSQLDB as they are written. */
+function keyInto(tables, table, key) {
+  const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+  const target = tables.find((t) => same(t.name, key.table));
+  if (!target) return null;
+  const from = key.columns.map((name) => table.columns.findIndex((c) => same(c.name, name)));
+  const to = (key.toColumns.length ? key.toColumns : target.primaryKey).map((name) => target.columns.findIndex((c) => same(c.name, name)));
+  return from.length && from.length === to.length && ![...from, ...to].includes(-1) ? { ...key, target, from, to } : null;
+}
+
+/** A default that is a plain number or text; null for one worked out by SQLite, or none. */
+function plainDefault(column) {
+  const text = String(column.default ?? '').trim();
+  return /^-?\d+(\.\d+)?$/.test(text) ? text : /^'(?:[^']|'')*'$/.test(text) ? text.slice(1, -1).replace(/''/g, "'") : null;
+}
+
+/** What of these tables stays out of a .odb, in words: SQLite's triggers, checks and worked out defaults are not HSQLDB's. */
+export function leftOut(tables, triggers = 0) {
+  const outside = (sql) => String(sql ?? '').replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|--[^\n]*|\/\*[\s\S]*?\*\//g, ' ');
+  const checks = tables.filter((t) => /\bCHECK\s*\(/i.test(outside(t.sql))).length;
+  const defaults = tables.flatMap((t) => t.columns).filter((c) => !/^(NULL)?$/i.test(String(c.default ?? '').trim()) && plainDefault(c) === null).length;
+  const parts = [
+    triggers && `${triggers} trigger(s)`,
+    checks && `the checks of ${checks} table(s)`,
+    defaults && `${defaults} default(s) worked out by SQLite`,
+  ].filter(Boolean);
+  if (parts.length === 0) return '';
+  return `Only in GRT: ${parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]}.`;
+}
+
+/** A column's default when it is a plain value, from SQLite's own text of it. */
+function defaultOf(column, type) {
+  const value = plainDefault(column);
+  return value === null || /BINARY/.test(type) || holding(type, [value]) !== type ? '' : ` DEFAULT ${hsqlValue(value, type)}`;
+}
+
 /**
  * The parts of a .odb: an HSQLDB database whose tables are MEMORY tables, its queries, forms and reports.
- * @param {{tables: {name: string, columns: {name: string, declared: string, notNull?: boolean, autoIncrement?: boolean}[], primaryKey: string[], foreignKeys: object[], indexes: object[], rows: any[][]}[], queries: {name: string, sql: string}[]}} database
- * @param {{forms?: {name: string, href: string, mimetype: string, files: [string, string|Uint8Array][]}[], reports?: object[]}} extra
+ * @param {{tables: {name: string, columns: {name: string, declared: string, notNull?: boolean, autoIncrement?: boolean}[], primaryKey: string[], foreignKeys: object[], indexes: object[], rows: any[][]}[], queries: {name: string, sql: string}[], views?: {name: string, sql: string}[]}} database views whose SQL `hsqlPortable` passed
+ * @param {{forms?: {name: string, href: string, mimetype: string, files: [string, string|Uint8Array][]}[], reports?: object[], folders?: {forms: string[], reports: string[]}, dataSource?: {attributes: object, filter: string[], settings: object[]}}} extra names with a folder's path before them go into that folder
  */
-export function writeOdb(database, { forms = [], reports = [] } = {}) {
+export function writeOdb(database, { forms = [], reports = [], folders = { forms: [], reports: [] }, dataSource } = {}) {
   const script = ['SET DATABASE COLLATION "Italian"', 'CREATE SCHEMA PUBLIC AUTHORIZATION DBA'];
   const later = [];
   const inserts = [];
   const restarts = [];
+  const typesOf = new Map(database.tables.map((t) => [t, t.columns.map((c, i) => hsqlTypeOf(c.declared, t.rows.map((r) => r[i])))]));
+  const keysOf = new Map(database.tables.map((t) => [t, t.foreignKeys.map((key) => keyInto(database.tables, t, key)).filter(Boolean)]));
+  // Both ends of a key must be of one type, so the narrower takes the wider.
+  for (let again = true; again;) {
+    again = false;
+    for (const [table, keys] of keysOf) {
+      for (const key of keys) {
+        key.from.forEach((at, i) => {
+          const [a, b] = [typesOf.get(table), typesOf.get(key.target)];
+          const wide = wider(a[at], b[key.to[i]]);
+          if (a[at] === wide && b[key.to[i]] === wide) return;
+          a[at] = wide;
+          b[key.to[i]] = wide;
+          again = true;
+        });
+      }
+    }
+  }
   for (const table of database.tables) {
-    const types = table.columns.map((c, i) => hsqlTypeOf(c.declared, table.rows.map((r) => r[i])));
+    const types = typesOf.get(table);
     const single = table.primaryKey.length === 1 ? table.primaryKey[0] : null;
     const defs = table.columns.map((c, i) => {
       const identity = c.autoIncrement && c.name === single && /INT/.test(types[i]);
-      return `${hsqlName(c.name)} ${types[i]}${identity ? ' GENERATED BY DEFAULT AS IDENTITY(START WITH 0)' : ''}${c.notNull || c.name === single ? ' NOT NULL' : ''}${c.name === single ? ' PRIMARY KEY' : ''}`;
+      return `${hsqlName(c.name)} ${types[i]}${identity ? ' GENERATED BY DEFAULT AS IDENTITY(START WITH 0)' : defaultOf(c, types[i])}${c.notNull || c.name === single ? ' NOT NULL' : ''}${c.name === single ? ' PRIMARY KEY' : ''}`;
     });
     if (table.primaryKey.length > 1) defs.push(`PRIMARY KEY(${table.primaryKey.map(hsqlName).join(',')})`);
     script.push(`CREATE MEMORY TABLE ${hsqlName(table.name)}(${defs.join(',')})`);
-    table.foreignKeys.forEach((key, i) => {
-      const onDelete = /^(CASCADE|SET NULL|SET DEFAULT)$/i.test(key.onDelete ?? '') ? ` ON DELETE ${key.onDelete.toUpperCase()}` : '';
-      later.push(`ALTER TABLE ${hsqlName(table.name)} ADD CONSTRAINT ${hsqlName(key.name || `FK_${table.name}_${i + 1}`)} FOREIGN KEY(${key.columns.map(hsqlName).join(',')}) REFERENCES ${hsqlName(key.table)}(${key.toColumns.map(hsqlName).join(',')})${onDelete}`);
+    keysOf.get(table).forEach((key, i) => {
+      const action = (what, value) => (/^(CASCADE|SET NULL|SET DEFAULT)$/i.test(value ?? '') ? ` ON ${what} ${value.toUpperCase()}` : '');
+      later.push(`ALTER TABLE ${hsqlName(table.name)} ADD CONSTRAINT ${hsqlName(key.name || `FK_${table.name}_${i + 1}`)} FOREIGN KEY(${key.from.map((at) => hsqlName(table.columns[at].name)).join(',')}) REFERENCES ${hsqlName(key.target.name)}(${key.to.map((at) => hsqlName(key.target.columns[at].name)).join(',')})${action('DELETE', key.onDelete)}${action('UPDATE', key.onUpdate)}`);
     });
     table.indexes.forEach((index, i) => {
       later.push(`CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${hsqlName(`${table.name}_${index.name || i + 1}`.slice(0, 120))} ON ${hsqlName(table.name)}(${index.columns.map(hsqlName).join(',')})`);
@@ -885,19 +1074,20 @@ export function writeOdb(database, { forms = [], reports = [] } = {}) {
     for (const row of table.rows) inserts.push(`INSERT INTO ${hsqlName(table.name)} VALUES(${row.map((v, i) => hsqlValue(v, types[i])).join(',')})`);
     const counter = table.columns.findIndex((c) => c.autoIncrement && c.name === single);
     if (counter !== -1) {
-      const next = Math.max(0, greatest(table.rows.map((r) => Number(r[counter]) + 1).filter(Number.isFinite)));
+      const next = table.rows.map((r) => r[counter]).filter((v) => v !== null && v !== '' && isNumber(v) && isWhole(v)).reduce((top, v) => (BigInt(v) >= top ? BigInt(v) + 1n : top), 0n);
       restarts.push(`ALTER TABLE ${hsqlName(table.name)} ALTER COLUMN ${hsqlName(table.columns[counter].name)} RESTART WITH ${next}`);
     }
   }
-  for (const line of [...later, ...restarts, 'CREATE USER SA PASSWORD ""', 'GRANT DBA TO SA', 'SET WRITE_DELAY 2', 'SET SCHEMA PUBLIC', ...inserts]) script.push(line);
+  const views = (database.views ?? []).map((v) => `CREATE VIEW ${hsqlName(v.name)} AS ${hsqlLine(v.sql)}`);
+  for (const line of [...later, ...views, ...restarts, 'CREATE USER SA PASSWORD ""', 'GRANT DBA TO SA', 'SET WRITE_DELAY 2', 'SET SCHEMA PUBLIC', ...inserts]) script.push(line);
   const properties = [
     '#HSQL Database Engine 1.8.0.10', 'hsqldb.cache_version=1.7.0', 'hsqldb.compatible_version=1.8.0', 'hsqldb.default_table_type=cached',
     'hsqldb.original_version=1.8.0', 'hsqldb.script_format=0', 'modified=no', 'readonly=false', 'sql.enforce_strict_size=true', 'version=1.8.0', '',
   ].join('\n');
   const queries = database.queries.map((q) => `<db:query db:name="${escapeAttr(q.name)}" db:command="${escapeAttr(q.sql)}"/>`).join('');
-  const component = (list) => list.map((c) => `<db:component db:name="${escapeAttr(c.name)}" xlink:href="${escapeAttr(c.href)}" db:as-template="false"/>`).join('');
+  const component = (list, paths = []) => componentTree(list, paths);
   const content = `<?xml version="1.0" encoding="UTF-8"?>
-<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:db="${NS_DB}" xmlns:xlink="${NS_XLINK}" office:version="1.3"><office:body><office:database><db:data-source><db:connection-data><db:connection-resource xlink:href="sdbc:embedded:hsqldb" xlink:type="simple"/><db:login db:is-password-required="false"/></db:connection-data><db:driver-settings db:system-driver-settings="" db:base-dn="" db:parameter-name-substitution="false"/><db:application-connection-settings db:is-table-name-length-limited="false" db:append-table-alias-name="false" db:max-row-count="100"><db:table-filter><db:table-include-filter><db:table-filter-pattern>%</db:table-filter-pattern></db:table-include-filter></db:table-filter></db:application-connection-settings></db:data-source>${forms.length ? `<db:forms>${component(forms)}</db:forms>` : ''}${reports.length ? `<db:reports>${component(reports)}</db:reports>` : ''}${queries ? `<db:queries>${queries}</db:queries>` : ''}</office:database></office:body></office:document-content>`;
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:db="${NS_DB}" xmlns:xlink="${NS_XLINK}" office:version="1.3"><office:body><office:database><db:data-source><db:connection-data><db:connection-resource xlink:href="sdbc:embedded:hsqldb" xlink:type="simple"/><db:login db:is-password-required="false"/></db:connection-data><db:driver-settings db:system-driver-settings="" db:base-dn="" db:parameter-name-substitution="false"/>${writeDataSource(dataSource)}</db:data-source>${forms.length || folders.forms?.length ? `<db:forms>${component(forms, folders.forms)}</db:forms>` : ''}${reports.length || folders.reports?.length ? `<db:reports>${component(reports, folders.reports)}</db:reports>` : ''}${queries ? `<db:queries>${queries}</db:queries>` : ''}</office:database></office:body></office:document-content>`;
   const files = [
     { name: 'content.xml', data: content, mediaType: 'text/xml' },
     { name: 'database/script', data: `${script.join('\n')}\n`, mediaType: '' },
@@ -908,6 +1098,26 @@ export function writeOdb(database, { forms = [], reports = [] } = {}) {
     files.push(...c.files.map(([name, data]) => ({ name: `${c.href}/${name}`, data, mediaType: name.endsWith('.xml') ? 'text/xml' : '' })));
   }
   return odfPackage(ODB_MIMETYPE, files);
+}
+
+/** Forms or reports in their folders, as Base nests them: folders first at each level, then the documents. */
+function componentTree(list, paths = []) {
+  const root = { folders: new Map(), items: [] };
+  const at = (parts) => parts.reduce((node, part) => {
+    if (!node.folders.has(part)) node.folders.set(part, { folders: new Map(), items: [] });
+    return node.folders.get(part);
+  }, root);
+  for (const path of paths) at(String(path).split('/').filter(Boolean));
+  for (const c of list) {
+    const parts = c.name.split('/');
+    const leaf = parts.pop();
+    at(parts.filter(Boolean)).items.push({ ...c, leaf });
+  }
+  const write = (node) => [
+    ...[...node.folders].map(([name, child]) => `<db:component-collection db:name="${escapeAttr(name)}">${write(child)}</db:component-collection>`),
+    ...node.items.map((c) => `<db:component db:name="${escapeAttr(c.leaf)}" xlink:href="${escapeAttr(c.href)}" db:as-template="false"/>`),
+  ].join('');
+  return write(root);
 }
 
 // Forms and reports: documents inside the package, read for what they show.

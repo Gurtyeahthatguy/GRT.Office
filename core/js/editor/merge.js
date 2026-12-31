@@ -3,14 +3,29 @@
 import { normaliseRuns, itemsOf } from './model.js';
 import { shownValue } from '../sources.js';
 
+/** Every list of runs a document holds, changed in place: paragraphs, items, cells, captions, notes and tables inside cells. */
+function eachRuns(json, change) {
+  const deep = (runs) => change(runs ?? []).map((run) => {
+    const { object } = run;
+    if (object?.type === 'note') return { ...run, object: { ...object, runs: deep(object.runs) } };
+    if (object?.type === 'table') return { ...run, object: { ...object, rows: object.rows.map((row) => ({ ...row, cells: row.cells.map((cell) => ({ ...cell, runs: deep(cell.runs) })) })) } };
+    return run;
+  });
+  for (const block of json.blocks ?? []) {
+    if (Array.isArray(block.runs)) block.runs = deep(block.runs);
+    if (Array.isArray(block.caption)) block.caption = deep(block.caption);
+    for (const item of itemsOf(block) ?? []) item.runs = deep(item.runs);
+  }
+  return json;
+}
+
 /** The names of the merge fields a document uses. */
 export function mergeFields(json) {
   const names = new Set();
-  const visit = (runs) => { for (const run of runs ?? []) if (run.object?.type === 'merge') names.add(run.object.name); };
-  for (const block of json.blocks ?? []) {
-    visit(block.runs);
-    for (const item of itemsOf(block) ?? []) visit(item.runs);
-  }
+  eachRuns(structuredClone(json), (runs) => {
+    for (const run of runs) if (run.object?.type === 'merge') names.add(run.object.name);
+    return runs;
+  });
   return [...names];
 }
 
@@ -26,10 +41,5 @@ export function mergeRecord(json, columns, row) {
     const index = at.get(object.name.trim().toLowerCase());
     return { ...look, text: index === undefined ? '' : shownValue(row[index]) };
   }));
-  const copy = structuredClone(json);
-  for (const block of copy.blocks ?? []) {
-    if (Array.isArray(block.runs)) block.runs = fill(block.runs);
-    for (const item of itemsOf(block) ?? []) item.runs = fill(item.runs);
-  }
-  return copy;
+  return eachRuns(structuredClone(json), fill);
 }

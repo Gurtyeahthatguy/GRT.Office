@@ -1,6 +1,6 @@
 /** Certificates and CMS signatures checked with the webview's own cryptography: who signed, whether the signature holds, and the chain behind it. */
 
-import { parseDer, content, oid, text, time, sameBytes, toHex } from './asn1.js';
+import { parseDer, content, octets, oid, text, time, sameBytes, toHex } from './asn1.js';
 
 const subtle = globalThis.crypto?.subtle;
 const HASHES = {
@@ -33,6 +33,23 @@ function nameOf(node) {
   return { text: parts.map(([k, v]) => `${k}=${v}`).join(', '), common: parts.find(([k]) => k === 'CN')?.[1] ?? parts.find(([k]) => k === 'O')?.[1] ?? parts.map(([, v]) => v).join(' '), email: parts.find(([k]) => k === 'E')?.[1] ?? null };
 }
 
+/** The value of one of a certificate's extensions, unpacked, or null. */
+function extension(tbs, id) {
+  const list = tbs.children.find((c) => c.cls === 2 && c.tag === 3)?.children?.[0]?.children ?? [];
+  const found = list.find((e) => oid(e.children[0]) === id);
+  return found ? parseDer(octets(found.children[found.children.length - 1])) : null;
+}
+
+/** Whether a certificate may vouch for others: an authority by its basic constraints, whose key may sign certificates. */
+function authorityOf(tbs) {
+  const basic = extension(tbs, '2.5.29.19');
+  const usage = extension(tbs, '2.5.29.15');
+  const flag = basic?.children?.find((c) => c.cls === 0 && c.tag === 1);
+  const path = basic?.children?.find((c) => c.cls === 0 && c.tag === 2);
+  const signs = !usage || (content(usage)[1] & 0x04) !== 0;
+  return { stated: basic !== null, ca: Boolean(flag && content(flag)[0]) && signs, pathLength: path ? Number(`0x${toHex(content(path)) || '0'}`) : Infinity };
+}
+
 /** A certificate's parts that matter here. */
 export function parseCertificate(der) {
   const root = parseDer(der);
@@ -45,7 +62,10 @@ export function parseCertificate(der) {
   const subject = tbs.children[i + 4];
   const spki = tbs.children[i + 5];
   const keyAlgorithm = spki.children[0];
+  const identifier = extension(tbs, '2.5.29.14');
   return {
+    version: tbs.children[0].cls === 2 ? content(tbs.children[0].children[0])[0] + 1 : 1,
+    authority: authorityOf(tbs), keyIdentifier: identifier ? octets(identifier) : null,
     der, tbs: tbs.bytes, serial,
     signatureAlgorithm: oid(algorithm.children[0]), signatureParams: algorithm.children[1] ?? null,
     signature: content(signature).subarray(1),
@@ -127,10 +147,15 @@ export async function checkChain(cert, pool, trusted = [], at = new Date()) {
       problems.push(`the certificate of ${current.subject.common} was not valid at the time`);
     }
     if (anchors.some((a) => sameBytes(a.der, current.der))) { isTrusted = true; break; }
-    const issuer = [...pool, ...anchors].find((c) => c !== current && sameBytes(c.subjectBytes, current.issuerBytes));
-    if (!issuer) break;
-    const [, named] = SIGNATURES[current.signatureAlgorithm] ?? [];
-    const link = await verifySignature(issuer, current.signatureAlgorithm, current.signatureParams, named, current.tbs, current.signature);
+    const named = [...anchors, ...pool].filter((c) => c !== current && sameBytes(c.subjectBytes, current.issuerBytes));
+    // Only an authority vouches for others; one of the first version, which cannot say it is, only when the person trusts it.
+    const issuer = named.find((c) => (c.authority.ca && chain.length - 1 <= c.authority.pathLength) || (c.version === 1 && anchors.includes(c)));
+    if (!issuer) {
+      if (named.length) problems.push(`the certificate of ${current.subject.common} was issued by ${named[0].subject.common}, which is not an authority`);
+      break;
+    }
+    const [, issuedWith] = SIGNATURES[current.signatureAlgorithm] ?? [];
+    const link = await verifySignature(issuer, current.signatureAlgorithm, current.signatureParams, issuedWith, current.tbs, current.signature);
     if (!link.ok) { problems.push(`the certificate of ${current.subject.common} is not signed by ${issuer.subject.common}`); break; }
     if (anchors.some((a) => sameBytes(a.der, issuer.der))) { chain.push(issuer); isTrusted = true; break; }
     if (sameBytes(issuer.der, current.der)) break;
@@ -145,8 +170,9 @@ export async function checkChain(cert, pool, trusted = [], at = new Date()) {
  * @param {Uint8Array} der the SignedData's ContentInfo
  * @param {Uint8Array} signedBytes what the signature is over, when detached
  * @param {Uint8Array[]} trusted the trusted authorities
+ * @param {?Uint8Array} [expected] what the content carried inside must be, when the signature is over that
  */
-export async function verifyCms(der, signedBytes, trusted = []) {
+export async function verifyCms(der, signedBytes, trusted = [], expected = null) {
   const info = parseDer(der);
   if (oid(info.children[0]) !== '1.2.840.113549.1.7.2') throw new Error('Not a signature GRT reads');
   const signed = info.children[1].children[0];
@@ -166,7 +192,8 @@ export async function verifyCms(der, signedBytes, trusted = []) {
   if (fields[index]?.cls === 2 && fields[index].tag === 1) index += 1;
   const signerInfos = fields[index]?.children ?? [];
   const embedded = encapsulated.children?.[1]?.children?.[0];
-  const data = signedBytes ?? (embedded ? content(embedded) : new Uint8Array(0));
+  const data = signedBytes ?? (embedded ? octets(embedded) : new Uint8Array(0));
+  const matches = expected === null || sameBytes(data, expected);
   const results = [];
   for (const si of signerInfos) {
     const parts = si.children;
@@ -178,7 +205,7 @@ export async function verifyCms(der, signedBytes, trusted = []) {
       const serial = toHex(content(sid.children[1]));
       signer = certificates.find((c) => c.serial === serial && sameBytes(c.issuerBytes, sid.children[0].bytes)) ?? certificates.find((c) => c.serial === serial);
     } else {
-      signer = certificates[0] ?? null;
+      signer = certificates.find((c) => c.keyIdentifier && sameBytes(c.keyIdentifier, content(sid))) ?? (certificates.length === 1 ? certificates[0] : null);
     }
     const hash = HASHES[oid(parts[k].children[0])] ?? 'SHA-256';
     k += 1;
@@ -202,9 +229,9 @@ export async function verifyCms(der, signedBytes, trusted = []) {
     if (!signer) { results.push({ signer: null, intact: false, problems: ['the signer\'s certificate is not in the file'] }); continue; }
     const computed = await digest(hash, data);
     let toVerify = data;
-    let digestOk = true;
+    let digestOk = matches;
     if (attributes) {
-      digestOk = messageDigest !== null && sameBytes(messageDigest, computed);
+      digestOk = matches && messageDigest !== null && sameBytes(messageDigest, computed);
       // The signed attributes are signed as a SET, not with the tag they are stored under.
       toVerify = new Uint8Array(attributes.bytes);
       toVerify[0] = 0x31;

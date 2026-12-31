@@ -1,5 +1,6 @@
 /** Wiring. */
 
+import { scenarioChoice } from './scenario-dialog.js';
 import { inspect } from './core/inspector.js';
 import { gridFindings, cleanGridCopy } from './inspect.js';
 import { autoRedactCells, redactedDocument } from './redact.js';
@@ -7,30 +8,45 @@ import { SENSITIVE_KINDS } from './core/sensitive.js';
 import { searchPattern } from './core/find.js';
 import { GridModel } from './model.js';
 import { SheetController } from './controller.js';
+import { shownText } from './data.js';
 import { GridView } from './grid.js';
 import { showPanel, showChoice, readFields, escapeHtml, isDialogOpen } from './core/panel.js';
 import { contextItems, barBox } from './core/toolbar.js';
 import { icon } from './core/icons.js';
 import { galleryHtml, galleryChoice } from './core/draw/gallery.js';
-import { noteSignatures, packageSignatures, showSignatures } from './core/signatures/ui.js';
-import { readPackage, writePackage } from './core/package.js';
+import { noteSignatures, packageSignatures, showSignatures, trustedOf } from './core/signatures/ui.js';
+import { signExistingPdf } from './core/signatures/sign-ui.js';
+import { readPackage, writePackage, unzipBytes, zipEntries } from './core/package.js';
+import { versionsDialog } from './core/versions.js';
+import { euroConverterDialog, documentConverterDialog } from './wizards.js';
 import { withPassword, passwordFields, wirePasswordFields, passwordFrom, canProtect, PROTECTION } from './core/protection.js';
 import { readOds, writeOds } from './core/formats/ods.js';
 import { readXlsx, writeXlsx } from './core/formats/xlsx.js';
 import { readXls, writeXls } from './core/formats/xls.js';
 import { readSpreadsheet2003, writeSpreadsheet2003 } from './core/formats/spreadsheet-2003.js';
+import { readDif, writeDif } from './core/formats/dif.js';
+import { readSylk, writeSylk } from './core/formats/sylk.js';
+import { readDbase, writeDbase } from './core/formats/dbase.js';
+import { readGnumeric } from './core/formats/gnumeric.js';
+import { readJsonDocument, readXmlDocument, readAdoRowset, xmlKind } from './core/formats/data-documents.js';
+import { readParquet } from './core/formats/parquet.js';
+import { readXlsb } from './core/formats/xlsb.js';
+import { readNumbers } from './core/formats/numbers.js';
+import { readOldSheet, OLD_SHEET_EXTENSIONS } from './core/formats/old-sheets.js';
+import { rasterizeSvg, decodePixels, encodePixels } from './core/draw/image-filters.js';
+import { encodeWebp } from './core/draw/webp.js';
 import { openPalette, isPaletteOpen } from './core/palette.js';
 import { THEMES, applyTheme, isTheme } from './core/theme.js';
 import { Keeper, MODES, isMode } from './core/keeper.js';
 import { a1, cycleReference } from './references.js';
-import { formatValue } from './format.js';
+import { formatValue, parseInput, currencyFormat } from './format.js';
 import { printPreview, pageControls, isPrintPreviewOpen } from './core/print.js';
-import { renderToPdf, mergePdfPages } from './core/pdf.js';
 import {
-  planPages, pageElements, pdfPages, parseArea, formatArea, parseRows, formatRows, printedArea,
+  planPages, pageElements, pdfPages, parseArea, formatArea, parseRows, formatRows, printedArea, areaSvg,
 } from './printing.js';
 import * as io from './io.js';
-import { isTemplate, baseFormat, asTemplate } from './core/formats/templates.js';
+import { dataProviderDialog, refreshRange, xmlSourceDialog } from './provider-dialogs.js';
+import { isTemplate, baseFormat, asTemplate, asMacroEnabled } from './core/formats/templates.js';
 import { createMenubar, paletteEntries, showContextMenu } from './core/menubar.js';
 import * as sheets from './sheets.js';
 import { templateManager } from './core/template-manager.js';
@@ -40,7 +56,9 @@ import { applyShortcuts, customizeDialog } from './core/customize.js';
 import { wireToolbars } from './core/toolbar.js';
 import { livePreview } from './core/live-preview.js';
 import { applyLook } from './grid.js';
-import { NAMES as LANGUAGE_NAMES } from './core/language.js';
+import { NAMES as LANGUAGE_NAMES, askLanguage } from './core/language.js';
+import { autocorrectSettings, autocorrectOptions } from './core/autocorrect-ui.js';
+import { DEFAULT_OPTIONS, correctText } from './core/autocorrect.js';
 import { createSpellChecker } from './core/spelling.js';
 import { spellingOverItems } from './core/spelling-items.js';
 import { gridMenus } from './menus.js';
@@ -49,10 +67,22 @@ import { chartSvg } from './core/charts.js';
 import { chartSpec, chartFromArea } from './charts.js';
 import { createProperties } from './core/properties.js';
 import { aboutDialog, licencesDialog } from './core/about.js';
+import { installHelp, openHelp } from './core/help.js';
+import { GRID_PAGES } from './help-pages.js';
+import { slicerItems, slicerChoice, timelinePeriods, timelineChoice, slicerFields } from './slicers.js';
+import { sheetViewsDialog } from './sheet-view-dialog.js';
+import { gridThesaurus, gridChinese, gridHanja } from './language-tools.js';
+import { Tabs, addWindowMenu } from './core/tabs.js';
 import { FUNCTIONS } from './functions/index.js';
 import { cellText } from './cell-text.js';
 import { showLink } from './core/honest-links.js';
+import { printedControl } from './forms.js';
+import { MEDIA_TYPES } from './core/draw/media.js';
 import { gridDrawing } from './drawing.js';
+
+// The PDF writer, half a megabyte with pdf-lib, is loaded the first time a PDF is made rather than when the window opens.
+const renderToPdf = async (...args) => (await import('./core/pdf.js')).renderToPdf(...args);
+const mergePdfPages = async (...args) => (await import('./core/pdf.js')).mergePdfPages(...args);
 
 const el = (id) => document.getElementById(id);
 
@@ -68,8 +98,10 @@ let signedPackage = null;
 const spellChecker = createSpellChecker();
 
 /** Formats a spreadsheet can be saved back into. */
-const WRITABLE = new Set(['grt', 'ods', 'fods', 'xlsx', 'ots', 'xltx', 'xls', 'xlt', 'xml']);
-const OPENABLE = /\.(grt|ods|fods|xlsx|ots|xltx|xltm|xls|xlt|xlw|xml)$/i;
+const WRITABLE = new Set(['grt', 'ods', 'fods', 'xlsx', 'xlsm', 'ots', 'xltx', 'xls', 'xlt', 'xml', 'dif', 'slk', 'dbf']);
+const OPENABLE = new RegExp(`\\.(grt|ods|fods|xlsx|xlsm|ots|xltx|xltm|xls|xlt|xlw|xml|dif|slk|sylk|dbf|gnumeric|json|parquet|xlsb|numbers|${OLD_SHEET_EXTENSIONS.join('|')})$`, 'i');
+
+const tabs = new Tabs({ pickFile: () => io.pickToOpen(io.FILTERS.spreadsheets, 'Open in a new tab'), currentPath: () => path, toast });
 
 function formatOf(file) {
   return (/\.([^.\\/]+)$/.exec(file ?? '')?.[1] ?? '').toLowerCase() || null;
@@ -80,6 +112,24 @@ function formatOf(file) {
  * read, and whether saving over it anyway was agreed to.
  */
 let file = { format: 'grt', losses: [], confirmed: false, password: null };
+
+/** The file named at launch, its package already being read while the window is set up. */
+let early = null;
+
+function readEarly(target) {
+  if (!target || !OPENABLE.test(target) || !['ods', 'xlsx', 'xlsb'].includes(baseFormat(formatOf(target)))) return null;
+  return { target, read: readPackage(target).then((pkg) => ({ pkg }), (error) => ({ error })) };
+}
+
+/** A spreadsheet's package: the one read at launch when it is that file, without a password, else read now. */
+async function packageOf(target, password) {
+  const ready = early;
+  early = null;
+  if (!ready || ready.target !== target || password !== null) return readPackage(target, { password });
+  const { pkg, error } = await ready.read;
+  if (error) throw error;
+  return pkg;
+}
 
 // Notifications
 
@@ -111,6 +161,9 @@ const keeper = new Keeper({
 
 async function start() {
   runtime = await io.runtimeInfo();
+  // Reading a large file takes about as long as setting up the window, so the two go side by side.
+  early = readEarly(runtime.initialFile);
+  const named = runtime.initialFile && OPENABLE.test(runtime.initialFile) ? io.fileExists(runtime.initialFile).catch(() => false) : Promise.resolve(false);
   settings = normaliseSettings(await io.readSettings());
   applyTheme(settings.theme);
 
@@ -122,12 +175,16 @@ async function start() {
   text.restoreZoom();
   redraw();
 
-  const initial = runtime.initialFile && OPENABLE.test(runtime.initialFile) && await io.fileExists(runtime.initialFile)
+  const initial = runtime.initialFile && OPENABLE.test(runtime.initialFile) && await named
     ? runtime.initialFile : null;
   const recovered = await keeper.start({
     ephemeral: runtime.ephemeral, mode: settings.autosave, initialFile: initial,
   });
   if (initial && !recovered) await open(initial);
+  if (!recovered && /\.(csv|tsv)$/i.test(runtime.initialFile ?? '')) {
+    importCsv(runtime.initialFile).catch((error) => io.notify(`Cannot open that file.\n\n${error}`, 'Open failed'));
+  }
+  early = null;
 }
 
 function normaliseSettings(raw) {
@@ -144,7 +201,51 @@ function normaliseSettings(raw) {
     },
     helplines: raw?.helplines !== false,
     trustedCertificates: Array.isArray(raw?.trustedCertificates) ? raw.trustedCertificates.filter((c) => typeof c === 'string').slice(0, 200) : [],
+    autoSpelling: raw?.autoSpelling === true,
+    // Grid's own default leaves first letters as typed, since cells hold names and codes more than sentences.
+    autocorrect: autocorrectSettings(raw?.autocorrect ?? { options: { ...DEFAULT_OPTIONS, capitalise: false } }),
   };
+}
+
+/** The language spelling uses: the document's when the program has its dictionary, else the program's own. */
+function spellLanguage() {
+  const own = model?.language;
+  if (own === 'zxx') return null;
+  if (own && /^(it|en)\b/.test(own)) return own.includes('-') ? own : { it: 'it-IT', en: 'en-US' }[own];
+  return settings.spellLanguage;
+}
+
+// Tools › Automatic Spell Checking: what the dictionary said about each text drawn, asked for a few at a time.
+const spellingFound = new Map();
+const spellingWanted = new Set();
+let spellingTimer = null;
+const spellingHost = {
+  language: () => spellLanguage(),
+  ranges: (text) => spellingFound.get(`${spellLanguage()}|${text}`),
+  want: (text) => {
+    if (text.length > 4000 || spellingWanted.size > 5000 || !spellLanguage()) return;
+    spellingWanted.add(text);
+    clearTimeout(spellingTimer);
+    spellingTimer = setTimeout(checkSpellingNow, 120);
+  },
+};
+
+async function checkSpellingNow() {
+  const lang = spellLanguage();
+  if (spellingFound.size > 100_000) spellingFound.clear();
+  for (const text of [...spellingWanted].slice(0, 400)) {
+    spellingWanted.delete(text);
+    spellingFound.set(`${lang}|${text}`, await spellChecker.misspelled(text, lang).catch(() => []));
+  }
+  if (view?.spelling) view.draw();
+  if (spellingWanted.size) spellingTimer = setTimeout(checkSpellingNow, 0);
+}
+
+/** Tools › AutoCorrect: text typed into a cell corrected as Calc does, numbers, dates and formulas left alone. */
+function correctTyping(text) {
+  const { options, table } = settings.autocorrect;
+  if (!options.whileTyping || /^[='+\-@]/.test(text) || typeof parseInput(text).value !== 'string') return text;
+  return correctText(text, options, table);
 }
 
 /** Points the program at a document. */
@@ -152,9 +253,13 @@ function attach(next) {
   model = next;
   sheet = new SheetController(model, { onChange: onControllerChange });
   view?.dispose();
+  // The view lays out its rows and columns as it is made.
   view = new GridView(el('grid'), sheet);
-  view.rebuildOffsets();
+  view.spelling = settings.autoSpelling ? spellingHost : null;
+  sheet.correct = correctTyping;
   keeper.watch(model);
+  // Form › Automatic Control Focus: the first control takes the focus once the sheet is drawn.
+  if (model.formOptions?.autoFocus) setTimeout(() => drawing.forms.focusFirst(), 0);
 }
 
 function onControllerChange(info) {
@@ -182,7 +287,7 @@ async function refusedValue(error, written) {
 
 // Drawing
 
-/** The drawings of the sheets: shapes, pictures, text boxes and formulas over the cells. */
+/** The drawings of the sheets: shapes, pictures and text boxes over the cells. */
 const drawing = gridDrawing({
   view: () => view, sheet: () => sheet, model: () => model, toast, refresh: () => redraw(),
   gridOptions: () => settings.drawGrid ?? { show: false, snap: false, step: 5 },
@@ -193,8 +298,15 @@ const drawing = gridDrawing({
     const extension = (/\.(\w+)$/.exec(path)?.[1] ?? 'png').toLowerCase();
     return { bytes: await io.readBytes(path), type: { jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml' }[extension] ?? 'image/png', name: io.baseName(path) };
   },
-  saveBytes: async (bytes, name) => {
-    const path = await io.pickToSave(name, io.FILTERS.image, 'Save Image');
+  // Form › File Selection: only the path chosen is kept; nothing is read from the file.
+  pickPath: () => io.pickToOpen([{ name: 'All files', extensions: ['*'] }], 'Choose a File'),
+  followLink: (href, text) => showLink(href, text, { follow: goToPlace, toast }),
+  pickMedia: async () => {
+    const path = await io.pickToOpen([{ name: 'Sounds and films', extensions: Object.keys(MEDIA_TYPES) }], 'Insert Audio or Video');
+    return path ? { bytes: await io.readBytes(path), name: io.baseName(path) } : null;
+  },
+  saveBytes: async (bytes, name, filters = io.FILTERS.image) => {
+    const path = await io.pickToSave(name, filters, filters === io.FILTERS.image ? 'Save Image' : 'Save Media');
     if (path) { await io.writeBytes(path, bytes); toast(`Saved ${io.baseName(path)}`); }
   },
 });
@@ -218,6 +330,10 @@ function redraw() {
   const sheets = model.sheets ?? [];
   el('sheet-count').textContent = `Sheet ${Math.max(1, sheets.findIndex((x) => x.id === sheet.sheetId) + 1)} of ${Math.max(1, sheets.length)}`;
   el('status-language').textContent = LANGUAGE_NAMES.get(settings.spellLanguage) ?? settings.spellLanguage ?? '';
+  // A named view shown says so, as others opening the file see Default.
+  const named = sheet.sheet.sheetViews.find((v) => v.id === sheet.sheet.activeSheetView?.id);
+  el('sheet-view-badge').classList.toggle('hidden', !named);
+  el('sheet-view-badge').textContent = named ? `View: ${named.name}` : '';
 }
 
 /** The toolbars, wired once the menus exist. */
@@ -261,6 +377,16 @@ function drawFormulaBar() {
   el('cell-help').textContent = sheet.validationAt(sheet.active.row, sheet.active.col)?.input?.message ?? '';
   const input = el('formula-input');
   if (document.activeElement !== input) input.value = sheet.activeText;
+  sayCell();
+}
+
+/** The cell the selection reached, for a screen reader: its content first, then where it is. */
+function sayCell() {
+  const { row, col } = sheet.active;
+  const text = shownText(sheet.sheet, row, col, model.styles) || 'empty';
+  const said = [text, sheet.selectionLabel, sheet.activeText.startsWith('=') ? 'formula' : null].filter(Boolean).join(', ');
+  const voice = el('cell-voice');
+  if (voice.textContent !== said) voice.textContent = said;
 }
 
 function drawSheetTabs() {
@@ -271,6 +397,8 @@ function drawSheetTabs() {
     button.textContent = each.name;
     button.dataset.sheet = each.id;
     button.classList.toggle('active', each.id === model.activeSheetId);
+    button.classList.toggle('grouped', sheet.grouped.has(each.id) && each.id !== model.activeSheetId);
+    button.setAttribute('aria-selected', String(each.id === model.activeSheetId || sheet.grouped.has(each.id)));
     button.classList.toggle('coloured', Boolean(each.tab));
     if (each.tab) button.style.setProperty('--tab', each.tab);
     return button;
@@ -299,24 +427,140 @@ function drawSummary() {
 
 // Files
 
+/** A spreadsheet file read into a document, asking for its password when it has one; `onPackage` sees a package before it is read. */
+function readSpreadsheetFile(target, onPackage = null) {
+  const format = baseFormat(formatOf(target));
+  return withPassword(io.baseName(target), async (password) => {
+    if (format === 'ods' || format === 'xlsx' || format === 'xlsb') {
+      const pkg = await packageOf(target, password);
+      const result = format === 'ods' ? readOds(pkg) : format === 'xlsb' ? readXlsb(pkg) : readXlsx(pkg);
+      if (onPackage) await onPackage(pkg, result);
+      return result;
+    }
+    if (format === 'numbers') return readNumbers(await readPackage(target));
+    if (format === 'fods') return readOds(await io.readText(target));
+    if (['xls', 'xlt', 'xlw', 'ett'].includes(format)) return readXls(await io.readBytes(target));
+    const stem = io.baseName(target).replace(/\.[^.]+$/, '');
+    if (format === 'xml') {
+      // An .xml file may be an Excel 2003 workbook, a flat OpenDocument one, an ADO rowset or records of any kind.
+      const text = await io.readText(target);
+      const kind = xmlKind(text);
+      if (kind === 'excel2003') return readSpreadsheet2003(text);
+      if (kind === 'odf') return { ...readOds(text), format: 'fods' };
+      // Records read from XML are not saved back over it as a workbook.
+      return { ...(kind === 'ado' ? readAdoRowset(text, { name: stem }) : readXmlDocument(text, { name: stem })), format: 'xml-data' };
+    }
+    if (format === 'gnumeric') return readGnumeric(await io.readBytes(target));
+    if (format === 'json') return readJsonDocument(await io.readText(target), { name: stem });
+    if (format === 'parquet') return readParquet(await io.readBytes(target), { name: stem });
+    if (format === 'dif') return readDif(await io.readBytes(target));
+    if (format === 'slk' || format === 'sylk') return readSylk(await io.readBytes(target), { name: stem });
+    if (format === 'dbf') return readDbase(await io.readBytes(target), { name: stem });
+    if (OLD_SHEET_EXTENSIONS.includes(format)) {
+      return readOldSheet(format, { bytes: () => io.readBytes(target), package: () => readPackage(target), name: stem }, { readOds });
+    }
+    return { document: await io.readDocument(target, password), losses: null };
+  });
+}
+
+/** File › Wizards › Document Converter: one spreadsheet read and written again in the folder, never over a file already there. */
+async function convertFile(source, folder, format) {
+  const name = io.baseName(source);
+  const target = `${folder.replace(/[\\/]+$/, '')}/${name.replace(/\.[^.]+$/, '')}.${format}`;
+  if (await io.fileExists(target)) return { name, written: false, losses: [], error: `${io.baseName(target)} is already in that folder, so it was left as it is` };
+  const opened = (await readSpreadsheetFile(source))?.value;
+  if (!opened) return { name, written: false, losses: [], error: 'its password was not given' };
+  const json = new GridModel(opened.document).exportJSON();
+  const { entries, losses } = format === 'xlsx' ? writeXlsx(json) : writeOds(json);
+  await writePackage(target, entries);
+  return { name, written: true, losses: [...(opened.losses?.lines() ?? []), ...(losses?.lines() ?? [])] };
+}
+
+/** Edit › Track Changes › Compare Document and Merge Document: another copy of the spreadsheet, read for its cells or its changes. */
+async function changesFromFile(what) {
+  const title = what === 'compare' ? 'Compare Document' : 'Merge Document';
+  const target = await io.pickToOpen(io.FILTERS.spreadsheets, title);
+  if (!target) return;
+  let opened;
+  try {
+    opened = await readSpreadsheetFile(target);
+  } catch (error) {
+    await io.notify(`Cannot read that file.\n\n${error.message ?? error}`, title);
+    return;
+  }
+  if (!opened) return;
+  const doc = opened.value.document;
+  const count = what === 'compare' ? sheet.compareWith(doc) : sheet.mergeFrom(doc);
+  redraw();
+  if (what === 'compare') toast(count ? `${count === 1 ? 'One cell differs' : `${count} cells differ`}: Edit, Track Changes, Manage lists them` : 'The two copies have the same cells');
+  else toast(count ? `${count === 1 ? 'One change' : `${count} changes`} merged, to accept or reject` : 'That copy recorded no change to its cells');
+}
+
+/** File › Versions: each version an ODS of the whole document, made and read in memory. */
+function versionsHost() {
+  const read = async (index) => readOds(await unzipBytes(model.versions[index].data)).document;
+  return {
+    list: () => model.versions,
+    kept: () => !path || /\.(ods|ots)$/i.test(path),
+    add: async (comment) => {
+      sheet.commitEdit();
+      const { versions: _kept, ...now } = sheet.documentJSON();
+      sheet.addVersion(comment, await zipEntries(writeOds(now).entries));
+      toast(`Version ${model.versions.length} kept, in the file once it is saved`);
+    },
+    remove: (index) => sheet.removeVersion(index),
+    restore: async (index) => { sheet.restoreVersion(await read(index)); redraw(); toast(`Back to version ${index + 1}; Undo goes back again`); },
+    compare: async (index) => {
+      const count = sheet.compareWith(await read(index));
+      redraw();
+      toast(count ? `${count === 1 ? 'One cell differs' : `${count} cells differ`} from version ${index + 1}: Edit, Track Changes, Manage lists them` : `Version ${index + 1} has the same cells`);
+    },
+    saveAs: async (index) => {
+      const destination = await io.pickToSave(`Version ${index + 1}.ods`, io.FILTERS.ods, 'Save Version As');
+      if (!destination) return;
+      await io.writeBytes(destination, model.versions[index].data);
+      toast(`Saved ${io.baseName(destination)}`);
+    },
+    toast,
+  };
+}
+
+/** Sheet › Insert Sheet from File: some of another file's sheets, copied in before or after this one. */
+async function insertSheetFromFile() {
+  const target = await io.pickToOpen(io.FILTERS.spreadsheets, 'Insert Sheet from File');
+  if (!target) return;
+  let opened;
+  try {
+    opened = await readSpreadsheetFile(target);
+  } catch (error) {
+    await io.notify(`Cannot read that file.\n\n${error.message ?? error}`, 'Insert Sheet from File');
+    return;
+  }
+  if (!opened) return;
+  const doc = opened.value.document;
+  const names = (doc.sheets ?? []).map((x) => x.name);
+  if (!names.length) { toast('That file has no sheets'); return; }
+  const confirmed = await showPanel(`Insert Sheets from ${escapeHtml(io.baseName(target))}`, `
+    ${names.map((n, i) => `<label class="inline"><input type="checkbox" data-field="sheet-${i}"${i === 0 ? ' checked' : ''}> ${escapeHtml(n)}</label>`).join('')}
+    <label>Position<select data-field="where"><option value="after">After the current sheet</option><option value="before">Before the current sheet</option><option value="end">At the end</option></select></label>
+    <p class="hint">The sheets are copied with their values, formulas and looks; charts and pictures stay in the other file, and nothing links back to it.</p>`, 'Insert');
+  if (!confirmed) return;
+  const fields = readFields();
+  const chosen = names.filter((_, i) => fields[`sheet-${i}`]);
+  const here = model.sheets.findIndex((x) => x.id === model.activeSheetId);
+  const at = fields.where === 'before' ? here : fields.where === 'end' ? model.sheets.length : here + 1;
+  const count = sheet.importSheets(doc, chosen, at);
+  if (count) toast(count === 1 ? 'One sheet inserted' : `${count} sheets inserted`);
+  redraw();
+}
+
 async function open(target) {
   const format = baseFormat(formatOf(target));
   const template = isTemplate(formatOf(target));
   let opened;
   let signed = null;
   try {
-    opened = await withPassword(io.baseName(target), async (password) => {
-      if (format === 'ods' || format === 'xlsx') {
-        const pkg = await readPackage(target, { password });
-        const result = format === 'ods' ? readOds(pkg) : readXlsx(pkg);
-        signed = await noteSignatures(pkg, result.losses, settings);
-        return result;
-      }
-      if (format === 'fods') return readOds(await io.readText(target));
-      if (['xls', 'xlt', 'xlw', 'ett'].includes(format)) return readXls(await io.readBytes(target));
-      if (format === 'xml') return readSpreadsheet2003(await io.readText(target));
-      return { document: await io.readDocument(target, password), losses: null };
-    });
+    opened = await readSpreadsheetFile(target, async (pkg, result) => { signed = await noteSignatures(pkg, result.losses, settings); });
   } catch (error) {
     await io.notify(`Cannot open that file.\n\n${error.message ?? error}`, 'Open failed');
     return;
@@ -328,7 +572,7 @@ async function open(target) {
   // A template starts a new document: nothing is saved back into it unless asked.
   path = template ? null : target;
   file = template ? { format: 'grt', losses: [], confirmed: false, password: null }
-    : { format: format ?? 'grt', losses: result.losses?.lines() ?? [], confirmed: false, password: opened.password };
+    : { format: result.format ?? format ?? 'grt', losses: result.losses?.lines() ?? [], confirmed: false, password: opened.password };
   document.title = template ? `Untitled, from ${io.baseName(target)} - GRT Grid` : `${io.baseName(target)} - GRT Grid`;
   redraw();
   if (result.losses && !result.losses.empty) {
@@ -386,6 +630,10 @@ const FORMAT_NAMES = {
   xls: 'Excel 97-2003 workbook (.xls)',
   xlt: 'Excel 97-2003 template (.xlt)',
   xml: 'Excel 2003 XML workbook (.xml)',
+  xlsm: 'Excel workbook with macros, none kept (.xlsm)',
+  dif: 'Data Interchange Format (.dif)',
+  slk: 'SYLK (.slk)',
+  dbf: 'dBASE table (.dbf)',
 };
 
 /** Asks which format to save in, with or without a password, then where. */
@@ -401,7 +649,8 @@ async function chooseSaveTarget(preferred = null) {
       ${passwordFields(file.password, problem)}
       <p class="hint">A GRT spreadsheet keeps everything this program can do. The
       others open in LibreOffice and Excel, formulas included. A flat .fods cannot
-      carry a password.</p>`, 'Choose file');
+      carry a password. DIF, SYLK and dBASE hold the first sheet only, and DIF and
+      dBASE its values without formulas.</p>`, 'Choose file');
     wirePasswordFields();
     if (!await answer) return null;
     const fields = readFields();
@@ -420,7 +669,8 @@ async function chooseSaveTarget(preferred = null) {
 
 /** Writes the spreadsheet in a format; gives back what that format could not hold. */
 async function writeAs(destination, format, password = null) {
-  const json = format === 'grt' ? model.toJSON() : model.exportJSON();
+  // Others open the sheets as Default shows them, whatever view is shown here.
+  const json = sheet.documentJSON(format === 'grt' ? 'grt' : 'export');
   if (format === 'grt') {
     await io.writeDocument(destination, json, password);
     return [];
@@ -435,6 +685,16 @@ async function writeAs(destination, format, password = null) {
     await io.writeText(destination, text);
     return losses.lines();
   }
+  if (format === 'dif' || format === 'dbf') {
+    const { bytes, losses } = format === 'dif' ? writeDif(json) : writeDbase(json);
+    await io.writeBytes(destination, bytes);
+    return losses.lines();
+  }
+  if (format === 'slk') {
+    const { text, losses } = writeSylk(json);
+    await io.writeText(destination, text);
+    return losses.lines();
+  }
   if (format === 'xls' || format === 'xlt') {
     // Excel 97's own format has a password scheme too weak to offer, so none is written.
     const { bytes, losses } = writeXls(json);
@@ -443,7 +703,8 @@ async function writeAs(destination, format, password = null) {
   }
   const base = baseFormat(format);
   const { entries, losses } = base === 'ods' ? writeOds(json) : writeXlsx(json);
-  await writePackage(destination, isTemplate(format) ? asTemplate(entries, format) : entries, { protection: PROTECTION[format], password });
+  const marked = isTemplate(format) ? asTemplate(entries, format) : asMacroEnabled(entries, format);
+  await writePackage(destination, marked, { protection: PROTECTION[format], password });
   return losses?.lines() ?? [];
 }
 
@@ -556,6 +817,13 @@ function insertNow(kind) {
   sheet.setCell(sheet.active.row, sheet.active.col, text);
 }
 
+/** Insert, Field: the sheet's name or the document's title written into the active cell. */
+function insertField(kind) {
+  if (kind === 'date') { insertNow('date'); return; }
+  const text = kind === 'sheet' ? sheet.sheet.name : (path ? io.baseName(path).replace(/\.[^.]+$/, '') : 'Untitled');
+  sheet.setCell(sheet.active.row, sheet.active.col, parseInput(text).value === text ? text : `'${text}`);
+}
+
 /** The look of the active cell, given to the cells chosen next with the mouse. */
 function cloneFormatting() {
   const look = { ...sheet.styleAt(sheet.active.row, sheet.active.col) };
@@ -606,9 +874,9 @@ function bestSize(axis) {
   });
 }
 
-/** Imports a CSV file, having asked how it is punctuated. */
-async function importCsv() {
-  const source = await io.pickToOpen(io.FILTERS.csv, 'Import CSV');
+/** Imports a CSV file, picked or named on the command line, having asked how it is punctuated. */
+async function importCsv(named = null) {
+  const source = named ?? await io.pickToOpen(io.FILTERS.csv, 'Import CSV');
   if (!source) return;
 
   const text = await io.readText(source);
@@ -822,6 +1090,59 @@ async function exportPdf() {
     : `Exported ${planned.length} page(s)`, report.replaced > 0);
 }
 
+/** File › Export as Image: the selected cells, or all a sheet holds, as a PNG, JPEG, WebP or SVG picture. */
+async function exportImage() {
+  sheet.commitEdit();
+  const chosen = sheet.selection;
+  const single = chosen.top === chosen.bottom && chosen.left === chosen.right;
+  const confirmed = await showPanel('Export as Image', `
+    <label>Format<select data-field="format">
+      <option value="png">PNG</option><option value="jpeg">JPEG</option><option value="webp">WebP, without loss</option><option value="svg">SVG</option>
+    </select></label>
+    <label>Cells<select data-field="what">
+      <option value="selection"${single ? '' : ' selected'}>The selected cells</option>
+      <option value="sheet"${single ? ' selected' : ''}>All this sheet holds</option>
+    </select></label>
+    <label>Fineness<select data-field="scale">
+      <option value="1">As on screen</option><option value="2" selected>Twice as fine</option><option value="3">Three times as fine</option>
+    </select></label>
+    <label>JPEG quality<input type="number" data-field="quality" min="10" max="100" value="90" /></label>`, 'Export');
+  if (!confirmed) return;
+  const fields = readFields();
+  const format = ['png', 'jpeg', 'webp', 'svg'].includes(fields.format) ? fields.format : 'png';
+  const objects = printedCharts();
+  const area = fields.what === 'selection' ? chosen : printedArea(sheet.sheet, objects);
+  if (!area) {
+    toast('This sheet holds nothing to export');
+    return;
+  }
+  const picture = areaSvg(sheet.sheet, model.styles, area, objects);
+  const extension = format === 'jpeg' ? 'jpg' : format;
+  const picked = await io.pickToSave(io.withExtension((path ?? 'spreadsheet').replace(/\.[^.\\/]*$/, ''), extension), io.FILTERS[format], 'Export as Image');
+  if (!picked) return;
+  const destination = format === 'jpeg' && /\.jpe?g$/i.test(picked) ? picked : io.withExtension(picked, extension);
+  let bytes;
+  try {
+    if (format === 'svg') {
+      bytes = new TextEncoder().encode(`<?xml version="1.0" encoding="UTF-8"?>\n${picture.svg}\n`);
+    } else {
+      const scale = [1, 2, 3].includes(Number(fields.scale)) ? Number(fields.scale) : 2;
+      const png = await rasterizeSvg(picture.svg, picture.width, picture.height, scale);
+      if (format === 'png') bytes = png;
+      else {
+        const pixels = await decodePixels(png);
+        const quality = Math.min(100, Math.max(10, Number(fields.quality) || 90)) / 100;
+        bytes = format === 'webp' ? encodeWebp(pixels) : (await encodePixels(pixels, { format: 'jpeg', quality })).bytes;
+      }
+    }
+  } catch (error) {
+    await io.notify(`Cannot make the picture.\n\n${error.message ?? error}`, 'Export as Image');
+    return;
+  }
+  await io.writeBytes(destination, bytes);
+  toast(`Exported ${io.baseName(destination)}`);
+}
+
 // Settings
 
 async function openSettings() {
@@ -856,7 +1177,24 @@ async function openSettings() {
 function wire() {
   el('grid').addEventListener('scroll', () => view.draw(), { passive: true });
   el('grid').addEventListener('mousedown', onGridMouseDown);
+  el('grid').addEventListener('click', onSlicerClick);
+  el('sheet-view-badge').addEventListener('click', () => sheetViewsDialog(sheet, toast));
+  el('grid').addEventListener('change', (event) => {
+    const select = event.target.closest?.('.timeline-level');
+    const id = select?.closest('.slicer-frame')?.dataset.slicer;
+    if (!id) return;
+    sheet.updateSlicer(id, { level: select.value });
+    redraw();
+  });
   el('grid').addEventListener('dblclick', onGridDoubleClick);
+  // The wheel over a split's top or left pane turns that pane on its own, three lines a notch.
+  el('grid').addEventListener('wheel', (event) => {
+    const pane = event.target.closest?.('[data-pane]')?.dataset.pane;
+    if (!pane) return;
+    const sideways = event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY);
+    const amount = Math.sign(sideways ? event.deltaX || event.deltaY : event.deltaY) * 3;
+    if (view.scrollPane(pane, sideways ? 0 : amount, sideways ? amount : 0)) event.preventDefault();
+  }, { passive: false });
   // The comment of the cell under the pointer is shown while it stays there.
   el('grid').addEventListener('mouseover', (event) => {
     const node = event.target.closest?.('.cell.has-note');
@@ -911,7 +1249,14 @@ function wire() {
   el('btn-add-sheet').onclick = () => sheet.addSheet();
   el('sheet-tabs').addEventListener('click', (event) => {
     const tab = event.target.closest('[data-sheet]');
-    if (tab) sheet.switchSheet(tab.dataset.sheet);
+    if (!tab) return;
+    // Ctrl adds a sheet to those selected, Shift selects every sheet from the active one to it, as in Calc.
+    if (event.ctrlKey || event.metaKey) sheet.toggleGrouped(tab.dataset.sheet);
+    else if (event.shiftKey) {
+      const shown = model.sheets.filter((x) => !x.hidden).map((x) => x.id);
+      const [a, b] = [shown.indexOf(sheet.sheetId), shown.indexOf(tab.dataset.sheet)].sort((x, y) => x - y);
+      sheet.selectSheets(shown.slice(a, b + 1));
+    } else sheet.switchSheet(tab.dataset.sheet, { keepGroup: true });
   });
   el('sheet-tabs').addEventListener('dblclick', (event) => {
     const tab = event.target.closest('[data-sheet]');
@@ -937,7 +1282,7 @@ function wire() {
       const row = Number(cellNode.dataset.row);
       const col = Number(cellNode.dataset.col);
       if (!within(row, col)) sheet.select(row, col);
-      paths = ['Edit/Cut', 'Edit/Copy', 'Edit/Paste', 'Edit/Paste Special/Paste Special…', 'separator', 'Sheet/Insert Rows/Rows Above', 'Sheet/Insert Columns/Columns Before', 'Sheet/Delete Rows', 'Sheet/Delete Columns', 'Sheet/Delete Contents', 'separator', 'Insert/Comment', 'Sheet/Cell Comment/Edit Comment', 'separator', 'Format/Merge and Unmerge Cells/Merge Cells', 'Format/Cells…'];
+      paths = ['Edit/Cut', 'Edit/Copy', 'Edit/Paste', 'Edit/Paste Special/Paste Special…', 'separator', 'Sheet/Insert Rows/Rows Above', 'Sheet/Insert Columns/Columns Before', 'Sheet/Delete Rows', 'Sheet/Delete Columns', 'Sheet/Delete Contents', 'separator', 'Insert/Comment', 'Sheet/Cell Comments/Edit Comment', 'separator', 'Format/Merge and Unmerge Cells/Merge Cells', 'Format/Cells…'];
     }
     redraw();
     const items = contextItems(menus, paths);
@@ -946,7 +1291,7 @@ function wire() {
   el('sheet-tabs').addEventListener('contextmenu', (event) => {
     const tab = event.target.closest('[data-sheet]');
     if (!tab) return;
-    sheet.switchSheet(tab.dataset.sheet);
+    sheet.switchSheet(tab.dataset.sheet, { keepGroup: true });
     showContextMenu(event, sheets.tabMenuItems(sheet, tab.dataset.sheet, toast));
   });
 
@@ -961,6 +1306,7 @@ function wire() {
       importCsv: () => importCsv(),
       exportCsv: () => exportCsv(),
       exportPdf: () => exportPdf(),
+      exportImage: () => exportImage(),
       autoRedact: () => autoRedactDialog(),
       inspect: () => inspectWorkbook(),
       signatures: () => showSignatures({
@@ -974,6 +1320,10 @@ function wire() {
         },
         toast,
       }).catch((error) => io.notify(String(error.message ?? error), 'Digital signatures')),
+      signPdf: () => signExistingPdf({
+        pickToOpen: io.pickToOpen, pickToSave: io.pickToSave, readBytes: io.readBytes, writeBytes: io.writeBytes,
+        trusted: () => trustedOf(settings), toast,
+      }).catch((error) => io.notify(String(error.message ?? error), 'Sign Existing PDF')),
       redactedExport: () => redactedExport(),
       print: () => printSheets(),
       headersFooters: () => headersFooters(),
@@ -997,7 +1347,7 @@ function wire() {
       spelling: () => spellingOverItems({
         checker: spellChecker,
         toast,
-        language: () => settings.spellLanguage,
+        language: () => spellLanguage() ?? settings.spellLanguage,
         setLanguage: (tag) => { settings.spellLanguage = tag; io.writeSettings(settings); },
         grammar: () => false,
         items: () => [...sheet.sheet.cells]
@@ -1020,6 +1370,13 @@ function wire() {
         toast('Shortcuts saved');
       },
       reload: () => { if (path) openConfirmed(path); else toast('This spreadsheet has not been saved yet'); },
+      versions: () => versionsDialog(versionsHost()),
+      euroConverter: () => euroConverterDialog(sheet, toast),
+      documentConverter: () => documentConverterDialog({
+        pickFiles: () => io.pickManyToOpen(io.FILTERS.spreadsheets, 'Document Converter'),
+        pickFolder: () => io.pickFolder('Target Folder'),
+        convert: convertFile,
+      }),
       toggleSidebar: () => el('properties').classList.toggle('hidden'),
       drawGrid: (key) => {
         if (key === 'helplines') settings.helplines = settings.helplines === false;
@@ -1029,7 +1386,69 @@ function wire() {
       },
       drawGridOn: (key) => (key === 'helplines' ? settings.helplines !== false : Boolean(settings.drawGrid?.[key])),
       functionList: () => functionList(),
+      // View › Navigator and Gallery: the sidebar opened at its deck, or closed when it already shows it.
+      deck: (id) => {
+        const bar = el('properties');
+        const open = !bar.classList.contains('hidden') && bar.querySelector(`[data-deck="${id}"]`)?.getAttribute('aria-selected') === 'true';
+        bar.classList.toggle('hidden', open);
+        if (!open) properties.show(id);
+      },
+      deckOn: (id) => !el('properties').classList.contains('hidden') && el('properties').querySelector(`[data-deck="${id}"]`)?.getAttribute('aria-selected') === 'true',
+      fullScreen: async () => {
+        try {
+          if (document.fullscreenElement) await document.exitFullscreen();
+          else await document.documentElement.requestFullscreen();
+        } catch {
+          toast('The window cannot go full screen here');
+        }
+      },
+      fullScreenOn: () => Boolean(document.fullscreenElement),
+      splitWindow: () => splitWindow(),
+      insertSlicer: (kind) => insertSlicer(kind),
       insertDate: () => insertNow('date'),
+      insertField: (kind) => insertField(kind),
+      insertSheetFromFile: () => insertSheetFromFile(),
+      compareDocument: () => changesFromFile('compare'),
+      mergeDocument: () => changesFromFile('merge'),
+      fillSheets: async () => {
+        const labels = [['text', 'Text'], ['numbers', 'Numbers, dates and times'], ['formulas', 'Formulas'], ['comments', 'Comments'], ['formats', 'Formats']];
+        const ok = await showPanel('Fill Sheets', `
+          ${labels.map(([k, l]) => `<label class="inline"><input type="checkbox" data-field="${k}"${k === 'comments' ? '' : ' checked'}> ${l}</label>`).join('')}
+          <label class="inline"><input type="checkbox" data-field="skipEmpty"> Skip empty cells</label>
+          <p class="hint">The selected cells go to the same place on ${sheet.groupedSheets.length - 1 === 1 ? 'the other sheet' : `the other ${sheet.groupedSheets.length - 1} sheets`} selected.</p>`, 'OK');
+        if (!ok) return;
+        const f = readFields();
+        sheet.fillSheets(Object.fromEntries([...labels.map(([k]) => k), 'skipEmpty'].map((k) => [k, Boolean(f[k])])));
+        redraw();
+      },
+      toggleAutoSpelling: () => {
+        settings.autoSpelling = !settings.autoSpelling;
+        view.spelling = settings.autoSpelling ? spellingHost : null;
+        io.writeSettings(settings);
+        redraw();
+      },
+      autoSpellingOn: () => Boolean(settings.autoSpelling),
+      thesaurus: () => gridThesaurus({ sheet, input: el('formula-input'), lang: spellLanguage() ?? settings.spellLanguage, toast }).then((changed) => changed && redraw()),
+      chinese: () => gridChinese({ sheet, toast }).then((changed) => changed && redraw()),
+      hanja: () => gridHanja({ sheet, toast }).then((changed) => changed && redraw()),
+      languageForAll: async () => {
+        const tag = await askLanguage('all', model.language ?? '');
+        if (tag === null) return;
+        sheet.setLanguage(tag);
+        toast(tag ? `The document is in ${LANGUAGE_NAMES.get(tag) ?? tag}` : 'The document uses the program\'s language again');
+        redraw();
+      },
+      hyphenation: () => sheet.toggleLook('hyphenate'),
+      hyphenationOn: () => Boolean(sheet.styleAt(sheet.active.row, sheet.active.col).hyphenate),
+      autocorrectOptions: async () => {
+        const next = await autocorrectOptions(settings.autocorrect);
+        if (!next) return;
+        settings.autocorrect = next;
+        io.writeSettings(settings);
+      },
+      dataProvider: () => dataProviderDialog(sheet, toast, io),
+      refreshRange: () => refreshRange(sheet, toast, io),
+      xmlSource: () => xmlSourceDialog(sheet, toast, io),
       insertTime: () => insertNow('time'),
       cloneFormatting: () => cloneFormatting(),
       pasteSome: (options) => pasteSome(options),
@@ -1051,12 +1470,16 @@ function wire() {
         if (cycled) { input.value = cycled.text; sheet.updateEdit(cycled.text); }
       },
       licences: () => licencesDialog({ name: 'GRT Grid' }),
+      help: () => openHelp(),
       text,
       properties: () => propertiesDialog(),
     },
   });
   settings.keyboard = applyShortcuts(menus, settings.keyboard);
+  addWindowMenu(menus, tabs);
   createMenubar(el('menubar'), menus);
+  tabs.install().catch(() => {});
+  installHelp({ name: 'GRT Grid', about: 'spreadsheet', pages: GRID_PAGES, menus });
   toolbars = wireToolbars(document.querySelector('.toolbars'), menus);
   // The cell style list shows each style as it looks, and the selected cells take it while it is pointed at.
   cellStylePreview = livePreview(el('style-picker'), {
@@ -1095,12 +1518,37 @@ function onGridMouseDown(event) {
     dragChart(event, frame);
     return;
   }
+  const slicerNode = event.target.closest('.slicer-frame');
+  if (slicerNode) {
+    onSlicerMouseDown(event, slicerNode);
+    return;
+  }
+  if (sheet.chosenSlicer) sheet.chooseSlicer(null);
   if (sheet.chosenChart) sheet.chooseChart(null);
+  const bar = event.target.closest('.split-bar');
+  if (bar) {
+    event.preventDefault();
+    dragSplit(event, bar.dataset.split);
+    return;
+  }
   const button = event.target.closest('.filter-button, .list-button');
   if (button) {
     event.preventDefault();
     if (button.classList.contains('filter-button')) dialogs.filterValuesDialog(sheet, Number(button.dataset.col));
     else dropChoices();
+    return;
+  }
+  const scenario = event.target.closest('.scenario-button');
+  if (scenario) {
+    event.preventDefault();
+    scenarioChoice(sheet, scenario.dataset.scenario, toast).then(() => redraw());
+    return;
+  }
+  const toggle = event.target.closest('.outline-toggle');
+  if (toggle) {
+    event.preventDefault();
+    const group = { start: Number(toggle.dataset.start), end: Number(toggle.dataset.end) };
+    sheet.setGroupHidden(toggle.dataset.axis, group, toggle.textContent !== '+');
     return;
   }
   const head = event.target.closest('.column-head, .row-head');
@@ -1113,6 +1561,8 @@ function onGridMouseDown(event) {
   const cell = event.target.closest('.cell');
   if (!cell) return;
   sheet.select(Number(cell.dataset.row), Number(cell.dataset.col), { extend: event.shiftKey });
+  // In the Detective's Fill Mode each cell clicked shows what its formula reads, until Esc.
+  if (sheet.fillMode) sheet.trace('precedents', Number(cell.dataset.row), Number(cell.dataset.col));
   // Ctrl and a click on a linked cell shows where the link goes, and follows it only inside the workbook.
   if ((event.ctrlKey || event.metaKey) && cell.classList.contains('has-link')) {
     const href = sheet.linkAt(Number(cell.dataset.row), Number(cell.dataset.col));
@@ -1136,6 +1586,11 @@ function goToPlace(target) {
 }
 
 function onGridDoubleClick(event) {
+  const bar = event.target.closest('.split-bar');
+  if (bar) {
+    removeSplitLine(bar.dataset.split);
+    return;
+  }
   const frame = event.target.closest('.chart-frame');
   if (frame) {
     const chart = model.charts.find((c) => c.id === frame.dataset.chart);
@@ -1148,6 +1603,170 @@ function onGridDoubleClick(event) {
   el('formula-input').focus();
 }
 
+/**
+ * View › Split Window: splits the window above and left of the active cell, or takes the split away.
+ * The window scrolls by the panes' size, so what it showed stays where it was.
+ */
+function splitWindow() {
+  const grid = el('grid');
+  const before = sheet.sheet.split;
+  if (before) {
+    sheet.setSplit(null);
+    if (sheet.sheet.split) return;
+    grid.scrollTop = Math.max(0, grid.scrollTop - before.y);
+    grid.scrollLeft = Math.max(0, grid.scrollLeft - before.x);
+  } else {
+    const split = view.splitHere();
+    sheet.setSplit(split);
+    if (!sheet.sheet.split) return;
+    grid.scrollTop += split.y;
+    grid.scrollLeft += split.x;
+  }
+  view.draw();
+}
+
+/** Drags the line between a split's panes; a line dragged to the edge, or double-clicked, goes. */
+function dragSplit(event, kind) {
+  const start = { x: event.clientX, y: event.clientY, split: { ...sheet.sheet.split } };
+  const across = kind === 'across';
+  const sizeAt = (e) => Math.max(0, Math.round((across ? start.split.y + (e.clientY - start.y) / text.zoom()
+    : start.split.x + (e.clientX - start.x) / text.zoom() * (sheet.sheet.rightToLeft ? -1 : 1))));
+  const live = (size) => {
+    sheet.sheet.split = { ...start.split, [across ? 'y' : 'x']: Math.max(1, size) };
+    view.rebuildOffsets();
+    view.draw();
+  };
+  const onMove = (e) => live(sizeAt(e));
+  const onUp = (e) => {
+    document.removeEventListener('mousemove', onMove);
+    document.removeEventListener('mouseup', onUp);
+    const size = sizeAt(e);
+    if (size === (across ? start.split.y : start.split.x)) {
+      sheet.sheet.split = start.split;
+      view.rebuildOffsets();
+      view.draw();
+      return;
+    }
+    // Put back as it was, so the step to undo starts from there.
+    sheet.sheet.split = start.split;
+    if (size < 8) removeSplitLine(kind);
+    else {
+      sheet.setSplit({ ...start.split, [across ? 'y' : 'x']: size });
+      view.draw();
+    }
+  };
+  document.addEventListener('mousemove', onMove);
+  document.addEventListener('mouseup', onUp);
+}
+
+/** Takes away one line of a split, the window scrolled back so what the main pane showed stays put. */
+function removeSplitLine(kind) {
+  const split = sheet.sheet.split;
+  if (!split) return;
+  const across = kind === 'across';
+  sheet.setSplit({ ...split, [across ? 'y' : 'x']: 0 });
+  if (sheet.sheet.split === split) return;
+  const grid = el('grid');
+  if (across) grid.scrollTop = Math.max(0, grid.scrollTop - split.y);
+  else grid.scrollLeft = Math.max(0, grid.scrollLeft - split.x);
+  view.draw();
+}
+
+/** A press in a slicer: its buttons are clicked, its title moves it, its corner resizes it, and anywhere else chooses it. */
+function onSlicerMouseDown(event, node) {
+  const id = node.dataset.slicer;
+  if (sheet.chosenChart) sheet.chooseChart(null);
+  if (sheet.chosenSlicer !== id) sheet.chooseSlicer(id);
+  if (event.target.closest('button, select')) return;
+  event.preventDefault();
+  const slicer = sheet.slicerById(id);
+  if (!slicer) return;
+  const resizing = event.target.classList.contains('slicer-handle');
+  if (!resizing && !event.target.closest('.slicer-head')) return;
+  const start = { x: event.clientX, y: event.clientY, box: view.slicerBox(slicer) };
+  let moved = false;
+  const delta = (e) => ({ dx: (e.clientX - start.x) / text.zoom() * (sheet.sheet.rightToLeft ? -1 : 1), dy: (e.clientY - start.y) / text.zoom() });
+  const onMove = (e) => {
+    const { dx, dy } = delta(e);
+    if (!moved && Math.abs(dx) + Math.abs(dy) < 3) return;
+    moved = true;
+    if (resizing) {
+      node.style.width = `${Math.max(100, start.box.width + dx)}px`;
+      node.style.height = `${Math.max(70, start.box.height + dy)}px`;
+    } else {
+      node.style.transform = `translate(${Math.max(0, start.box.x + dx)}px, ${Math.max(0, start.box.y + dy)}px)${view.flip}`;
+    }
+  };
+  const onUp = (e) => {
+    document.removeEventListener('mousemove', onMove);
+    document.removeEventListener('mouseup', onUp);
+    if (!moved) return;
+    const { dx, dy } = delta(e);
+    if (resizing) sheet.updateSlicer(id, { width: Math.round(Math.max(100, start.box.width + dx)), height: Math.round(Math.max(70, start.box.height + dy)) });
+    else sheet.updateSlicer(id, { anchor: view.anchorAt(Math.max(0, start.box.x + dx), Math.max(0, start.box.y + dy)) });
+    redraw();
+  };
+  document.addEventListener('mousemove', onMove);
+  document.addEventListener('mouseup', onUp);
+}
+
+/** A click on a slicer's item or a timeline's period filters by it; with Ctrl it adds or takes away, with Shift a timeline's span grows. */
+function onSlicerClick(event) {
+  const button = event.target.closest?.('.slicer-item, .timeline-period, .slicer-clear');
+  const id = button?.closest('.slicer-frame')?.dataset.slicer;
+  const slicer = id ? sheet.slicerById(id) : null;
+  if (!slicer) return;
+  event.preventDefault();
+  if (button.classList.contains('slicer-clear')) {
+    if (slicer.kind === 'timeline') sheet.setTimelineSpan(id, null); else sheet.setSlicerChoice(id, null);
+  } else if (button.classList.contains('slicer-item')) {
+    const { items } = slicerItems(sheet, sheet.sheet, slicer);
+    sheet.setSlicerChoice(id, slicerChoice(items, button.dataset.key, { add: event.ctrlKey || event.metaKey }));
+  } else {
+    const { span } = timelinePeriods(sheet, sheet.sheet, slicer);
+    const period = { start: Number(button.dataset.start), end: Number(button.dataset.end) };
+    sheet.setTimelineSpan(id, timelineChoice(span, period, { extend: event.shiftKey }));
+  }
+  redraw();
+  // The same button keeps the focus once the slicer is drawn again, for the keyboard.
+  const again = el('grid').querySelector(`.slicer-frame[data-slicer="${id}"] ${button.dataset.key !== undefined ? `[data-key="${CSS.escape(button.dataset.key)}"]` : button.dataset.start ? `[data-start="${button.dataset.start}"]` : '.slicer-clear'}`);
+  again?.focus();
+}
+
+/**
+ * Insert › Slicer and Insert › Timeline: a box filtering the pivot table at the active cell, or the table around it.
+ * A timeline offers only the fields that hold dates.
+ */
+async function insertSlicer(kind) {
+  sheet.commitEdit();
+  const pivot = sheet.pivotAt(sheet.active.row, sheet.active.col)?.id ?? null;
+  let fields;
+  if (pivot) fields = slicerFields(sheet, sheet.sheet, { pivot, kind });
+  else if (sheet.sheet.filter) fields = slicerFields(sheet, sheet.sheet, { kind });
+  else {
+    // Read the table around the active cell as if it had an AutoFilter, without giving it one yet.
+    const area = sheet.dataArea();
+    fields = slicerFields(sheet, Object.create(sheet.sheet, { filter: { value: { area, columns: {} } } }), { kind });
+  }
+  const name = kind === 'timeline' ? 'Timeline' : 'Slicer';
+  if (!fields.length) {
+    toast(kind === 'timeline' ? 'No column of dates here: a timeline needs a table or a pivot table with dates' : 'No table here: a slicer needs a table with headings, or a pivot table');
+    return;
+  }
+  const answer = await showPanel(`Insert ${name}`, `
+    <label>${pivot ? 'Field of the pivot table' : 'Column of the table'}<select data-field="field">
+      ${fields.map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join('')}
+    </select></label>
+    <p class="hint">${kind === 'timeline'
+    ? 'A timeline keeps the rows whose date falls in the periods you choose. Shift+click chooses a span.'
+    : 'A slicer keeps the rows with the values you choose. Ctrl+click chooses more than one.'}</p>`, 'Insert');
+  if (!answer) return;
+  const { field } = readFields();
+  if (!sheet.insertSlicer(kind, field, { pivot })) return;
+  redraw();
+  el('grid').querySelector(`.slicer-frame.chosen button`)?.focus();
+}
+
 /** Moves a chart, or resizes it from its corner; the change is one step to undo, made when the mouse is let go. */
 function dragChart(event, frame) {
   const id = frame.dataset.chart;
@@ -1158,7 +1777,7 @@ function dragChart(event, frame) {
   const start = { x: event.clientX, y: event.clientY, box: view.chartBox(chart) };
   let moved = false;
   const onMove = (e) => {
-    const dx = (e.clientX - start.x) / text.zoom();
+    const dx = (e.clientX - start.x) / text.zoom() * (sheet.sheet.rightToLeft ? -1 : 1);
     const dy = (e.clientY - start.y) / text.zoom();
     if (!moved && Math.abs(dx) + Math.abs(dy) < 3) return;
     moved = true;
@@ -1167,14 +1786,14 @@ function dragChart(event, frame) {
       node.style.width = `${Math.max(120, start.box.width + dx)}px`;
       node.style.height = `${Math.max(90, start.box.height + dy)}px`;
     } else {
-      node.style.transform = `translate(${Math.max(0, start.box.x + dx)}px, ${Math.max(0, start.box.y + dy)}px)`;
+      node.style.transform = `translate(${Math.max(0, start.box.x + dx)}px, ${Math.max(0, start.box.y + dy)}px)${view.flip}`;
     }
   };
   const onUp = (e) => {
     document.removeEventListener('mousemove', onMove);
     document.removeEventListener('mouseup', onUp);
     if (!moved) return;
-    const dx = (e.clientX - start.x) / text.zoom();
+    const dx = (e.clientX - start.x) / text.zoom() * (sheet.sheet.rightToLeft ? -1 : 1);
     const dy = (e.clientY - start.y) / text.zoom();
     if (resizing) sheet.updateChart(id, { width: Math.round(Math.max(120, start.box.width + dx)), height: Math.round(Math.max(90, start.box.height + dy)) });
     else sheet.updateChart(id, { anchor: view.anchorAt(start.box.x + dx, start.box.y + dy) });
@@ -1252,13 +1871,6 @@ function onFormulaKey(event) {
 }
 
 // The currency of the place the machine is set to; the euro where it cannot tell.
-const CURRENCIES = { GB: '£', US: '$', CA: '$', AU: '$', NZ: '$', CH: 'CHF', JP: '¥', CN: '¥', IN: '₹', SE: 'kr', NO: 'kr', DK: 'kr', PL: 'zł' };
-function currencyFormat() {
-  const region = (navigator.language ?? '').split('-')[1]?.toUpperCase() ?? '';
-  const symbol = CURRENCIES[region] ?? '€';
-  return symbol === '$' || symbol === '£' ? `"${symbol}"#,##0.00` : `#,##0.00 "${symbol}"`;
-}
-
 // The properties sidebar: how the selected cells look, changed without a dialog.
 
 let properties = null;
@@ -1302,10 +1914,13 @@ function wireFormatBar() {
     { id: 'styles', label: 'Styles', html: () => `<ul class="deck-list">${sheet.namedStyles.map(({ id, name }) => `<li><button type="button" data-deck-style="${esc(id)}">${esc(name)}</button></li>`).join('')}</ul>`,
       click: (event) => { const b = event.target.closest('[data-deck-style]'); if (b) { sheet.applyStyle(b.dataset.deckStyle); el('grid').focus(); } } },
     { id: 'navigator', label: 'Navigator', html: () => `<div class="deck-group">Sheets</div><ul class="deck-list">${model.sheets.map((x) => `<li><button type="button" data-deck-sheet="${esc(x.id)}">${esc(x.name)}${x.hidden ? ' (hidden)' : ''}</button></li>`).join('')}</ul>`
-      + `<div class="deck-group">Names</div><ul class="deck-list">${Object.keys(model.names ?? {}).sort().map((n) => `<li><button type="button" data-deck-name="${esc(n)}">${esc(n)}</button></li>`).join('') || '<li class="empty">None</li>'}</ul>`,
+      + (sheet.sheet.scenarios.length ? `<div class="deck-group">Scenarios</div><ul class="deck-list">${sheet.sheet.scenarios.map((x) => `<li><button type="button" data-deck-scenario="${esc(x.name)}">${esc(x.name)}${x.active ? ' (shown)' : ''}</button></li>`).join('')}</ul>` : '')
+            + `<div class="deck-group">Names</div><ul class="deck-list">${Object.keys(model.names ?? {}).sort().map((n) => `<li><button type="button" data-deck-name="${esc(n)}">${esc(n)}</button></li>`).join('') || '<li class="empty">None</li>'}</ul>`,
       click: (event) => {
         const tab = event.target.closest('[data-deck-sheet]');
         if (tab) { sheet.switchSheet(tab.dataset.deckSheet); redraw(); return; }
+        const scenario = event.target.closest('[data-deck-scenario]');
+        if (scenario) { sheet.showScenario(scenario.dataset.deckScenario); redraw(); return; }
         const name = event.target.closest('[data-deck-name]');
         if (name) goToPlace(String(model.names?.[name.dataset.deckName] ?? '').replace(/^=/, '').replace(/\$/g, ''));
       } },
@@ -1342,6 +1957,27 @@ function sortAscending(order) {
 function onKey(event) {
   if (isDialogOpen() || isPaletteOpen() || isPrintPreviewOpen()) return;
   if (document.activeElement === el('formula-input')) return;
+  // Keys typed into a form control are the control's, Tab aside, which moves between controls.
+  if (event.target?.closest?.('.form-control')) { if (event.key === 'Tab') drawing.forms.tab(event); return; }
+  // In a slicer, Enter and Space press its buttons and Tab moves between them; Escape goes back to the cells.
+  if (event.target?.closest?.('.slicer-frame')) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.target.blur?.();
+      sheet.chooseSlicer(null);
+    }
+    return;
+  }
+  if (sheet.chosenSlicer && (event.key === 'Delete' || event.key === 'Backspace')) {
+    event.preventDefault();
+    sheet.deleteSlicer(sheet.chosenSlicer);
+    redraw();
+    return;
+  }
+  if (sheet.chosenSlicer && event.key === 'Escape') {
+    sheet.chooseSlicer(null);
+    return;
+  }
   if (drawing.handleKey(event)) return;
 
   const control = event.ctrlKey || event.metaKey;
@@ -1441,6 +2077,12 @@ function onKey(event) {
     return;
   }
 
+  if (sheet.fillMode && event.key === 'Escape') {
+    event.preventDefault();
+    sheet.fillMode = false;
+    redraw();
+    return;
+  }
   if (sheet.chosenChart && event.key === 'Escape') {
     sheet.chooseChart(null);
     return;
@@ -1482,8 +2124,11 @@ function onCopy(event) {
 
 function onCut(event) {
   if (document.activeElement === el('formula-input')) return;
-  onCopy(event);
-  sheet.clearSelection();
+  const taken = sheet.cut();
+  event.preventDefault();
+  if (!taken) return;
+  held = taken;
+  event.clipboardData?.setData('text/plain', held.text);
 }
 
 function onPaste(event) {
@@ -1511,7 +2156,7 @@ function pasteSome(options) {
 async function pasteUnformatted() {
   let text = null;
   try {
-    text = await navigator.clipboard.readText();
+    ({ text } = await window.__TAURI__.core.invoke('clipboard_read'));
   } catch {
     text = held?.text ?? null;
   }
@@ -1544,7 +2189,8 @@ async function pasteSpecialDialog() {
 
 /** Every chart and drawing of the document as print draws it: in its sheet's pixels, on white paper. */
 function printedCharts() {
-  const drawings = model.drawings.map((o) => {
+  // A form control prints as its cell now stands; one marked not printable is left off the paper.
+  const drawings = model.drawings.filter((o) => o.kind !== 'control' || o.control.printable).map((o) => (o.kind === 'control' ? printedControl(model, o) : o)).map((o) => {
     const owner = model.sheetById(o.sheet) ?? model.sheets[0];
     const at = { x: 0, y: 0 };
     if (o.anchor.type === 'cell') {

@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use grt_container::encryption::{lock, protection_of, unlock, unlock_pdf, LockError, Protection};
-use grt_container::{read_archive, recover_archive, write_archive, write_zip, Entry, Item};
+use grt_container::{read_archive, read_archive_packed, recover_archive, write_archive, write_zip, Entry, Item};
 use serde_json::{json, Value};
 
 pub const MAGIC: &[u8; 8] = b"GRTPACK1";
@@ -58,13 +58,48 @@ pub fn open_entries(bytes: &[u8], password: Option<&str>) -> Result<Opened, Stri
     }
 }
 
+/// Entries at least this large cross to a page that inflates them still deflated: 45 MB take a third of a second to cross, 5 MB a tenth of that.
+pub const PACK_FROM: usize = 4 << 20;
+
 /// Reads a ZIP file into a block, entries in the archive's order, damage noted in `damage`.
 pub fn read_block(path: &Path, password: Option<&str>) -> Result<Vec<u8>, String> {
+    read_block_packed(path, password, false)
+}
+
+/// As `read_block`; with `pack`, a large entry of a sound, unprotected archive keeps its checked deflated data,
+/// marked with the size it inflates to, for the page to inflate.
+pub fn read_block_packed(path: &Path, password: Option<&str>, pack: bool) -> Result<Vec<u8>, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let (entries, protection, damage) = open_entries(&bytes, password)?;
+    if pack && protection_of(&bytes).is_none() {
+        if let Ok(parts) = read_archive_packed(&bytes) {
+            let parts = parts.iter().map(|part| match &part.deflated {
+                Some(range) if part.entry.data.len() >= PACK_FROM => (part.entry.name.as_str(), &bytes[range.clone()], Some(part.entry.data.len())),
+                _ => (part.entry.name.as_str(), part.entry.data.as_slice(), None),
+            });
+            return block_of(parts, None, None);
+        }
+    }
+    zip_block(&bytes, password)
+}
+
+/// A ZIP held in memory as a block, with the same limits as a file read from the disk; a version kept inside a document is one.
+pub fn zip_block(bytes: &[u8], password: Option<&str>) -> Result<Vec<u8>, String> {
+    let (entries, protection, damage) = open_entries(bytes, password)?;
+    block_of(entries.iter().map(|entry| (entry.name.as_str(), entry.data.as_slice(), None)), protection, damage)
+}
+
+/// A block from entries in order, each its name, its data and, when the data is deflated, the size it inflates to.
+fn block_of<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a [u8], Option<usize>)> + Clone,
+    protection: Option<Protection>,
+    damage: Option<String>,
+) -> Result<Vec<u8>, String> {
     let header = json!({
-        "entries": entries.iter()
-            .map(|entry| json!({ "name": entry.name, "size": entry.data.len() }))
+        "entries": entries.clone()
+            .map(|(name, data, inflated)| match inflated {
+                Some(inflated) => json!({ "name": name, "size": data.len(), "inflated": inflated }),
+                None => json!({ "name": name, "size": data.len() }),
+            })
             .collect::<Vec<_>>(),
         "damage": damage,
         "protection": protection.map(Protection::name),
@@ -72,19 +107,40 @@ pub fn read_block(path: &Path, password: Option<&str>) -> Result<Vec<u8>, String
     let header = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
     let header_len = u32::try_from(header.len()).map_err(|_| "too many entries".to_string())?;
 
-    let size: usize = entries.iter().map(|entry| entry.data.len()).sum();
+    let size: usize = entries.clone().map(|(_, data, _)| data.len()).sum();
     let mut out = Vec::with_capacity(12 + header.len() + size);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&header_len.to_le_bytes());
     out.extend_from_slice(&header);
-    for entry in &entries {
-        out.extend_from_slice(&entry.data);
+    for (_, data, _) in entries {
+        out.extend_from_slice(data);
     }
     Ok(out)
 }
 
-/// The parts of a `.grt` document, opened with the password when it is protected.
+/// The parts of a `.grt` document, opened with the password when it is protected, refused when a newer GRT wrote it.
 pub fn read_document(path: &Path, password: Option<&str>) -> Result<Vec<Entry>, String> {
+    let entries = read_document_parts(path, password)?;
+    readable_format(&entries).map_err(|version| {
+        format!(
+            "{} was saved by a newer GRT, in version {version} of the .grt format. This GRT reads up to version {}: update GRT to open it.",
+            path.display(),
+            grt_container::manifest::FORMAT_VERSION
+        )
+    })?;
+    Ok(entries)
+}
+
+/// Ok when this GRT reads the document's format; files without a manifest, from GRT 0.5 and before, are version 1.
+pub fn readable_format(entries: &[Entry]) -> Result<(), u64> {
+    let Some(manifest) = entries.iter().find(|e| e.name == "manifest.json") else { return Ok(()) };
+    let Ok(value) = serde_json::from_slice::<Value>(&manifest.data) else { return Ok(()) };
+    // GRT Tables wrote "version" before the manifest of every program had "format_version".
+    let version = value.get("format_version").or_else(|| value.get("version")).and_then(Value::as_u64).unwrap_or(1);
+    if version > u64::from(grt_container::manifest::FORMAT_VERSION) { Err(version) } else { Ok(()) }
+}
+
+fn read_document_parts(path: &Path, password: Option<&str>) -> Result<Vec<Entry>, String> {
     let stamp = stamp_of(path);
     if let (Some(stamp), Some(password)) = (&stamp, password) {
         let last = LAST_UNLOCKED.lock().map_err(|_| "The last document is unavailable".to_string())?;
@@ -190,14 +246,19 @@ pub fn unpack(block: &[u8]) -> io::Result<Vec<Outgoing>> {
     Ok(out)
 }
 
-/// Builds the ZIP for a block and writes it atomically, sealed when a protection is given.
-pub fn write_block(path: &Path, block: &[u8], seal: Option<(Protection, &str)>) -> Result<(), String> {
+/// The ZIP a block makes, unsealed, for a package kept inside another.
+pub fn block_zip(block: &[u8]) -> Result<Vec<u8>, String> {
     let entries = unpack(block).map_err(|e| e.to_string())?;
     let items: Vec<Item> = entries
         .iter()
         .map(|entry| Item { name: &entry.name, data: &entry.data, store: entry.store })
         .collect();
-    let zip = write_zip(&items).map_err(|e| e.to_string())?;
+    write_zip(&items).map_err(|e| e.to_string())
+}
+
+/// Builds the ZIP for a block and writes it atomically, sealed when a protection is given.
+pub fn write_block(path: &Path, block: &[u8], seal: Option<(Protection, &str)>) -> Result<(), String> {
+    let zip = block_zip(block)?;
     let bytes = match seal {
         Some((kind, password)) => lock(&zip, kind, password).map_err(lock_message)?,
         None => zip,

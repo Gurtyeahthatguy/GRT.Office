@@ -35,6 +35,12 @@ export function* runListsOf(block) {
   else if (block.runs) yield { runs: block.runs, itemIndex: null };
 }
 
+/** Words and characters of a document known only by its blocks, as the model counts them. */
+function countsOf(blocks) {
+  const text = blocks.flatMap((block) => [...runListsOf(block)].filter((list) => !list.caption).map((list) => runsText(list.runs))).join('\n');
+  return { words: text.split(/\s+/).filter(Boolean).length, characters: text.length };
+}
+
 /** The text of a paragraph with its objects shown as they read, for headings and references. */
 const plain = (runs) => runsText(runs).replaceAll(OBJECT, '').trim();
 
@@ -93,7 +99,15 @@ export function documentFields(model) {
     }
   }
   const headingIndex = new Map(headings.map((h) => [h.blockId, h]));
-  return { notes, seqs, bookmarks, headings, headingIndex, entries, footnotes, endnotes };
+  // What file name, statistics and user fields show, worked out once for a whole drawing.
+  // Counting the words walks the whole text, so it is done only when a statistics field asks.
+  let counts;
+  const context = {
+    userFields: model.userFields ?? {},
+    fileName: model.path ? String(model.path).split(/[\\/]/).pop() : null,
+    get counts() { counts ??= model.counts?.() ?? countsOf(model.blocks ?? []); return counts; },
+  };
+  return { notes, seqs, bookmarks, headings, headingIndex, entries, footnotes, endnotes, context };
 }
 
 /** What a reference shows, short of a page number, which only a laid-out document knows. */

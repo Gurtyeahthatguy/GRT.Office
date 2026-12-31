@@ -1,14 +1,14 @@
 /** Obsidian's Markdown to the editor's blocks and back, unchanged blocks written as they were read. */
 
 import { markdownParser } from '../markdown.js';
-import { normaliseRuns, makeBlock, normaliseTable, OBJECT } from '../editor/model.js';
+import { normaliseRuns, makeBlock, normaliseTable, OBJECT, nestedTableText } from '../editor/model.js';
 
 const HIGHLIGHT = '#fff3a8';
 
 // Parsing
 
 /** ==text==, Obsidian's highlight. */
-function highlightRule(state, silent) {
+export function highlightRule(state, silent) {
   const start = state.pos;
   const src = state.src;
   if (src.charCodeAt(start) !== 0x3D || src.charCodeAt(start + 1) !== 0x3D) return false;
@@ -34,7 +34,7 @@ function highlightRule(state, silent) {
 }
 
 /** `$x^2$` and `$$\\sum x$$`, Obsidian's formulas, as a token of their own. */
-function mathRule(state, silent) {
+export function mathRule(state, silent) {
   const { src, pos, posMax } = state;
   if (src.charCodeAt(pos) !== 0x24) return false;
   const display = src.charCodeAt(pos + 1) === 0x24;
@@ -56,8 +56,49 @@ function mathRule(state, silent) {
   return true;
 }
 
+/** `[[Note]]` and a bare web address, whose underscores and asterisks are part of a name and never emphasis. */
+function verbatimRule(state, silent) {
+  const { src, pos, posMax } = state;
+  const code = src.charCodeAt(pos);
+  let end = 0;
+  if (code === 0x5B && src.charCodeAt(pos + 1) === 0x5B) {
+    const link = /^\[\[[^[\]\n]+\]\](?!\()/.exec(src.slice(pos, posMax));
+    if (link) end = pos + link[0].length;
+  } else if (code === 0x3A && src.startsWith('://', pos) && /https?$/i.test(src.slice(Math.max(0, pos - 5), pos))) {
+    // The address stops where Markdown around it may go on, such as the bracket or the ~~ that closes it.
+    const rest = /^:\/\/(?:[\w\u0080-\uffff\-.:/?#@!&',;%+]|=(?!=)|~(?!~))+/.exec(src.slice(pos, posMax));
+    if (rest) end = pos + rest[0].replace(/_+$/, '').length;
+  }
+  if (!end) return false;
+  if (!silent) state.pending += src.slice(pos, end);
+  state.pos = end;
+  return true;
+}
+
+/** A line's end, the two spaces or the backslash of a hard break kept as they were written. */
+function lineEndRule(state, silent) {
+  const { src, pos, posMax } = state;
+  const code = src.charCodeAt(pos);
+  if (code === 0x5C && src.charCodeAt(pos + 1) === 0x0A) {
+    if (!silent) state.pending += '\\';
+    state.pos = pos + 1;
+    return true;
+  }
+  if (code !== 0x0A) return false;
+  if (!silent) state.push('softbreak', 'br', 0);
+  let next = pos + 1;
+  while (next < posMax && (src[next] === ' ' || src[next] === '\t')) next += 1;
+  state.pos = next;
+  return true;
+}
+
 function parser() {
   const md = markdownParser({ html: true }).enable(['table', 'strikethrough']);
+  // Addresses are written back as they were typed, not percent-encoded.
+  md.normalizeLink = (url) => url;
+  md.normalizeLinkText = (url) => url;
+  md.inline.ruler.before('newline', 'grt_line_end', lineEndRule);
+  md.inline.ruler.before('newline', 'grt_verbatim', verbatimRule);
   md.inline.ruler.before('escape', 'grt_math', mathRule);
   md.block.ruler.disable('reference');
   // Escapes and entities keep the characters they were written with.
@@ -67,6 +108,26 @@ function parser() {
 }
 
 let shared = null;
+
+/** A link's address and title as Markdown takes them, in angle brackets when a space or a loose bracket would end it. */
+function destination(href, title) {
+  let open = 0;
+  let loose = href === '' && !!title;
+  for (const ch of href) {
+    if (ch === '(') open += 1;
+    if (ch === ')') open -= 1;
+    if (open < 0 || ch === ' ' || ch === '<') loose = true;
+  }
+  const address = loose || open !== 0 ? `<${href.replace(/[<>]/g, '\\$&')}>` : href;
+  return `${address}${title ? ` "${title.replace(/"/g, '\\"')}"` : ''}`;
+}
+
+/** Code in a line with its backticks, set apart by spaces when it starts or ends with one of its own. */
+function codeSpan(token) {
+  const { content, markup } = token;
+  const apart = /^`|`$/.test(content) || (/^ .* $/s.test(content) && content.trim() !== '');
+  return apart ? `${markup} ${content} ${markup}` : `${markup}${content}${markup}`;
+}
 
 /** The runs a line of inline tokens makes, keeping what is not formatting as written. */
 function inlineRuns(children) {
@@ -89,25 +150,22 @@ function inlineRuns(children) {
       case 's_close': delete marks.strike; break;
       case 'mark_open': marks.highlight = HIGHLIGHT; break;
       case 'mark_close': delete marks.highlight; break;
-      case 'code_inline': add(`${token.markup}${token.content}${token.markup}`); break;
+      case 'code_inline': add(codeSpan(token)); break;
       case 'math_inline':
         runs.push({ text: OBJECT, object: { type: 'math', tex: token.content.trim(), ...(token.markup === '$$' ? { display: true } : {}) } });
         break;
       case 'html_inline': add(token.content); break;
       case 'link_open':
         links.push(token);
-        add('[');
+        add(token.markup === 'autolink' ? '<' : '[');
         break;
       case 'link_close': {
         const open = links.pop();
-        const href = open?.attrGet('href') ?? '';
-        const title = open?.attrGet('title');
-        add(`](${href}${title ? ` "${title}"` : ''})`);
+        add(open?.markup === 'autolink' ? '>' : `](${destination(open?.attrGet('href') ?? '', open?.attrGet('title'))})`);
         break;
       }
       case 'image': {
-        const title = token.attrGet('title');
-        add(`![${token.content}](${token.attrGet('src') ?? ''}${title ? ` "${title}"` : ''})`);
+        add(`![${token.content}](${destination(token.attrGet('src') ?? '', token.attrGet('title'))})`);
         break;
       }
       default:
@@ -143,15 +201,20 @@ function topLevel(tokens) {
   return out;
 }
 
-/** A list's items, when every one is a line of text, nested lists allowed; null when not. */
+/** A list's items, when every one is a line of text and each level is all numbers or all bullets; null when not. */
 function simpleList(tokens) {
   const items = [];
+  // Whether each level is numbered, as the lists nested in it say.
+  const numbered = [];
   let depth = -1;
   let open = null;
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
-    if (token.type === 'bullet_list_open' || token.type === 'ordered_list_open') depth += 1;
-    else if (token.type === 'bullet_list_close' || token.type === 'ordered_list_close') depth -= 1;
+    if (token.type === 'bullet_list_open' || token.type === 'ordered_list_open') {
+      depth += 1;
+      const ordered = token.type === 'ordered_list_open';
+      if ((numbered[depth] ??= ordered) !== ordered) return null;
+    } else if (token.type === 'bullet_list_close' || token.type === 'ordered_list_close') depth -= 1;
     else if (token.type === 'list_item_open') {
       open = { level: depth, runs: null, paragraphs: 0 };
       items.push(open);
@@ -165,7 +228,7 @@ function simpleList(tokens) {
     }
   }
   if (items.some((item) => item.level > 5)) return null;
-  return items.map((item) => ({ level: item.level, runs: item.runs ?? [{ text: '' }] }));
+  return { items: items.map((item) => ({ level: item.level, runs: item.runs ?? [{ text: '' }] })), numbered };
 }
 
 const TASK = /^\[([ xX])\] ?/;
@@ -216,8 +279,9 @@ function blocksOf(piece, lines) {
     return [block];
   }
   if (first.type === 'bullet_list_open' || first.type === 'ordered_list_open') {
-    const items = simpleList(piece.tokens);
-    if (!items) return raw();
+    const read = simpleList(piece.tokens);
+    if (!read) return raw();
+    const { items, numbered } = read;
     const tasks = items.map((item) => withoutTask(item.runs));
     const ordered = first.type === 'ordered_list_open';
     // A list of tasks and nothing else is a run of task blocks.
@@ -232,6 +296,7 @@ function blocksOf(piece, lines) {
     const block = makeBlock('list', { listType: ordered ? 'number' : 'bullet' });
     block.items = items;
     block.marker = first.markup;
+    if (numbered.some((level) => level !== ordered)) block.numbered = numbered;
     const start = Number(first.attrGet('start') ?? 1);
     if (ordered && start !== 1) block.start = start;
     const nested = source.find((line, i) => i > 0 && /^\s+([-*+]|\d+[.)])\s/.test(line));
@@ -239,7 +304,9 @@ function blocksOf(piece, lines) {
     return [block];
   }
   if (first.type === 'blockquote_open') {
-    const inner = piece.tokens.slice(1, -1);
+    const callout = /^\s*>[ \t]?\[!([^\]]+)\]([+-]?)[ \t]*(.*)$/.exec(source[0] ?? '');
+    // A callout's title is its first line: the lines under it are read alone, so a formula or code opened in the title takes none of them.
+    const inner = callout ? shared.parse(source.slice(1).map((line) => line.replace(/^ {0,3}>[ \t]?/, '')).join('\n'), {}) : piece.tokens.slice(1, -1);
     const paragraphs = [];
     for (let i = 0; i < inner.length; i += 1) {
       if (inner[i].type === 'paragraph_open') {
@@ -250,16 +317,12 @@ function blocksOf(piece, lines) {
       }
     }
     const joined = (list) => normaliseRuns(list.flatMap((runs, i) => (i === 0 ? runs : [{ text: '\n\n' }, ...runs])));
-    const head = paragraphs[0] ?? [{ text: '' }];
-    const callout = /^\s*>[ \t]?\[!([^\]]+)\]([+-]?)[ \t]*(.*)$/.exec(source[0] ?? '');
-    if (callout && paragraphs.length > 0) {
-      const text = head.map((r) => r.text).join('');
-      const rest = text.indexOf('\n') === -1 ? [] : sliceRuns(head, text.indexOf('\n') + 1);
+    if (callout) {
       const block = makeBlock('callout', { extra: { tone: calloutTone(callout[1]) } });
       block.calloutType = callout[1];
       block.fold = callout[2];
       block.title = callout[3];
-      block.runs = joined([rest, ...paragraphs.slice(1)].filter((runs) => runs.length > 0 && runs.some((r) => r.text !== '')));
+      block.runs = joined(paragraphs.filter((runs) => runs.length > 0 && runs.some((r) => r.text !== '')));
       return [block];
     }
     const block = makeBlock('quote');
@@ -267,6 +330,8 @@ function blocksOf(piece, lines) {
     return [block];
   }
   if (first.type === 'table_open') {
+    // Cells past the heading's are not shown by Markdown, but they are in the file: such a table is kept as it was written.
+    if (source.slice(2).some((line) => cellCount(line) > cellCount(source[0]))) return raw();
     // A table's rows, the heading row first; each cell its own line of text.
     const rows = [];
     let header = false;
@@ -296,17 +361,8 @@ function blocksOf(piece, lines) {
   return raw();
 }
 
-/** Runs from a character offset to the end. */
-function sliceRuns(runs, from) {
-  const out = [];
-  let at = 0;
-  for (const run of runs) {
-    const end = at + run.text.length;
-    if (end > from) out.push({ ...run, text: run.text.slice(Math.max(0, from - at)) });
-    at = end;
-  }
-  return normaliseRuns(out);
-}
+/** How many cells a line of a table has: the bars not escaped, without those at its two ends. */
+const cellCount = (line) => line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split(/(?<!\\)\|/).length;
 
 /** Obsidian's many callout types, as the three looks Notes draws. */
 export function calloutTone(type) {
@@ -338,6 +394,22 @@ function scalar(text) {
   if (DATE.test(value)) return { type: 'date', value };
   if (DATETIME.test(value)) return { type: 'datetime', value };
   return { type: 'text', value };
+}
+
+/** The items of a list written on one line, `[a, "b, c"]`: a comma between quotes divides nothing. */
+function flowItems(inner) {
+  const out = [];
+  let from = 0;
+  let quote = null;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') i += 1;
+      else if (ch === quote) quote = null;
+    } else if ((ch === '"' || ch === "'") && inner.slice(from, i).trim() === '') quote = ch;
+    else if (ch === ',') { out.push(inner.slice(from, i)); from = i + 1; }
+  }
+  return [...out, inner.slice(from)];
 }
 
 /**
@@ -374,7 +446,7 @@ export function readProperties(lines) {
       out.push({ key, type: 'text', value: null, lines: block });
     } else if (/^\[.*\]$/.test(rest.trim())) {
       const inner = rest.trim().slice(1, -1).trim();
-      out.push({ key, type: 'list', value: inner === '' ? [] : inner.split(',').map((item) => String(scalar(item).value)), lines: block });
+      out.push({ key, type: 'list', value: inner === '' ? [] : flowItems(inner).map((item) => String(scalar(item).value)), lines: block });
     } else if (/^[|>]/.test(rest.trim()) || /^[{&*!]/.test(rest.trim())) {
       out.push({ key, type: 'raw', value: null, lines: block });
     } else {
@@ -387,7 +459,7 @@ export function readProperties(lines) {
 
 function quoteIfNeeded(text) {
   const value = String(text ?? '');
-  const ambiguous = value === '' || /^[\s>|!&*{}[\],#?%@`'"-]/.test(value) || /: |\s#|\s$/.test(value)
+  const ambiguous = value === '' || /^[\s>|!&*{}[\],#?%@`'"-]/.test(value) || /:(\s|$)|\s#|\s$/.test(value)
     || /^(true|false|null|~|-?\d+(\.\d+)?)$/i.test(value) || DATE.test(value) || DATETIME.test(value);
   return ambiguous ? `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : value;
 }
@@ -420,8 +492,14 @@ export function readObsidianNote(text) {
   const source = String(text);
   const bom = source.startsWith('﻿') ? '﻿' : '';
   const body = bom ? source.slice(1) : source;
-  const eol = body.includes('\r\n') ? '\r\n' : '\n';
-  const lines = body.split(/\r?\n/);
+  const returns = body.split('\r\n').length - 1;
+  const feeds = body.split('\n').length - 1 - returns;
+  // A file with both line ends keeps each line's own: the carriage return stays with the lines that have it.
+  const mixed = returns > 0 && feeds > 0;
+  const eol = returns > 0 && !mixed ? '\r\n' : '\n';
+  const written = body.split(mixed ? '\n' : /\r?\n/);
+  // A carriage return alone is no line end here, though the parser would take it for one.
+  const lines = written.map((line) => line.replace(/\r$/, '').replace(/\r/g, ' '));
 
   let frontmatter = null;
   let offset = 0;
@@ -430,11 +508,12 @@ export function readObsidianNote(text) {
     const closeDots = lines.indexOf('...', 1);
     const end = [close, closeDots].filter((n) => n > 0).sort((a, b) => a - b)[0];
     if (end) {
-      frontmatter = { lines: lines.slice(1, end), close: lines[end] };
+      frontmatter = { lines: lines.slice(1, end), open: written[0], close: written[end] };
       offset = end + 1;
     }
   }
   const content = lines.slice(offset);
+  const asWritten = written.slice(offset);
   const tokens = shared.parse(content.join('\n'), {});
   const blocks = [];
   let previousEnd = 0;
@@ -446,22 +525,30 @@ export function readObsidianNote(text) {
     group += 1;
     made.forEach((block, i) => {
       block.md = {
-        group, size: made.length, index: i, sig: signature(block),
-        ...(i === 0 ? { gap: content.slice(previousEnd, piece.map[0]), source: content.slice(piece.map[0], end) } : {}),
+        group, size: made.length, index: i, sig: signature(block), kind: block.kind,
+        ...(i === 0 ? { gap: asWritten.slice(previousEnd, piece.map[0]), source: asWritten.slice(piece.map[0], end) } : {}),
       };
       blocks.push(block);
     });
     previousEnd = end;
   }
   const properties = frontmatter ? readProperties(frontmatter.lines) : [];
+  // Each property keeps its lines as the file has them.
+  let at = 1;
+  for (const property of properties) {
+    property.lines = written.slice(at, at + property.lines.length);
+    at += property.lines.length;
+  }
 
   return {
     blocks: blocks.length > 0 ? blocks : [makeBlock('paragraph')],
     properties: properties.map((p) => ({ key: p.key, type: p.type, value: p.value, ...(p.type === 'raw' ? { lines: p.lines } : {}) })),
     markdown: {
       bom, eol,
-      frontmatter: frontmatter ? { close: frontmatter.close, properties } : null,
-      trailing: content.slice(previousEnd),
+      // Whether lines written anew end with a carriage return of their own, in a file with both line ends.
+      ...(mixed && returns > feeds ? { returns: true } : {}),
+      frontmatter: frontmatter ? { open: frontmatter.open, close: frontmatter.close, properties } : null,
+      trailing: asWritten.slice(previousEnd),
     },
   };
 }
@@ -471,6 +558,8 @@ export function readObsidianNote(text) {
 function runsToMarkdown(runs) {
   return (runs ?? []).map((run) => {
     if (run.object?.type === 'math') return run.object.display ? `$$${run.object.tex ?? ''}$$` : `$${run.object.tex ?? ''}$`;
+    // A table pasted inside a cell is kept as its text, a cell's line apart by spaces.
+    if (run.object?.type === 'table') return nestedTableText(run.object).replace(/[\t\n]/g, ' ').replace(/[|\\]/g, '\\$&');
     if (run.object) return '';
     let text = run.text;
     if (text === '') return '';
@@ -507,25 +596,32 @@ function blockMarkdown(block) {
     }
     case 'code': {
       const text = (block.runs ?? []).map((r) => r.text).join('');
-      if (block.indented) return text.split('\n').map((line) => `    ${line}`).join('\n');
-      const fence = block.fence ?? '```';
+      if (block.indented) return text.split('\n').map((line) => (line === '' ? '' : `    ${line}`)).join('\n');
+      // The fence is made longer than any the text holds, which would end the block early.
+      const mark = (block.fence ?? '```')[0];
+      const inside = [...text.matchAll(mark === '~' ? /^ {0,3}(~{3,})/gm : /^ {0,3}(`{3,})/gm)].map((m) => m[1].length);
+      const fence = mark.repeat(Math.max((block.fence ?? '```').length, ...inside.map((n) => n + 1)));
       return `${fence}${block.language ?? ''}\n${text}\n${fence}`;
     }
     case 'list': {
       const ordered = block.listType === 'number';
       const indent = block.indent ?? '\t';
       const counters = [];
+      // Where each level starts: past the marker of the item it is in, which grows with its number.
+      const pads = [''];
       return (block.items ?? []).map((item) => {
         counters.length = item.level + 1;
         counters[item.level] = (counters[item.level] ?? (item.level === 0 ? (block.start ?? 1) : 1) - 1) + 1;
-        const marker = ordered ? `${counters[item.level]}${block.marker === ')' ? ')' : '.'}` : (block.marker && /^[-*+]$/.test(block.marker) ? block.marker : '-');
-        const pad = indent.repeat(item.level);
+        const marker = (block.numbered?.[item.level] ?? ordered) ? `${counters[item.level]}${block.marker === ')' ? ')' : '.'}` : (block.marker && /^[-*+]$/.test(block.marker) ? block.marker : '-');
+        const pad = pads[Math.min(item.level, pads.length - 1)];
+        pads.length = Math.min(item.level, pads.length - 1) + 1;
+        pads.push(pad + (indent.includes('\t') ? indent : ' '.repeat(Math.max(indent.length, marker.length + 1))));
         return prefixLines(runsToMarkdown(item.runs), `${pad}${marker} `, `${pad}${' '.repeat(marker.length + 1)}`);
       }).join('\n');
     }
     case 'todo': {
       const marker = block.marker && /^[-*+]$/.test(block.marker) ? block.marker : '-';
-      return prefixLines(runsToMarkdown(block.runs), `${marker} [${block.done ? 'x' : ' '}] `, '      ');
+      return prefixLines(runsToMarkdown(block.runs), `${marker} [${block.done ? 'x' : ' '}] `, '  ');
     }
     case 'embed': return `![[${block.target ?? ''}]]`;
     case 'table': {
@@ -542,6 +638,21 @@ function blockMarkdown(block) {
   }
 }
 
+const heads = (block) => block.kind === 'heading' && !(block.setext && untouched(block));
+const fenced = (block) => block.kind === 'code' && !block.indented;
+
+const untouched = (block) => !!block.md && block.md.sig === signature(block);
+
+/** Whether two blocks with no blank line between them were read so, neither made something else since. */
+const readTogether = (a, b) => !!a.md && !!b.md && b.md.index === 0 && b.md.group === a.md.group + 1 && a.md.index === a.md.size - 1
+  && a.md.kind === a.kind && b.md.kind === b.kind;
+
+/** Whether a block written right under another would become part of it. */
+const wouldJoin = (above, below) => !(heads(above) || fenced(above) || (above.kind !== 'raw' && (heads(below) || fenced(below))));
+
+/** Whether a fenced block as it was read has no closing fence, as the last one of a file may. */
+const openFence = (block) => fenced(block) && !(block.md.source.length > 1 && /^ {0,3}(`{3,}|~{3,})[ \t]*$/.test(block.md.source.at(-1)));
+
 const tight = (a, b) => a && b && ((a.kind === 'todo' && b.kind === 'todo') || (a.kind === 'list' && b.kind === 'list'));
 
 const isBlank = (block) => block.kind === 'paragraph' && (block.runs ?? []).every((r) => r.text === '');
@@ -553,40 +664,48 @@ const isBlank = (block) => block.kind === 'paragraph' && (block.runs ?? []).ever
 export function writeObsidianNote(note) {
   const meta = note.markdown ?? { bom: '', eol: '\n', frontmatter: null, trailing: [''] };
   const lines = [];
+  const made = (list) => (meta.returns ? list.map((line) => `${line}\r`) : list);
 
   const original = meta.frontmatter?.properties ?? [];
   const properties = note.properties ?? [];
   if (meta.frontmatter || properties.length > 0) {
-    lines.push('---');
+    lines.push(meta.frontmatter?.open ?? made(['---'])[0]);
     for (const property of properties) {
       const before = property.type === 'raw'
         ? original.find((p) => p.type === 'raw' && sameValue(p.lines, property.lines))
         : original.find((p) => p.key === property.key);
       if (before && before.type === property.type && sameValue(before.value, property.value)) lines.push(...before.lines);
-      else lines.push(...propertyLines(property));
+      else lines.push(...(property.type === 'raw' ? property.lines : made(propertyLines(property))));
     }
-    lines.push(meta.frontmatter?.close ?? '---');
+    lines.push(meta.frontmatter?.close ?? made(['---'])[0]);
   }
 
   const blocks = (note.blocks ?? []).filter((block, i, all) => !(all.length === 1 && isBlank(block) && !block.md));
   let emitted = 0;
+  // A block that lost its neighbour, or whose neighbour became something else, takes a blank line rather than run into it.
+  const spaced = (gap, i) => (gap.length === 0 && i > 0 && !readTogether(blocks[i - 1], blocks[i]) && !tight(blocks[i - 1], blocks[i])
+    && wouldJoin(blocks[i - 1], blocks[i]) ? made(['']) : gap);
   for (let i = 0; i < blocks.length; i += 1) {
     const block = blocks[i];
     const md = block.md;
     if (md && md.index === 0) {
       // A piece of the file that came through untouched is written as it was.
       const run = blocks.slice(i, i + md.size);
-      if (run.length === md.size && run.every((b, n) => b.md?.group === md.group && b.md.index === n && b.md.sig === signature(b))) {
-        lines.push(...md.gap, ...md.source);
+      if (run.length === md.size && run.every((b, n) => b.md?.group === md.group && b.md.index === n && untouched(b))
+        && !(i + md.size < blocks.length && openFence(block))) {
+        lines.push(...spaced(md.gap, i), ...md.source);
         emitted += 1;
         i += md.size - 1;
         continue;
       }
     }
-    const gap = md?.index === 0 ? md.gap : emitted === 0 ? [] : tight(blocks[i - 1], block) ? [] : [''];
-    lines.push(...gap, ...blockMarkdown(block).split('\n'));
+    const gap = md?.index === 0 ? spaced(md.gap, i) : emitted === 0 ? [] : tight(blocks[i - 1], block) ? [] : made(['']);
+    lines.push(...gap, ...made(blockMarkdown(block).split('\n')));
     emitted += 1;
   }
-  lines.push(...(meta.trailing ?? ['']));
+  const trailing = meta.trailing ?? [''];
+  // The last line of a file that ends without a line end has none of its own either.
+  if (meta.returns && trailing.length === 0 && lines.length > 0) lines.push(lines.pop().replace(/\r$/, ''));
+  lines.push(...trailing);
   return `${meta.bom ?? ''}${lines.join(meta.eol ?? '\n')}`;
 }

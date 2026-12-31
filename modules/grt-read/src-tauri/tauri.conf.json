@@ -1,10 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "GRT Read",
-  "version": "0.5.0",
+  "version": "1.0.0",
   "identifier": "org.grt.read",
   "build": {
-    "frontendDist": "../src"
+    "frontendDist": "../src",
+    "removeUnusedCommands": true
   },
   "app": {
     "withGlobalTauri": true,
@@ -23,6 +24,7 @@
     }
   },
   "bundle": {
+    "category": "Productivity",
     "active": true,
     "targets": [
       "deb",
@@ -42,7 +44,11 @@
       "icons/icon.ico"
     ],
     "linux": {
+      "rpm": {
+        "desktopTemplate": "desktop.hbs"
+      },
       "deb": {
+        "desktopTemplate": "desktop.hbs",
         "files": {
           "/etc/apparmor.d/usr.bin.grt-read": "apparmor/usr.bin.grt-read"
         },

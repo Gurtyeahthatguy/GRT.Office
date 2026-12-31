@@ -1,16 +1,23 @@
 /** Every change the document can undergo. */
 
 import {
-  normaliseRuns, splitRuns, sliceRuns, formatRuns, runsLength, makeBlock, itemIndices, isSolid, OBJECT,
+  normaliseRuns, splitRuns, sliceRuns, formatRuns, runsLength, runsText, makeBlock, itemIndices, itemsOf, isSolid, OBJECT,
 } from './model.js';
 import {
   point, collapsed, normalise, containersInRange, isCollapsed, lengthOf,
-  endOfPrevious,
+  endOfPrevious, besideOffset,
 } from './selection.js';
+import { trackedDeleteRange, trackedInsert, freshId } from './review.js';
 import { changeCase, stepSize } from '../text-case.js';
 
 /** A letter or digit of a word, apostrophes inside it included. */
 const WORD = /[\p{L}\p{N}'’]/u;
+
+/** Clears the way for what goes in: the selected text goes, or is marked as taken out while changes are recorded. */
+function cleared(model, selection) {
+  if (isCollapsed(selection)) return selection;
+  return collapsed(model.review?.recording ? trackedDeleteRange(model, selection) : deleteRange(model, selection));
+}
 
 /**
  * Inserts text at a collapsed selection, or over a range.
@@ -24,7 +31,7 @@ export function insertText(model, selection, text, marks = {}) {
   let at = selection;
   if (!isCollapsed(at)) at = collapsed(deleteRange(model, at));
 
-  const where = at.anchor;
+  const where = model.textPlace(at.anchor);
   const runs = model.runsOf(where.blockId, where.itemIndex);
   const [before, after] = splitRuns(runs, where.offset);
 
@@ -39,9 +46,7 @@ export function insertText(model, selection, text, marks = {}) {
 
 /** Puts an object in the text at the cursor, such as a note or a bookmark, and the cursor after it. */
 export function insertObject(model, selection, object) {
-  let at = selection;
-  if (!isCollapsed(at)) at = collapsed(deleteRange(model, at));
-  const where = at.anchor;
+  const where = model.textPlace(cleared(model, selection).anchor);
   const [before, after] = splitRuns(model.runsOf(where.blockId, where.itemIndex), where.offset);
   model.setRuns(where.blockId, [...before, { text: OBJECT, object }, ...after], where.itemIndex);
   return collapsed(point(where.blockId, where.offset + 1, where.itemIndex));
@@ -103,6 +108,20 @@ export function deleteRange(model, selection) {
     return point(first.blockId, first.from, first.itemIndex);
   }
 
+  // A picture or a contents the range starts on goes with it, and the text after the range keeps its paragraph.
+  if (isSolid(firstBlock)) {
+    for (const id of doomed) model.removeBlock(id);
+    if (isSolid(lastBlock)) model.insertBlock(makeBlock('paragraph'), model.indexOf(lastBlock.id) + 1);
+    else {
+      if (lastBlock.kind === 'list') lastBlock.items.splice(0, last.itemIndex ?? 0);
+      model.setRuns(lastBlock.id, tail, 0);
+    }
+    const next = isSolid(lastBlock) ? model.blocks[model.indexOf(lastBlock.id) + 1] : lastBlock;
+    model.removeBlock(firstBlock.id);
+    if (next !== lastBlock) model.removeBlock(lastBlock.id);
+    return point(next.id, 0, itemIndices(next)[0]);
+  }
+
   if (firstBlock?.kind === 'list' && lastBlock === firstBlock) {
     // Inside one list: keep the first item, drop the ones the range
     // swallowed.
@@ -110,6 +129,8 @@ export function deleteRange(model, selection) {
     firstBlock.items.splice(first.itemIndex + 1, last.itemIndex - first.itemIndex);
   } else {
     model.setRuns(first.blockId, [...head, ...tail], first.itemIndex);
+    // The range goes on past the list, so its items after the first are in it.
+    if (firstBlock?.kind === 'list') firstBlock.items.splice((first.itemIndex ?? 0) + 1);
 
     for (const id of doomed) model.removeBlock(id);
     if (lastBlock && lastBlock !== firstBlock) {
@@ -132,7 +153,7 @@ export function deleteBackward(model, selection) {
 
   const at = selection.anchor;
   if (at.offset > 0) {
-    const from = point(at.blockId, at.offset - 1, at.itemIndex);
+    const from = point(at.blockId, besideOffset(runsText(model.runsOf(at.blockId, at.itemIndex)), at.offset, -1), at.itemIndex);
     return collapsed(deleteRange(model, { anchor: from, focus: at }));
   }
 
@@ -162,8 +183,15 @@ export function deleteForward(model, selection) {
   const length = lengthOf(model, block, at.itemIndex);
 
   if (at.offset < length) {
-    const to = point(at.blockId, at.offset + 1, at.itemIndex);
+    const to = point(at.blockId, besideOffset(runsText(model.runsOf(at.blockId, at.itemIndex)), at.offset, 1), at.itemIndex);
     return collapsed(deleteRange(model, { anchor: at, focus: to }));
+  }
+
+  // On a picture or a contents it is that which goes, not the text after it.
+  if (isSolid(block)) {
+    const next = model.blocks[model.indexOf(block.id) + 1] ?? model.insertBlock(makeBlock('paragraph'));
+    model.removeBlock(block.id);
+    return collapsed(point(next.id, 0, itemIndices(next)[0]));
   }
 
   // At the end: pull the next container up into this one.
@@ -230,15 +258,15 @@ function mergeBackward(model, at, previous) {
 
 /** Splits a block at the cursor. */
 export function splitBlock(model, selection) {
-  let at = selection;
-  if (!isCollapsed(at)) at = collapsed(deleteRange(model, at));
+  const at = cleared(model, selection);
 
   const where = at.anchor;
   const block = model.block(where.blockId);
   if (!block) return at;
 
   // Enter in a cell starts a new line in it.
-  if (block.kind === 'table') return insertText(model, at, '\n');
+  if (block.kind === 'table') return model.review?.recording ? trackedInsert(model, at, '\n') : insertText(model, at, '\n');
+  if (isSolid(block)) return collapsed(model.textPlace(where));
 
   const runs = model.runsOf(where.blockId, where.itemIndex);
   const [before, after] = splitRuns(runs, where.offset);
@@ -306,7 +334,19 @@ export function hasFormat(model, selection, mark) {
 /** Sets the kind and style of every block the selection touches. */
 export function setBlockKind(model, selection, kind, options = {}) {
   const touched = blocksInRange(model, selection);
+  const lists = new Map(touched.map((id) => [id, model.block(id)]).filter(([, b]) => b?.kind === 'list').map(([id, b]) => [id, b.items.map((item) => runsLength(item.runs))]));
   for (const id of touched) model.setBlockKind(id, kind, options);
+  if (kind !== 'list' && lists.size) {
+    // The caret stays in its item, now a paragraph of its own or a line of the code.
+    const settle = (p) => {
+      const lengths = lists.get(p.blockId);
+      if (!lengths || model.block(p.blockId)?.kind === 'list') return p;
+      const item = p.itemIndex ?? 0;
+      if (kind === 'code') return point(p.blockId, p.offset + lengths.slice(0, item).reduce((a, b) => a + b + 1, 0));
+      return point(model.blocks[model.indexOf(p.blockId) + item]?.id ?? p.blockId, p.offset);
+    };
+    return { anchor: settle(selection.anchor), focus: settle(selection.focus) };
+  }
   if (kind !== 'list' || touched.length < 2) return selection;
   // Paragraphs made a list together become one list, not a list each, so it counts on and its items move among themselves.
   const moved = new Map();
@@ -360,7 +400,7 @@ export function indentList(model, selection, delta) {
 
 /** Inserts a block that is not text. */
 export function insertBlockAt(model, selection, block, { enter = false } = {}) {
-  const at = isCollapsed(selection) ? selection.anchor : deleteRange(model, selection);
+  const at = cleared(model, selection).anchor;
   const index = model.indexOf(at.blockId);
   const current = model.block(at.blockId);
 
@@ -379,12 +419,69 @@ export function insertBlockAt(model, selection, block, { enter = false } = {}) {
   return collapsed(point(next ? next.id : created.id, 0));
 }
 
-/** Replaces the selection with pasted content. */
-export function insertBlocks(model, selection, blocks) {
-  if (blocks.length === 0) return selection;
+/** Pasted blocks marked as text put in, while changes are recorded. */
+function recordedBlocks(blocks) {
+  const id = freshId('i');
+  const mark = (runs) => (runs ?? []).map((run) => (run.object?.type === 'comment' ? run : { ...run, ins: id }));
+  return structuredClone(blocks).map((block) => {
+    for (const item of itemsOf(block) ?? []) if (!item.covered) item.runs = mark(item.runs);
+    if (block.runs) block.runs = mark(block.runs);
+    return block;
+  });
+}
 
-  let at = selection;
-  if (!isCollapsed(at)) at = collapsed(deleteRange(model, at));
+/** Pasted text and tables as the lines of a cell, or null when a picture or the like is among them. */
+function cellRuns(blocks) {
+  const out = [];
+  for (const block of blocks) {
+    if (isSolid(block)) return null;
+    const lines = block.kind === 'table' ? [[{ text: OBJECT, object: { type: 'table', rows: block.rows, widths: block.widths, borders: block.borders } }]]
+      : block.kind === 'list' ? block.items.map((item) => item.runs) : [block.runs ?? []];
+    for (const runs of lines) out.push(...(out.length ? [{ text: '\n' }] : []), ...runs);
+  }
+  return out;
+}
+
+/** How a list looks, for its second half once split. */
+const keptList = (list) => Object.fromEntries(['style', 'align', 'para', 'format', 'bullet'].filter((key) => list[key] !== undefined).map((key) => [key, structuredClone(list[key])]));
+
+/** Pastes into a list: paragraphs and lists as items where the cursor is, anything else between the list's two halves. */
+function insertIntoList(model, where, blocks) {
+  const list = model.block(where.blockId);
+  const item = list.items[where.itemIndex ?? 0];
+  const [before, after] = splitRuns(item.runs, where.offset);
+  const head = list.items.slice(0, where.itemIndex ?? 0);
+  const rest = list.items.slice((where.itemIndex ?? 0) + 1);
+  if (runsLength(before) > 0) head.push({ ...item, runs: normaliseRuns(before) });
+  if (runsLength(after) > 0) rest.unshift({ level: item.level, runs: normaliseRuns(after) });
+  model.dirty = true;
+
+  if (blocks.every((block) => block.kind === 'paragraph' || block.kind === 'list')) {
+    const added = blocks.flatMap((block) => (block.kind === 'list' ? block.items : [{ level: item.level, runs: normaliseRuns(block.runs) }]));
+    list.items = [...head, ...structuredClone(added), ...rest];
+    const last = head.length + added.length - 1;
+    return collapsed(point(list.id, runsLength(list.items[last].runs), last));
+  }
+
+  let index = model.indexOf(list.id) + 1;
+  let last = null;
+  for (const block of blocks) {
+    last = model.insertBlock(structuredClone(block), index);
+    index += 1;
+  }
+  if (rest.length) model.insertBlock({ ...makeBlock('list', { listType: list.listType }), ...keptList(list), items: rest }, index);
+  if (head.length) list.items = head;
+  else model.removeBlock(list.id);
+  const next = model.blocks[model.indexOf(last.id) + 1] ?? model.insertBlock(makeBlock('paragraph'));
+  return collapsed(point(next.id, 0, itemIndices(next)[0]));
+}
+
+/** Replaces the selection with pasted content. */
+export function insertBlocks(model, selection, pasted) {
+  if (pasted.length === 0) return selection;
+
+  const at = cleared(model, selection);
+  const blocks = model.review?.recording ? recordedBlocks(pasted) : pasted;
 
   // A single paragraph pastes as text, so pasting mid-sentence does not break
   // the paragraph in two.
@@ -393,6 +490,21 @@ export function insertBlocks(model, selection, blocks) {
   }
 
   const where = at.anchor;
+  const into = model.block(where.blockId);
+  if (into?.kind === 'list') return insertIntoList(model, where, blocks);
+  if (into?.kind === 'table') {
+    const runs = cellRuns(blocks);
+    if (runs) return insertRuns(model, at, runs);
+    // A cell holds no picture, so all of it goes after the table.
+    let index = model.indexOf(into.id) + 1;
+    let last = null;
+    for (const block of blocks) {
+      last = model.insertBlock(structuredClone(block), index);
+      index += 1;
+    }
+    return collapsed(point(last.id, isSolid(last) ? 0 : runsLength(model.runsOf(last.id)), itemIndices(last)[0]));
+  }
+
   const tailSelection = splitBlock(model, at);
   let index = model.indexOf(tailSelection.anchor.blockId);
   let last = null;
@@ -413,7 +525,7 @@ export function insertBlocks(model, selection, blocks) {
 
 /** Inserts formatted runs at a collapsed selection. */
 export function insertRuns(model, selection, runs) {
-  const where = selection.anchor;
+  const where = model.textPlace(selection.anchor);
   const existing = model.runsOf(where.blockId, where.itemIndex);
   const [before, after] = splitRuns(existing, where.offset);
   const added = normaliseRuns(runs);

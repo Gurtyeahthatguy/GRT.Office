@@ -1,10 +1,11 @@
 [package]
 name = "grt-graphs"
-version = "0.5.0"
+version = "1.0.0"
 description = "Local editor for diagrams, graphs and node networks"
 authors = ["GRT Project"]
 license = "MIT"
 edition = "2021"
+publish = false
 
 [lib]
 name = "grt_graphs_lib"
@@ -22,7 +23,7 @@ percent-encoding = "2"
 
 # The shared core.
 grt-container = { path = "../../../core/grt-container" }
-grt-app = { path = "../../../core/grt-app", features = ["everywhere", "spelling"] }
+grt-app = { path = "../../../core/grt-app", features = ["everywhere", "spelling", "hyphenation"] }
 
 [profile.release]
 opt-level = "z"

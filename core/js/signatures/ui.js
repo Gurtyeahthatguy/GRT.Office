@@ -69,10 +69,10 @@ export function signatureLine(s) {
   return `${who}: valid${s.trusted ? ', from a trusted authority' : ', but its authority is not among the trusted ones'}`;
 }
 
-/** What a losses list says about a signed file: GRT checks signatures and does not make them, so saving drops them. */
+/** What a losses list says about a signed file: GRT signs PDFs only, so saving a document drops its signatures. */
 export function signatureLoss(results) {
   if (!results.length) return null;
-  return `${results.map(signatureLine).join('; ')}. GRT checks digital signatures and does not make them: saving over the file removes them`;
+  return `${results.map(signatureLine).join('; ')}. GRT checks the signatures of documents and signs only PDFs: saving over the file removes them`;
 }
 
 const when = (date) => (date instanceof Date && !Number.isNaN(date.getTime()) ? date.toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : 'not given');

@@ -7,11 +7,11 @@
   --bg-sunken: #e4e4e7;
   --border: #d4d4d8;
   --text: #18181b;
-  --text-dim: #6b7280;
-  --accent: #1f6feb;
+  --text-dim: #565c68;
+  --accent: #1a5cc8;
   --accent-text: #ffffff;
-  --danger: #c53030;
-  --ok: #1a7f37;
+  --danger: #b32828;
+  --ok: #166a2d;
   --mark: #fde68a;
   --rule: #e4e4e7;
   --scrim: rgba(0, 0, 0, 0.45);
@@ -28,8 +28,8 @@
     --text: #e6e6e6;
     --text-dim: #9aa0a6;
     --accent: #4a9eff;
-    --accent-text: #ffffff;
-    --danger: #e5534b;
+    --accent-text: #0d1420;
+    --danger: #ff8078;
     --ok: #3fb950;
     --mark: #6b5a1e;
     --rule: #2f3236;
@@ -46,8 +46,8 @@
   --text: #e6e6e6;
   --text-dim: #9aa0a6;
   --accent: #4a9eff;
-  --accent-text: #ffffff;
-  --danger: #e5534b;
+  --accent-text: #0d1420;
+  --danger: #ff8078;
   --ok: #3fb950;
   --mark: #6b5a1e;
   --rule: #2f3236;
@@ -70,6 +70,7 @@
   --mark: #efd78f;
   --rule: #dccfae;
   --scrim: rgba(40, 30, 15, 0.45);
+  color-scheme: light;
 }
 
 /* Gold: a warm, low-contrast light theme. */
@@ -79,14 +80,15 @@
   --bg-sunken: #e8dec8;
   --border: #d6c8a8;
   --text: #2e2519;
-  --text-dim: #7a6a4f;
-  --accent: #a67c00;
-  --danger: #a33a2a;
-  --ok: #5c7a1e;
+  --text-dim: #655739;
+  --accent: #765700;
+  --danger: #9a3325;
+  --ok: #4a6316;
   --accent-text: #ffffff;
   --mark: #f0d79a;
   --rule: #e3d7bd;
   --scrim: rgba(40, 30, 10, 0.45);
+  color-scheme: light;
 }
 
 /* Purple: a deep dark theme. */
@@ -101,10 +103,47 @@
   --accent: #b388ff;
   --danger: #ff6b81;
   --ok: #5bd68a;
-  --accent-text: #ffffff;
+  --accent-text: #191324;
   --mark: #4a3570;
   --rule: #332948;
   --scrim: rgba(0, 0, 0, 0.6);
+}
+
+/* High contrast: white on black, yellow for what can be chosen, every edge drawn. */
+:root[data-theme="contrast"] {
+  color-scheme: dark;
+  --bg: #000000;
+  --bg-raised: #000000;
+  --bg-sunken: #000000;
+  --border: #ffffff;
+  --text: #ffffff;
+  --text-dim: #e6e6e6;
+  --accent: #ffff00;
+  --danger: #ff7070;
+  --ok: #5cff5c;
+  --accent-text: #000000;
+  --mark: #0037c8;
+  --rule: #ffffff;
+  --scrim: rgba(0, 0, 0, 0.8);
+}
+:root[data-theme="contrast"] :focus-visible { outline: 3px solid #ffff00; outline-offset: 2px; }
+
+/* Solarized: Ethan Schoonover's dark palette, its colours lightened where text needs to be read. */
+:root[data-theme="solarized"] {
+  color-scheme: dark;
+  --bg: #002b36;
+  --bg-raised: #073642;
+  --bg-sunken: #00212b;
+  --border: #586e75;
+  --text: #eee8d5;
+  --text-dim: #93a1a1;
+  --accent: #4ba3e3;
+  --danger: #ff7a75;
+  --ok: #9cb200;
+  --accent-text: #002b36;
+  --mark: #5c4b00;
+  --rule: #0b4250;
+  --scrim: rgba(0, 20, 26, 0.6);
 }
 
 /* Sizes are the same in every theme. */
@@ -151,9 +190,10 @@ button {
   min-height: var(--control-height);
   padding: 3px 10px;
   cursor: default;
+  white-space: nowrap;
 }
 button:hover:not(:disabled) { background: var(--bg-sunken); }
-button:disabled { opacity: 0.45; }
+button:disabled { opacity: 0.6; }
 button.primary, button.active { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 button.danger { color: var(--danger); border-color: var(--danger); background: transparent; }
 
@@ -166,6 +206,21 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="
   min-height: var(--control-height);
   padding: 3px 7px;
 }
+/* The list a choice opens takes the theme too, where the webview draws it from the page. */
+option, optgroup { color: var(--text); background: var(--bg-raised); }
+
+/* Dropdowns are drawn here and not by the system, whose own colours can differ from the theme's. */
+select:not([multiple]):not([size]) {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 26px;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: right 14px center, right 9px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+
+::placeholder { color: var(--text-dim); opacity: 1; }
 textarea { min-height: 0; }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 
@@ -248,6 +303,31 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 .formula-group summary { cursor: default; font-size: var(--text-small); color: var(--text-dim); }
 .formula-group[open] { flex-basis: 100%; }
 .formula-group button { min-width: 2.4em; margin: 2px; font-size: var(--text-small); }
+/* The formula editor: Math's menus, toolbar, status bar and sheets inside the dialog. */
+.fe { position: relative; }
+.panel:has(.fe) { width: min(780px, 94vw); box-sizing: border-box; }
+.fe-menubar { display: flex; gap: 2px; margin-bottom: 6px; }
+.fe-menubar button { background: none; border: none; padding: 3px 8px; border-radius: 4px; }
+.fe-menubar button:hover, .fe-menubar button:focus { background: var(--bg-hover, rgba(0, 0, 0, 0.06)); }
+.fe-menu { position: absolute; top: 28px; z-index: 5; display: flex; flex-direction: column; min-width: 190px; padding: 4px; background: var(--bg-raised); border: 1px solid var(--border); border-radius: 6px; box-shadow: var(--shadow-raised); }
+.fe-menu button { text-align: left; background: none; border: none; padding: 4px 10px; border-radius: 4px; }
+.fe-menu button:hover:not([disabled]), .fe-menu button:focus { background: var(--bg-hover, rgba(0, 0, 0, 0.06)); }
+.fe-menu hr { border: none; border-top: 1px solid var(--border); margin: 3px 0; }
+.fe-toolbar { flex-wrap: wrap; margin-bottom: 6px; }
+.fe-main.fe-side { display: grid; grid-template-columns: minmax(0, 1fr) 220px; gap: 12px; }
+.fe-main.fe-side .formula-elements { max-height: 50vh; overflow: auto; align-content: flex-start; }
+.formula-preview { overflow: auto; min-height: 60px; }
+.fe-status { font-size: var(--text-small); color: var(--text-dim); border-top: 1px solid var(--border); padding-top: 4px; margin-bottom: 6px; }
+.fe-sheet { position: absolute; inset: 24px 8% auto; z-index: 6; padding: 12px 14px; background: var(--bg-raised); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow-raised); max-height: 70vh; overflow: auto; }
+.fe-sheet h3 { margin: 0 0 8px; font-size: var(--text-base, 14px); }
+.fe-sheet-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+.fe-sheet-actions .fe-default { margin-right: auto; }
+.fe-grid { border-collapse: collapse; }
+.fe-grid th, .fe-grid td { padding: 3px 6px; text-align: left; font-weight: normal; }
+.fe-field { display: flex !important; align-items: center; justify-content: space-between; gap: 10px; }
+.fe-field input { width: 7em; }
+.fe-user-item { display: inline-flex; }
+.panel.fe-full { width: 100vw; height: 100vh; max-height: 100vh; max-width: 100vw; border-radius: 0; box-sizing: border-box; }
 
 /* The template manager's list. */
 .template-list { max-height: 50vh; overflow-y: auto; display: grid; gap: 6px; }
@@ -328,7 +408,7 @@ u .effect-overline, .effect-overline u { text-decoration-line: underline overlin
 .icon-button { width: 28px; height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-color: transparent; }
 .icon-button:hover:not(:disabled) { border-color: var(--border); background: var(--bg-sunken, rgba(127, 127, 127, 0.12)); }
 .icon-button[aria-pressed="true"] { background: rgba(37, 99, 235, 0.16); border-color: var(--accent); }
-.icon-button:disabled { opacity: 0.38; }
+.icon-button:disabled { opacity: 0.6; }
 .grt-icon { display: block; }
 .grt-letter { font-size: 15px; line-height: 16px; min-width: 16px; text-align: center; }
 .statusbar { flex: 0 0 auto; display: flex; align-items: center; gap: 0; min-height: 24px; padding: 0 8px; font-size: 12px; color: var(--text-dim); background: var(--bg-raised); border-top: 1px solid var(--border); overflow: hidden; }
@@ -344,7 +424,7 @@ button.status-field:hover { color: var(--text); background: var(--bg-sunken, rgb
 .live-preview-button::after { content: '▾'; position: absolute; right: 8px; color: var(--text-dim); }
 .live-preview-list { max-height: 60vh; overflow-y: auto; z-index: 60; }
 .live-preview-list [role="option"] { padding: 4px 12px; cursor: default; white-space: nowrap; }
-.live-preview-list [role="option"].active { background: var(--accent); color: #fff; }
+.live-preview-list [role="option"].active { background: var(--accent); color: var(--accent-text); }
 
 /* Drawing objects: the handles and marks the drawing layer puts over a page, in every program. */
 .draw-overlay { position: absolute; inset: 0; pointer-events: none; z-index: 1000000; }
@@ -353,10 +433,10 @@ button.status-field:hover { color: var(--text); background: var(--bg-sunken, rgb
   position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px; background: var(--bg-raised, #fff);
   border: 2px solid var(--accent); border-radius: 2px; pointer-events: auto; cursor: nwse-resize; box-sizing: border-box;
 }
-.handle-ne, .handle-sw { cursor: nesw-resize; }
-.handle-n, .handle-s { cursor: ns-resize; }
-.handle-e, .handle-w { cursor: ew-resize; }
-.handle-rotate { border-radius: 50%; cursor: grab; }
+.draw-overlay .handle-ne, .draw-overlay .handle-sw { cursor: nesw-resize; }
+.draw-overlay .handle-n, .draw-overlay .handle-s { cursor: ns-resize; }
+.draw-overlay .handle-e, .draw-overlay .handle-w { cursor: ew-resize; }
+.draw-overlay .handle-rotate { border-radius: 50%; cursor: grab; }
 .handle-adjust { background: #f6c900 !important; border-color: #8a6d00 !important; transform: rotate(45deg); cursor: pointer !important; }
 .handle-node { background: #fff !important; cursor: move !important; }
 .handle-control { width: 9px !important; height: 9px !important; margin: -4.5px 0 0 -4.5px !important; border-radius: 50% !important; cursor: move !important; }
@@ -415,3 +495,65 @@ button.status-field:hover { color: var(--text); background: var(--bg-sunken, rgb
 .deck-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); gap: 6px; padding: 8px; }
 .deck-gallery button { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 4px; border: 1px solid var(--border, #ccc); border-radius: 4px; background: var(--bg, #fff); cursor: pointer; font-size: 10px; color: var(--text-dim, #555); }
 .deck-gallery svg { width: 40px; height: 30px; }
+
+/* The guide, opened with F1 beside the document. */
+.grt-help { position: fixed; top: 0; right: 0; bottom: 0; width: min(420px, 90vw); z-index: 900; display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; background: var(--bg-raised, #fff); color: var(--text, #111); border-left: 1px solid var(--border, #ccc); box-shadow: -4px 0 16px rgba(0, 0, 0, 0.12); overflow: hidden; }
+.grt-help header { display: flex; align-items: center; justify-content: space-between; }
+.grt-help h1 { font-size: 15px; margin: 0; }
+.grt-help-close { border: none; background: none; font-size: 20px; line-height: 1; color: var(--text-dim, #666); cursor: pointer; padding: 2px 6px; border-radius: 4px; }
+.grt-help-close:hover, .grt-help-close:focus-visible { background: var(--bg-sunken, #eee); color: var(--text, #111); }
+.grt-help-search { padding: 5px 8px; border: 1px solid var(--border, #ccc); border-radius: 4px; background: var(--bg, #fff); color: inherit; }
+.grt-help-topics { list-style: none; margin: 0; padding: 0 0 6px; display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--rule, #eee); max-height: 38vh; overflow-y: auto; flex-shrink: 0; }
+.grt-help-topics button { border: 1px solid var(--border, #ccc); background: var(--bg, #fff); color: inherit; border-radius: 12px; padding: 2px 10px; font-size: 12px; cursor: pointer; }
+.grt-help-topics button:hover, .grt-help-topics button:focus-visible { border-color: var(--accent, #3a7bd5); }
+.grt-help-page { overflow: auto; flex: 1; font-size: 13px; line-height: 1.5; }
+.grt-help-page h2 { font-size: 14px; margin: 4px 0 8px; }
+.grt-help-page table { border-collapse: collapse; width: 100%; }
+.grt-help-page td { padding: 3px 6px; border-bottom: 1px solid var(--rule, #eee); vertical-align: top; }
+.grt-help-see button { border: none; background: none; padding: 0; font: inherit; color: var(--accent, #3a7bd5); text-decoration: underline; cursor: pointer; }
+.grt-help-page kbd { font: 12px ui-monospace, monospace; padding: 1px 5px; border: 1px solid var(--border, #ccc); border-radius: 3px; background: var(--bg, #f6f6f6); white-space: nowrap; }
+
+/* Documents in tabs: the strip shows once a window holds two or more. */
+.grt-tabs { flex: 0 0 auto; display: flex; align-items: stretch; gap: 1px; overflow-x: auto; background: var(--bg-sunken); border-bottom: 1px solid var(--border); font: var(--text-small)/1.2 var(--font-ui); user-select: none; }
+.grt-tab { display: flex; align-items: center; gap: var(--space-1); max-width: 14rem; min-width: 6rem; padding: var(--space-1) var(--space-2); color: var(--text-dim); cursor: default; border-top: 2px solid transparent; }
+.grt-tab.active { background: var(--bg); color: var(--text); border-top-color: var(--accent); }
+.grt-tab:hover:not(.active) { background: var(--bg-raised); }
+.grt-tab-name { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.grt-tab-close, .grt-tab-new { border: 0; background: none; color: inherit; padding: 0 var(--space-1); border-radius: var(--radius); font: inherit; line-height: 1.4; }
+.grt-tab-close:hover, .grt-tab-new:hover { background: var(--bg-raised); color: var(--text); }
+.grt-tab-new { align-self: center; margin-left: var(--space-1); }
+
+/* Help > What's This?: the pointer asks, and a bubble answers. */
+body.whats-this, body.whats-this * { cursor: help !important; }
+.whats-this-bubble {
+  position: fixed; z-index: 10000; max-width: 300px; padding: 6px 9px; border-radius: 6px;
+  background: var(--bg-raised, #fff); color: var(--text, #222); border: 1px solid var(--border, #ccc);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); font-size: 12px; line-height: 1.4;
+}
+
+/* An empty paragraph is a line high, as in a word processor, so it shows and the caret can stand in it. */
+.surface :is(p, h1, h2, h3, h4, h5, h6, blockquote, pre).block:empty,
+.surface li[data-item]:empty { min-height: 1.2em; min-height: 1lh; }
+
+/* Writing mode: the text alone, the line being written in the middle, the other paragraphs dimmed if asked. */
+.writing-surface [data-block] { transition: opacity 0.15s; }
+.writing-dim .writing-surface.writing-focused [data-block] { opacity: 0.3; }
+.writing-dim .writing-surface.writing-focused [data-block] [data-block],
+.writing-dim .writing-surface.writing-focused .writing-holds,
+.writing-dim .writing-surface.writing-focused .writing-current { opacity: 1; }
+.writing-dim .writing-surface.writing-focused .writing-holds [data-block]:not(.writing-current):not(.writing-holds) { opacity: 0.3; }
+.writing-typewriter .writing-scroll::before,
+.writing-typewriter .writing-scroll::after { content: ''; display: block; flex: 0 0 auto; height: 45vh; }
+.writing-strip {
+  position: fixed; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 40;
+  display: flex; align-items: center; gap: 12px; padding: 4px 12px; border-radius: 999px;
+  background: var(--bg-raised); color: var(--text-dim); border: 1px solid var(--border);
+  font-size: 12px;
+}
+.writing-strip[hidden], .writing-strip [hidden] { display: none; }
+.writing-strip progress { width: 120px; height: 6px; }
+.writing-strip.reached .writing-words { color: var(--ok); }
+.writing-strip .writing-readability:empty, .writing-strip .writing-words:empty { display: none; }
+.writing-table { border-collapse: collapse; }
+.writing-table th { text-align: left; font-weight: 500; padding: 3px 16px 3px 0; color: var(--text-dim); }
+.writing-table td { padding: 3px 0; }

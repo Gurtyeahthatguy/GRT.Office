@@ -5,6 +5,7 @@
 
 import { normaliseRuns, sliceRuns, makeBlock } from './model.js';
 import { freshId } from './review.js';
+import { makeId } from './ids.js';
 
 /** The longest sequence two lists share, as pairs of indices; the work is bounded, past it nothing is paired. */
 export function commonPairs(a, b, same = (x, y) => x === y, limit = 25_000_000) {
@@ -90,21 +91,25 @@ export function compareInto(model, other, mode = 'compare') {
   const gone = (block) => {
     if (!TEXT_KINDS.has(block.kind)) {
       counts.untouched += 1;
-      return null;
+      // Merging, the older one is this document: what the other copy lacks stays.
+      return mode === 'merge' ? structuredClone(block) : null;
     }
     counts.deleted += 1;
     const copy = makeBlock(block.kind === 'heading' ? 'heading' : 'paragraph', block.kind === 'heading' ? { level: block.level } : {});
     copy.style = block.style;
+    if (mode === 'merge') copy.id = block.id;
     copy.runs = normaliseRuns((block.runs ?? []).filter((r) => !r.object).map((r) => ({ ...plain(r), del: ids.del })));
     return copy;
   };
+  // What comes from the other copy takes an id of its own, as both may use the same.
+  const fresh = mode === 'merge' ? () => ({ id: makeId('b') }) : () => ({});
   const added = (block) => {
     if (!TEXT_KINDS.has(block.kind)) {
       counts.untouched += 1;
-      return structuredClone(block);
+      return { ...structuredClone(block), ...fresh() };
     }
     counts.inserted += 1;
-    return { ...structuredClone(block), runs: normaliseRuns((block.runs ?? []).map((r) => (r.object ? r : { ...plain(r), ins: ids.ins }))) };
+    return { ...structuredClone(block), ...fresh(), runs: normaliseRuns((block.runs ?? []).map((r) => (r.object ? r : { ...plain(r), ins: ids.ins }))) };
   };
   let i = 0;
   let j = 0;
@@ -117,6 +122,7 @@ export function compareInto(model, other, mode = 'compare') {
         const block = structuredClone(b);
         block.runs = diffRuns(a.runs ?? [], b.runs ?? [], ids);
         if (changed(block)) counts.inserted += 1;
+        if (mode === 'merge') block.id = a.id;
         result.push(block);
       } else {
         const lost = gone(a);
@@ -134,7 +140,7 @@ export function compareInto(model, other, mode = 'compare') {
   };
   for (const [pi, pj] of pairs) {
     between(pi, pj);
-    result.push(structuredClone(newer[pj]));
+    result.push({ ...structuredClone(newer[pj]), ...(mode === 'merge' ? { id: older[pi].id } : {}) });
     i = pi + 1;
     j = pj + 1;
   }

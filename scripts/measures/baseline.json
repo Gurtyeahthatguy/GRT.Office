@@ -1,0 +1,27 @@
+{
+  "measured": "2026-12-20",
+  "machine": "Linux, release builds, headless GNOME Shell",
+  "units": { "time": "ms, median", "memory": "MB, proportional (PSS), program and children" },
+  "start": {
+    "paper": { "start": 755, "memory": 275 },
+    "grid": { "start": 763, "memory": 283 },
+    "slides": { "start": 886, "memory": 275 },
+    "graphs": { "start": 803, "memory": 277 },
+    "notes": { "start": 757, "memory": 275 },
+    "tables": { "start": 746, "memory": 264 },
+    "dates": { "start": 743, "memory": 261 },
+    "read": { "start": 710, "memory": 278 }
+  },
+  "large": {
+    "long-text.docx": { "program": "paper", "pages": 300, "open": 1304, "laidOut": 1316, "memory": 456, "libreoffice": 1260 },
+    "long-sheet.xlsx": { "program": "grid", "rows": 100000, "open": 6384, "memory": 539, "libreoffice": 760 }
+  },
+  "tasks": { "count": 30, "grt": 144.9, "libreoffice": 184.1, "unit": "s, Keystroke-Level Model", "faster": 0.21 },
+  "proposed": {
+    "start": 1000,
+    "memory": 300,
+    "long-text.docx": { "open": 1300, "memory": 500 },
+    "long-sheet.xlsx": { "open": 2000, "memory": 600 },
+    "tasks": { "faster": 0.30 }
+  }
+}

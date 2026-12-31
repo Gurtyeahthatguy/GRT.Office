@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
+import { epub, xps, makeZip, png } from './book-files.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const indexHtml = readFileSync(join(here, '..', 'src', 'index.html'), 'utf8');
@@ -383,6 +384,81 @@ describe('keeping unsaved work', () => {
     await until(() => called('recovery_remove').length > 0);
     await until(() => thumbs().length === 1);
     expect(el('page-indicator').textContent).toMatch(/of 1 .*unsaved changes/);
-    expect(called('read_file').map((call) => call.payload.path)).toEqual([orphan.path]);
+    expect(called('read_file').map((call) => call.payload.path)).toEqual([orphan.path, '/preview/sample.pdf']);
   }, 15000);
+});
+
+describe('books, to read only', () => {
+  const drop = (paths) => window.__TAURI_LISTENERS__['tauri://drag-drop']({ payload: { paths } });
+  const key = (name) => document.dispatchEvent(new window.KeyboardEvent('keydown', { key: name, bubbles: true }));
+  const indicator = () => el('page-indicator').textContent;
+  const made = [];
+
+  beforeEach(() => {
+    made.length = 0;
+    URL.createObjectURL = (blob) => { made.push(blob); return `blob:test/${made.length}`; };
+    URL.revokeObjectURL = () => {};
+  });
+  afterEach(() => {
+    delete window.__TAURI_SEED__;
+    delete URL.createObjectURL;
+    delete URL.revokeObjectURL;
+  });
+
+  it('opens an EPUB in place of the PDF, cleaned, with its contents, and goes where its links go', async () => {
+    window.__TAURI_SEED__ = { '/books/test.epub': epub() };
+    drop(['/books/test.epub']);
+    await until(() => document.querySelector('#book .book-chapter'));
+    const chapter = () => document.querySelector('#book .book-chapter').shadowRoot;
+    expect(chapter().querySelector('h1').textContent).toBe('The First Chapter');
+    expect(chapter().innerHTML).not.toMatch(/<script|onclick|<iframe|<form|<input|example\.com\/tracker/);
+    await until(() => chapter().querySelector('img')?.getAttribute('src'));
+    expect(chapter().querySelector('img').getAttribute('src')).toBe('blob:test/1');
+    expect(indicator()).toBe('Chapter 1 of 2 • to read only');
+    expect(document.title).toBe('test.epub - GRT Read');
+    expect(document.body.classList.contains('reading-book')).toBe(true);
+    expect(el('btn-save').disabled).toBe(true);
+    expect(thumbs()).toHaveLength(0);
+    expect([...el('book-contents').querySelectorAll('button')].map((b) => b.textContent))
+      .toEqual(['The First Chapter', 'Its Middle', 'The Second Chapter']);
+
+    chapter().querySelector('.book-link').click();
+    await until(() => indicator().startsWith('Chapter 2'));
+    expect(chapter().querySelector('h1').textContent).toBe('The Second Chapter');
+    key('ArrowLeft');
+    await until(() => indicator().startsWith('Chapter 1'));
+    el('btn-zoom-in').click();
+    await until(() => el('zoom-label').textContent === '125%');
+    expect(document.querySelector('#book .book-chapter').style.getPropertyValue('--book-zoom')).toBe('1.25');
+
+    // A PDF dropped afterwards takes the book's place.
+    drop(['/preview/sample.pdf']);
+    await until(() => thumbs().length > 0);
+    expect(el('book').classList.contains('hidden')).toBe(true);
+    expect(document.body.classList.contains('reading-book')).toBe(false);
+    expect(indicator()).toMatch(/^Page 1 of 2/);
+  });
+
+  it('opens an XPS document and a comic page by page, and refuses what is not one', async () => {
+    window.__TAURI_SEED__ = {
+      '/books/doc.xps': xps(),
+      '/books/comic.cbz': makeZip([['2.png', png(400, 600), { store: true }], ['1.png', png(400, 600), { store: true }]]),
+      '/books/broken.epub': new TextEncoder().encode('not a zip'),
+    };
+    drop(['/books/doc.xps']);
+    await until(() => document.querySelector('#book .book-page svg text'));
+    expect(document.querySelectorAll('#book .book-page')).toHaveLength(2);
+    expect(document.querySelector('#book .book-page svg text').textContent).toBe('Hello');
+    expect(indicator()).toBe('Page 1 of 2 • to read only');
+    expect([...el('book-contents').querySelectorAll('button')].map((b) => b.textContent)).toEqual(['Page 1', 'Page 2']);
+
+    drop(['/books/comic.cbz']);
+    await until(() => document.querySelectorAll('#book .book-page img').length === 2);
+    expect([...document.querySelectorAll('#book .book-page img')].map((img) => img.alt)).toEqual(['Page 1', 'Page 2']);
+
+    drop(['/books/broken.epub']);
+    await until(() => /Open failed/.test(el('toast').textContent));
+    expect(el('toast').textContent).toMatch(/not a ZIP/);
+    expect(document.querySelectorAll('#book .book-page img')).toHaveLength(2);
+  });
 });

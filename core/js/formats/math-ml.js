@@ -1,6 +1,7 @@
 /** Formulas in files: MathML objects for OpenDocument, Office Math (OMML) for Word, and back. */
 
 import { kids, kid, tag, xmlDocument, escapeText } from '../xml.js';
+import { formulaSettingsXml, readFormulaSettings } from '../formula-format.js';
 
 export const MATHML = 'http://www.w3.org/1998/Math/MathML';
 export const OMML = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
@@ -174,8 +175,8 @@ export function readOmml(element) {
 
 // Formula files: MathML on its own (.mml), and LibreOffice Math's documents (.odf).
 
-/** A formula file read: the text of a .mml, or the content.xml of a .odf; null when no formula is in it. */
-export function readFormulaFile(text) {
+/** A formula file read: the text of a .mml, or the content.xml of a .odf with its settings.xml; null when no formula is in it. */
+export function readFormulaFile(text, settings = null) {
   let doc;
   try {
     doc = new DOMParser().parseFromString(String(text ?? ''), 'application/xml');
@@ -185,16 +186,27 @@ export function readFormulaFile(text) {
   if (doc.getElementsByTagName('parsererror').length) return null;
   const math = doc.documentElement?.localName === 'math' ? doc.documentElement : doc.getElementsByTagNameNS(MATHML, 'math')[0];
   const object = readMathElement(math);
-  return object ? { ...object, display: true } : null;
+  const format = readFormulaSettings(settings);
+  return object ? { ...object, display: true, ...(format ? { format } : {}) } : null;
 }
+
+/** The format of a formula object in a package, from the settings.xml in its folder. */
+export function formulaFormatIn(pkg, folder) {
+  const text = typeof pkg?.text === 'function' ? pkg.text(`${folder}/settings.xml`) : null;
+  return readFormulaSettings(text);
+}
+
+export { formulaSettingsXml };
 
 /** The entries of a .odf formula document, as LibreOffice Math writes one. */
 export function formulaPackage(object) {
+  const settings = formulaSettingsXml(object.format);
   const manifest = `<?xml version="1.0" encoding="UTF-8"?>
-<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:version="1.3" manifest:media-type="${FORMULA_MIMETYPE}"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>`;
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3"><manifest:file-entry manifest:full-path="/" manifest:version="1.3" manifest:media-type="${FORMULA_MIMETYPE}"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>${settings ? '<manifest:file-entry manifest:full-path="settings.xml" manifest:media-type="text/xml"/>' : ''}</manifest:manifest>`;
   return [
     { name: 'mimetype', data: FORMULA_MIMETYPE, store: true },
     { name: 'content.xml', data: odfFormulaXml(object) },
+    ...(settings ? [{ name: 'settings.xml', data: settings }] : []),
     { name: 'META-INF/manifest.xml', data: manifest },
   ];
 }

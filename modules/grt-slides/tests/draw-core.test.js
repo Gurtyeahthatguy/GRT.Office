@@ -5,7 +5,7 @@ import {
   compileFormula, presetDefinition, shapeGeometry, dragHandle, pathData, SHAPE_MENUS, SHAPE_TYPES, ooxmlPreset, odfType, insertedSquare,
 } from '../src/js/core/draw/geometry.js';
 import {
-  arrange, align, distribute, equalize, flip, rotateBy, makeGroup, ungroup, duplicate, convert, gluePoints, toPage, toLocal,
+  arrange, align, distribute, equalize, flip, rotateBy, makeGroup, ungroup, place, duplicate, convert, gluePoints, toPage, toLocal,
   flattenSubpaths, subpathsData, cleanDrawing,
 } from '../src/js/core/draw/objects.js';
 import { drawingSvg } from '../src/js/core/draw/render.js';
@@ -147,7 +147,7 @@ describe('Format and Shape on objects', () => {
     const [a, b] = objects();
     const g = makeGroup([a, b], 'g');
     expect({ x: g.x, y: g.y, w: g.w, h: g.h }).toEqual({ x: 0, y: 0, w: 70, h: 30 });
-    g.w = 140;
+    place(g, { w: 140 });
     const back = ungroup(g);
     expect(back[1].x).toBe(100);
     expect(back[1].w).toBe(40);

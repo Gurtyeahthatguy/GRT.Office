@@ -1,8 +1,16 @@
 /** The only bridge between the interface and the filesystem. */
 
+import { writeOver, overwriteHeader } from './core/disk-changed.js';
 const { invoke } = window.__TAURI__.core;
 
 const PDF_FILTER = [{ name: 'PDF document', extensions: ['pdf'] }];
+/** Books open to read only, beside the PDFs this program edits. */
+const BOOKS = ['epub', 'xps', 'oxps', 'cbz'];
+const OPEN_FILTERS = [
+  { name: 'PDF, EPUB, XPS and CBZ', extensions: ['pdf', ...BOOKS] },
+  ...PDF_FILTER,
+  { name: 'EPUB, XPS and CBZ, to read', extensions: BOOKS },
+];
 
 /** Dialog results have changed shape between Tauri releases. */
 function toPath(result) {
@@ -39,6 +47,14 @@ export async function pickPdfToOpen(title = 'Open PDF') {
   return toPath(result);
 }
 
+/** Native "open file" dialog for anything this program opens: a PDF, or a book to read. */
+export async function pickDocumentToOpen(title = 'Open') {
+  const result = await invoke('plugin:dialog|open', {
+    options: { title, multiple: false, directory: false, filters: OPEN_FILTERS },
+  });
+  return toPath(result);
+}
+
 /** Native folder picker, for operations that write several files. */
 export async function pickDirectory(title = 'Choose a folder') {
   const result = await invoke('plugin:dialog|open', {
@@ -70,14 +86,14 @@ export async function readPdf(path, password = null) {
 export async function writePdf(bytes, path, password = null) {
   const headers = { 'x-grt-path': encodeURIComponent(path) };
   if (password) headers['x-grt-password'] = encodeURIComponent(password);
-  await invoke('write_pdf', bytes, { headers });
+  await writeOver(path, (overwrite) => invoke('write_pdf', bytes, { headers: { ...headers, ...overwriteHeader(overwrite) } }));
 }
 
 /** Writes a whole file atomically, as raw bytes. */
 export async function writeFileBytes(bytes, path) {
-  await invoke('write_file_atomic', bytes, {
-    headers: { 'x-grt-path': encodeURIComponent(path) },
-  });
+  await writeOver(path, (overwrite) => invoke('write_file_atomic', bytes, {
+    headers: { 'x-grt-path': encodeURIComponent(path), ...overwriteHeader(overwrite) },
+  }));
 }
 
 export async function fileExists(path) {
@@ -98,8 +114,8 @@ export async function onFilesDropped(handler) {
   const { listen } = window.__TAURI__.event;
   await listen('tauri://drag-drop', (event) => {
     const paths = event?.payload?.paths ?? [];
-    const pdfs = paths.filter((p) => p.toLowerCase().endsWith('.pdf'));
-    if (pdfs.length > 0) handler(pdfs);
+    const opened = paths.filter((p) => /\.(pdf|epub|xps|oxps|cbz|cbr|cb7)$/i.test(p));
+    if (opened.length > 0) handler(opened);
   });
 }
 

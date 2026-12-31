@@ -35,6 +35,61 @@ export function readPptx(pkg) {
   return new PptxReader(pkg, main, presentation).read();
 }
 
+/** GRT's effect for PowerPoint's preset of a class; one it does not have is played as the plainest of its class. */
+const PRESET_OF = {
+  entr: { 1: 'appear', 2: 'fly-in', 10: 'fade', 22: 'wipe', 23: 'zoom', 53: 'zoom' },
+  emph: { 6: 'grow', 8: 'spin', 9: 'transparency', 35: 'blink' },
+  exit: { 1: 'disappear', 2: 'fly-out', 10: 'fade', 22: 'wipe', 23: 'zoom', 53: 'zoom' },
+};
+const SIDE_OF = { 4: 'from-bottom', 8: 'from-left', 2: 'from-right', 1: 'from-top', 12: 'from-bottom', 6: 'from-bottom', 9: 'from-top', 3: 'from-top' };
+
+/** View › Animation from PowerPoint's p:timing: the main sequence's effects in the order they play, each on its shape. */
+function readTiming(timing, spIds, losses) {
+  if (!timing) return [];
+  const main = [...timing.getElementsByTagNameNS(P, 'cTn')].find((c) => c.getAttribute('nodeType') === 'mainSeq');
+  const out = [];
+  if (!main) {
+    if (timing.getElementsByTagNameNS(P, 'spTgt').length) losses.add('Animations Slides does not play');
+    return out;
+  }
+  const pars = (node) => kids(kid(node, P, 'childTnLst'), P, 'par').map((par) => kid(par, P, 'cTn')).filter(Boolean).slice(0, 500);
+  const delayOf = (cTn) => {
+    const d = Number(kid(kid(cTn, P, 'stCondLst'), P, 'cond')?.getAttribute('delay'));
+    return Number.isFinite(d) && d > 0 ? Math.min(60, d / 1000) : 0;
+  };
+  let budget = 5000;
+  for (const click of pars(main)) {
+    for (const group of pars(click)) {
+      for (const cTn of pars(group)) {
+        if ((budget -= 1) < 0) return out;
+        const cls = cTn.getAttribute('presetClass');
+        const type = { entr: 'entrance', emph: 'emphasis', exit: 'exit' }[cls];
+        if (!type) { if (cls) losses.add('Motion paths and other animations Slides does not play'); continue; }
+        const element = spIds.get(cTn.getElementsByTagNameNS(P, 'spTgt')[0]?.getAttribute('spid'));
+        if (!element) { losses.add('Animations of parts of objects, such as single paragraphs'); continue; }
+        let effect = PRESET_OF[cls][Number(cTn.getAttribute('presetID'))];
+        if (!effect) {
+          losses.add('Animation effects Slides does not have, played as the plainest of their kind');
+          if (type === 'emphasis') continue;
+          effect = type === 'entrance' ? 'appear' : 'disappear';
+        }
+        const times = [...cTn.getElementsByTagNameNS(P, 'cTn')].map((c) => Number(c.getAttribute('dur'))).filter((d) => Number.isFinite(d) && d > 1);
+        const repeat = Number(cTn.getAttribute('repeatCount')) / 1000;
+        const side = SIDE_OF[Number(cTn.getAttribute('presetSubtype'))];
+        out.push({
+          element, type, effect,
+          start: { withEffect: 'with', afterEffect: 'after' }[cTn.getAttribute('nodeType')] ?? 'click',
+          duration: times.length ? Math.min(60, Math.max(...times) / 1000) : effect === 'appear' || effect === 'disappear' ? 0 : 0.5,
+          delay: delayOf(cTn),
+          ...(['fly-in', 'fly-out', 'wipe'].includes(effect) && side ? { direction: side } : {}),
+          ...(repeat > 1 ? { repeat: Math.min(100, Math.round(repeat)) } : {}),
+        });
+      }
+    }
+  }
+  return out;
+}
+
 class PptxReader {
   constructor(pkg, main, presentation) {
     this.pkg = pkg;
@@ -70,6 +125,7 @@ class PptxReader {
     const slides = [];
     // A part named by two slides is read once, so a small file cannot make the reader parse one slide many times.
     const readParts = new Set();
+    const parts = new Map();
     for (const ref of slideRefs) {
       const rel = this.rels.get(ref.getAttributeNS(NS.r, 'id'));
       if (!rel || !relIs(rel.type, 'slide')) continue;
@@ -82,6 +138,13 @@ class PptxReader {
       if (!slide) continue;
       slide.section = sections.get(ref.getAttribute('id')) ?? null;
       slides.push(slide);
+      parts.set(rel.target, slide.id);
+    }
+    // A click that jumps to a slide named its part; the slide is known now.
+    for (const element of [...slides, ...this.modelMasters].flatMap((holder) => holder.elements)) {
+      if (element.action?.type !== 'slide') continue;
+      const target = parts.get(element.action.part);
+      if (target) element.action = { type: 'slide', target }; else delete element.action;
     }
     if (slides.length === 0) throw new Error('This presentation has no slides GRT can read');
 
@@ -92,6 +155,7 @@ class PptxReader {
       this.losses.add('Video and sound');
     }
 
+    const { show, customShows } = this.readShow(parts, slides);
     const firstMaster = this.masters.values().next().value;
     const theme = {
       background: firstMaster?.background ?? '#ffffff',
@@ -99,8 +163,19 @@ class PptxReader {
       text: firstMaster ? colorOf(this.schemeHolder('tx1'), firstMaster.theme, firstMaster.colorMap) ?? '#222222' : '#222222',
     };
 
+    // Format, Theme: the master's colour scheme by GRT's names, unless it is the stand-in GRT writes when none was chosen.
+    const scheme = firstMaster?.theme;
+    const SLOTS = { dk1: 'dark1', lt1: 'light1', dk2: 'dark2', lt2: 'light2', accent1: 'accent1', accent2: 'accent2', accent3: 'accent3', accent4: 'accent4', accent5: 'accent5', accent6: 'accent6', hlink: 'hyperlink', folHlink: 'followed-hyperlink' };
+    const colorTheme = scheme?.schemeName && scheme.schemeName !== 'Slides' && Object.keys(SLOTS).every((k) => /^[0-9a-f]{6}$/.test(scheme.colors?.[k] ?? ''))
+      ? { name: scheme.schemeName.slice(0, 100), colors: Object.fromEntries(Object.entries(SLOTS).map(([k, slot]) => [slot, `#${scheme.colors[k]}`])) } : null;
+    // Tools, Language, For All Text: the language the runs take unless they say another.
+    const lang = kid(kid(this.defaultText, A, 'defPPr'), A, 'defRPr')?.getAttribute('lang') ?? '';
+    const language = /^[a-z]{2,3}(-[A-Z]{2})?$/.test(lang) ? lang : null;
     return {
-      document: { version: 1, type: 'slides', canvas: this.canvas, theme, masters: this.modelMasters, slides },
+      document: {
+        version: 1, type: 'slides', canvas: this.canvas, theme, masters: this.modelMasters, slides, ...(colorTheme ? { colorTheme } : {}), ...(language ? { language } : {}),
+        ...(Object.keys(show).length ? { show } : {}), ...(customShows.length ? { customShows } : {}),
+      },
       images: this.images,
       losses: this.losses,
     };
@@ -134,7 +209,9 @@ class PptxReader {
     const doc = readPart(this.pkg, part, 'a slide master');
     const rels = relationships(this.pkg, part);
     const themePart = [...rels.values()].find((rel) => relIs(rel.type, 'theme'))?.target;
-    const theme = readDrawingTheme(themePart ? readPart(this.pkg, themePart, 'the theme') : null);
+    const themeDoc = themePart ? readPart(this.pkg, themePart, 'the theme') : null;
+    const theme = readDrawingTheme(themeDoc);
+    theme.schemeName = themeDoc?.documentElement?.getElementsByTagNameNS(A, 'clrScheme')[0]?.getAttribute('name') ?? null;
     const root = doc?.documentElement;
     const master = {
       part, rels, root, theme,
@@ -193,13 +270,22 @@ class PptxReader {
         const stop = gradient.getElementsByTagNameNS(A, 'gs')[0];
         return colorOf(stop, context.theme, context.colorMap);
       }
-      if (kid(props, A, 'blipFill') || kid(props, A, 'pattFill')) {
+      if (kid(props, A, 'pattFill')) {
         this.losses.add('Picture and gradient backgrounds, shown as one colour');
       }
       return null;
     }
     const ref = kid(bg, P, 'bgRef');
     return ref ? colorOf(ref, context.theme, context.colorMap) : null;
+  }
+
+  /** The picture a slide has for its background. */
+  backgroundPicture(root, rels) {
+    const fill = kid(kid(kid(kid(root, P, 'cSld'), P, 'bg'), P, 'bgPr'), A, 'blipFill');
+    const rel = rels.get(kid(fill, A, 'blip')?.getAttributeNS(NS.r, 'embed'));
+    const resource = rel && !rel.external ? this.image(rel.target) : null;
+    if (fill && !resource) this.losses.add('Picture and gradient backgrounds, shown as one colour');
+    return resource ? { backgroundImage: resource } : {};
   }
 
   // Slides
@@ -219,28 +305,32 @@ class PptxReader {
     const theme = master?.theme ?? { colors: {}, major: null, minor: null };
     const context = { slide: { root, rels }, layout, master, rels, colorMap, theme, footer: { text: '', number: false, date: null } };
 
-    const timing = kid(root, P, 'timing');
-    if (timing && timing.getElementsByTagNameNS(P, 'spTgt').length > 0) this.losses.add('Animations');
-
     const elements = [];
+    this.spIds = new Map();
     this.shapes(spTree(root), context, elements);
+    const animations = readTiming(kid(root, P, 'timing'), this.spIds, this.losses);
     linkOoxmlConnectors(elements);
     elements.forEach((element, i) => { element.z = i + 1; });
 
     const showsLayout = root.getAttribute('showMasterSp') !== '0';
     const { footer } = context;
+    const name = (kid(root, P, 'cSld')?.getAttribute('name') ?? '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 100);
     return {
       id: this.id('s'),
+      ...(name ? { name } : {}),
       master: layout?.modelMaster?.id ?? null,
       ...(showsLayout ? {} : { hideMaster: true }),
       footer: footer.text || footer.number || footer.date ? {
         text: footer.text, number: footer.number, date: footer.date ? (footer.date.auto ? 'auto' : 'fixed') : null, dateText: footer.date?.auto ? '' : footer.date?.text ?? '',
       } : null,
       background: this.background(root, context) ?? (layout?.background !== master?.background ? layout?.background ?? null : null),
+      ...this.backgroundPicture(root, rels),
       section: null,
       notes: this.notes(rels),
       ...this.comments(rels),
       transition: this.transition(root),
+      ...this.advance(root),
+      ...(animations.length ? { animations } : {}),
       elements,
       ...(root.getAttribute('show') === '0' ? { hidden: true } : {}),
     };
@@ -278,6 +368,41 @@ class PptxReader {
     return texts.join('\n');
   }
 
+  /** Rehearse Timings: the time after which the slide changes by itself, as p:transition's advTm says in milliseconds. */
+  advance(root) {
+    const element = kid(root, P, 'transition') ?? kids(root, NS.mc, 'AlternateContent').flatMap((w) => unwrap(w)).find((child) => is(child, P, 'transition'));
+    const ms = Number(element?.getAttribute('advTm'));
+    return Number.isFinite(ms) && ms > 0 ? { duration: Math.min(86400, Math.round(ms / 100) / 10) } : {};
+  }
+
+  /** Slide Show Settings and the custom shows: p:custShowLst of the presentation, p:showPr of its properties. */
+  readShow(parts, slides) {
+    const customShows = [];
+    const ids = new Map();
+    for (const show of kids(kid(this.root, P, 'custShowLst'), P, 'custShow').slice(0, 100)) {
+      const name = (show.getAttribute('name') ?? '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 100);
+      if (!name || customShows.some((x) => x.name === name)) continue;
+      const list = kids(kid(show, P, 'sldLst'), P, 'sld').slice(0, 5000).map((s) => parts.get(this.rels.get(s.getAttributeNS(NS.r, 'id'))?.target)).filter(Boolean);
+      ids.set(show.getAttribute('id'), name);
+      customShows.push({ name, slides: list });
+    }
+    const propsPart = [...this.rels.values()].find((rel) => rel.type.endsWith('/presProps') && !rel.external)?.target;
+    const props = propsPart ? readPart(this.pkg, propsPart, 'the presentation properties') : null;
+    const pr = props ? kid(props.documentElement, P, 'showPr') : null;
+    const show = {};
+    if (pr) {
+      const range = kid(pr, P, 'sldRg');
+      const custom = ids.get(kid(pr, P, 'custShow')?.getAttribute('id'));
+      if (custom) Object.assign(show, { range: 'custom', custom });
+      else if (range && slides[Number(range.getAttribute('st')) - 1]) Object.assign(show, { range: 'from', from: slides[Number(range.getAttribute('st')) - 1].id });
+      if (pr.getAttribute('loop') === '1') Object.assign(show, { mode: 'loop', pause: 0 });
+      else if (kid(pr, P, 'browse')) show.mode = 'window';
+      if (pr.getAttribute('useTimings') === '0') show.manual = true;
+      if (pr.getAttribute('showAnimation') === '0') show.animations = false;
+    }
+    return { show, customShows };
+  }
+
   transition(root) {
     let element = kid(root, P, 'transition');
     if (!element) {
@@ -303,6 +428,29 @@ class PptxReader {
   }
 
   shape(node, context, out, place) {
+    const before = out.length;
+    this.shapeOf(node, context, out, place);
+    // The shape's id, which the slide's animations name it by.
+    const spid = kid(kids(node).find((k) => k.localName?.startsWith('nv')), P, 'cNvPr')?.getAttribute('id');
+    if (spid && out.length === before + 1 && this.spIds && !this.spIds.has(spid)) this.spIds.set(spid, out[before].id);
+    // Format, Interaction: a click's jump or link, kept on what the shape became.
+    const click = node.namespaceURI === P && node.localName !== 'grpSp' ? kid(kid(kids(node).find((k) => k.localName.startsWith('nv')), P, 'cNvPr'), A, 'hlinkClick') : null;
+    const action = click ? this.clickAction(click, context) : null;
+    if (action) for (const element of out.slice(before)) element.action = { ...action };
+  }
+
+  /** What a shape's a:hlinkClick does: a jump in the show, a slide by its part, or a document's address. */
+  clickAction(click, context) {
+    const how = click.getAttribute('action') ?? '';
+    const jump = /jump=(\w+)/.exec(how)?.[1];
+    if (/^ppaction:\/\/hlinkshowjump/.test(how)) return { nextslide: { type: 'next' }, previousslide: { type: 'previous' }, firstslide: { type: 'first' }, lastslide: { type: 'last' }, endshow: { type: 'end' } }[jump] ?? null;
+    const rel = context.rels?.get(click.getAttributeNS(NS.r, 'id'));
+    if (/^ppaction:\/\/hlinksldjump/.test(how)) return rel && !rel.external ? { type: 'slide', part: rel.target } : null;
+    if (how && !/^ppaction:\/\/hlinkfile/.test(how)) { this.losses.add('Actions on a click other than going to a slide or a document, left out'); return null; }
+    return rel?.external && rel.target ? { type: 'url', target: String(rel.target).slice(0, 2000) } : null;
+  }
+
+  shapeOf(node, context, out, place) {
     if (node.namespaceURI !== P) return;
     const nv = kids(node).find((k) => k.localName.startsWith('nv'));
     const props = kid(nv, P, 'cNvPr');
@@ -363,9 +511,18 @@ class PptxReader {
       return;
     }
     const text = this.text(node, ph, inherited, context, box);
+    // A text box keeps its own area, outline and shadow; another shape with text is drawn beneath its text.
+    const textBox = text && geometry === 'rect' && kid(kid(node, P, 'nvSpPr'), P, 'cNvSpPr')?.getAttribute('txBox') === '1';
+    let boxLook = {};
     if (geometry) {
       const drawn = readDrawingMl(node, { ...this.drawingContext(context, place), place: () => box, xfrm: raw });
-      if (drawn && drawn.kind !== 'text-only' && (drawn.fillLook?.type !== 'none' || drawn.line?.style !== 'none')) {
+      if (textBox && drawn) {
+        boxLook = {
+          ...(drawn.fillLook?.type && drawn.fillLook.type !== 'none' ? { fillLook: drawn.fillLook } : {}),
+          ...(drawn.line?.style && drawn.line.style !== 'none' ? { line: drawn.line } : {}),
+          ...(drawn.shadow ? { shadow: true } : {}),
+        };
+      } else if (drawn && drawn.kind !== 'text-only' && (drawn.fillLook?.type !== 'none' || drawn.line?.style !== 'none')) {
         out.push({ ...drawn, ...rounded(drawn), data: {} });
       }
     }
@@ -374,7 +531,7 @@ class PptxReader {
       const type = ph?.getAttribute('type') ?? (ph ? 'body' : null);
       const bodies = out.filter((e) => /^body\d*$/.test(e.placeholder ?? '')).length;
       const placeholder = { title: 'title', ctrTitle: 'title', subTitle: 'subtitle', body: bodies ? `body${bodies + 1}` : 'body' }[type] ?? null;
-      out.push({ id: this.id('e'), kind: 'text', ...rounded(box), ...text, ...(placeholder ? { placeholder } : {}), data: {} });
+      out.push({ id: this.id('e'), kind: 'text', ...rounded(box), ...text, ...(placeholder ? { placeholder } : {}), ...boxLook, data: {} });
     }
   }
 
@@ -571,6 +728,10 @@ class PptxReader {
     const anchor = bodyPr.map((b) => b.getAttribute('anchor')).filter(Boolean).pop() ?? 't';
     const centredBlock = bodyPr.map((b) => b.getAttribute('anchorCtr')).filter(Boolean).pop() === '1';
     const scale = Number(kid(kid(body, A, 'bodyPr'), A, 'normAutofit')?.getAttribute('fontScale') ?? 100000) / 100000;
+    // Text written down the box; bottom to top has no place in Slides and runs top to bottom.
+    const vert = bodyPr.map((b) => b.getAttribute('vert')).filter(Boolean).pop() ?? 'horz';
+    const vertical = ['vert', 'eaVert', 'wordArtVert', 'wordArtVertRtl', 'vert270', 'mongolianVert'].includes(vert);
+    if (vert === 'vert270') this.losses.add('Text written bottom to top, shown top to bottom');
     const fontRefColor = colorOf(kid(kid(node, P, 'style'), A, 'fontRef'), context.theme, context.colorMap);
 
     const runs = [];
@@ -598,6 +759,9 @@ class PptxReader {
         }
         const value = kid(run, A, 't')?.textContent ?? '';
         if (value === '') continue;
+        // The slide's number, and a date or time that follows the day, are fields; other fields keep their text.
+        const fieldType = run.localName === 'fld' ? run.getAttribute('type') ?? '' : '';
+        const field = fieldType === 'slidenum' ? 'page' : /^datetime(1[0-3])$/.test(fieldType) ? 'time' : /^datetime\d{0,2}$/.test(fieldType) ? 'date' : null;
         const rPr = { ...levelProps.defRPr, ...readRPr(kid(run, A, 'rPr')) };
         const linkRel = context.rels?.get(kid(kid(run, A, 'rPr'), A, 'hlinkClick')?.getAttributeNS(NS.r, 'id'));
         const link = linkRel?.external ? linkRel.target.slice(0, 2048) : null;
@@ -606,7 +770,8 @@ class PptxReader {
         if (rPr.sz) sizes.push(rPr.sz);
         font ??= rPr.latin;
         runs.push({
-          text: value,
+          text: field ? '\uFFFC' : value,
+          ...(field ? { object: { type: 'field', field } } : {}),
           ...(rPr.b ? { bold: true } : {}),
           ...(rPr.i ? { italic: true } : {}),
           ...(rPr.u && !rPr.dbl ? { underline: true } : {}),
@@ -645,6 +810,7 @@ class PptxReader {
       size: Math.round(points * PT_TO_PX),
       align: { ctr: 'center', r: 'right' }[align] ?? (centredBlock ? 'center' : 'left'),
       ...(anchor === 'ctr' ? { valign: 'middle' } : anchor === 'b' ? { valign: 'bottom' } : {}),
+      ...(vertical ? { vertical: true } : {}),
       ...(elementColor ? { color: elementColor } : {}),
       ...(typeface ? { font: fontKind(typeface) } : {}),
       rotation: box.rotation ?? 0,
@@ -759,7 +925,7 @@ function mergeRuns(runs) {
   const out = [];
   for (const run of runs) {
     const last = out[out.length - 1];
-    if (last && key(last) === key(run)) last.text += run.text;
+    if (last && !last.object && !run.object && key(last) === key(run)) last.text += run.text;
     else out.push({ ...run });
   }
   return out.length > 0 ? out : [{ text: '' }];

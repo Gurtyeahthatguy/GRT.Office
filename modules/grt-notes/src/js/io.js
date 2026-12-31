@@ -1,12 +1,14 @@
 /** The only bridge between the interface and the filesystem. */
 
 import { fromParts, toParts, fromMarkdown, toMarkdown } from './note.js';
+import { writeOver, overwriteHeader } from './core/disk-changed.js';
 
 const { invoke } = window.__TAURI__.core;
 
 export const FILTERS = {
   grt: [{ name: 'GRT note', extensions: ['grt'] }],
   md: [{ name: 'Markdown', extensions: ['md'] }],
+  pdf: [{ name: 'PDF', extensions: ['pdf', 'PDF'] }],
 };
 
 function toPath(result) {
@@ -20,6 +22,12 @@ function toPath(result) {
 export async function pickToOpen(title = 'Open note') {
   return toPath(await invoke('plugin:dialog|open', {
     options: { title, multiple: false, directory: false, filters: FILTERS.grt },
+  }));
+}
+
+export async function pickPdf(title = 'Choose a PDF') {
+  return toPath(await invoke('plugin:dialog|open', {
+    options: { title, multiple: false, directory: false, filters: FILTERS.pdf },
   }));
 }
 
@@ -80,7 +88,20 @@ export async function readNote(path, password = null) {
 
 export async function writeNote(path, note, password = null) {
   if (isMarkdown(path)) return writeText(path, toMarkdown(note));
-  return invoke('write_grt', { path, parts: toParts(note), password });
+  return writeOver(path, (overwrite) => invoke('write_grt', { path, parts: toParts(note), password, overwrite }));
+}
+
+/** Writes a new note, never over a file that has the name already; false when one has. */
+export async function createNote(path, note, password = null) {
+  try {
+    if (isMarkdown(path)) {
+      await invoke('write_file_atomic', new TextEncoder().encode(toMarkdown(note)), { headers: { 'x-grt-path': encodeURIComponent(path), 'x-grt-new': '1' } });
+    } else await invoke('write_grt', { path, parts: toParts(note), password, new: true });
+    return true;
+  } catch (error) {
+    if (String(error?.message ?? error).startsWith('grt:name-taken')) return false;
+    throw error;
+  }
 }
 
 /** Opens the marker of a protected notebook, which only the right password does. */
@@ -89,12 +110,45 @@ export async function readMarker(path, password) {
 }
 
 export async function writeMarker(path, parts, password) {
-  return invoke('write_grt', { path, parts, password });
+  return writeOver(path, (overwrite) => invoke('write_grt', { path, parts, password, overwrite }));
+}
+
+/** Puts text on the clipboard: through the program, else through the page; false when neither can. */
+export async function copyText(text) {
+  try {
+    await invoke('clipboard_write', { text });
+    return true;
+  } catch {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export async function readBytes(path) {
+  return new Uint8Array(await invoke('read_file', { path }));
 }
 
 export async function readText(path) {
   const bytes = new Uint8Array(await invoke('read_file', { path }));
-  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+  return decodeText(bytes);
+}
+
+/** A file's text: UTF-8, or the older encodings a note may come in, which are saved as UTF-8; text damaged past telling is refused. */
+export function decodeText(bytes) {
+  if (bytes[0] === 0xFF && bytes[1] === 0xFE) return new TextDecoder('utf-16le', { ignoreBOM: true }).decode(bytes);
+  if (bytes[0] === 0xFE && bytes[1] === 0xFF) return new TextDecoder('utf-16be', { ignoreBOM: true }).decode(bytes);
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    // Some accents read as UTF-8 and some bytes do not: neither encoding is right, and saving would spoil it.
+    const loose = new TextDecoder('utf-8').decode(bytes);
+    if (/[\u0080-\ufffc]/.test(loose)) throw new Error('its text is damaged: part of it is UTF-8 and part is not');
+    return new TextDecoder('windows-1252').decode(bytes);
+  }
 }
 
 // A vault
@@ -109,9 +163,9 @@ export async function readVault(root) {
 }
 
 export async function writeText(path, text) {
-  await invoke('write_file_atomic', new TextEncoder().encode(text), {
-    headers: { 'x-grt-path': encodeURIComponent(path) },
-  });
+  await writeOver(path, (overwrite) => invoke('write_file_atomic', new TextEncoder().encode(text), {
+    headers: { 'x-grt-path': encodeURIComponent(path), ...overwriteHeader(overwrite) },
+  }));
 }
 
 // The index
@@ -204,6 +258,11 @@ export async function historyRead(keys, id, password = null) {
 
 export async function historyMove(from, to) {
   return invoke('history_move', { from, to });
+}
+
+/** Forgets the versions of every notebook but those whose keys are given; returns how many notebooks had some. */
+export async function historyPrune(keep) {
+  return invoke('history_prune', { keep });
 }
 
 export async function historyForget(notebookKey = null) {

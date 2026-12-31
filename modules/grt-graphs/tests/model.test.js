@@ -392,3 +392,32 @@ describe('a file whose numbers are not', () => {
     expect(model.edges[0].waypoints).toEqual([{ x: 5, y: 6 }]);
   });
 });
+
+describe('copy and paste', () => {
+  it('copies nodes with the edges between them and pastes them with ids and places of their own', () => {
+    const model = new GraphModel();
+    const a = model.addNode({ x: 0, y: 0, text: 'A' });
+    const b = model.addNode({ x: 200, y: 0, text: 'B' });
+    const c = model.addNode({ x: 400, y: 0, text: 'C' });
+    model.addEdge({ from: a.id, to: b.id });
+    model.addEdge({ from: b.id, to: c.id });
+    const o = model.addObject({ kind: 'connector', x: 0, y: 100, w: 50, h: 50, from: { id: a.id, glue: 0 }, to: { id: c.id, glue: 0 } });
+    const copied = model.copyOf(new Set([a.id, b.id]), new Set([o.id]));
+    expect(copied.edges).toHaveLength(1);
+    const made = model.paste(copied);
+    expect(model.nodes).toHaveLength(5);
+    expect(model.edges).toHaveLength(3);
+    expect(model.edges[2]).toMatchObject({ from: made.nodes[0], to: made.nodes[1] });
+    expect(model.node(made.nodes[0])).toMatchObject({ x: 20, y: 20, text: 'A' });
+    expect(model.objects[1]).toMatchObject({ from: { id: made.nodes[0] }, to: null });
+    const other = new GraphModel();
+    other.paste(copied);
+    expect(other.nodes[0]).toMatchObject({ x: 0, y: 0 });
+  });
+
+  it('takes nothing from a clipboard that holds no drawing', () => {
+    const model = new GraphModel();
+    expect(model.paste({ nodes: 'x' })).toEqual({ nodes: [], objects: [] });
+    expect(model.nodes).toHaveLength(0);
+  });
+});

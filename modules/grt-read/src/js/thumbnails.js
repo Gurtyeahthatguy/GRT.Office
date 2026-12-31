@@ -85,7 +85,8 @@ export class Thumbnails {
       if (this.dragIndex === null) return;
       event.preventDefault();
       this.clearDropMarkers();
-      element.classList.add('drop-before');
+      // A page dragged down takes the place of the one it is dropped on, so it lands after it.
+      element.classList.add(this.dragIndex < viewIndex ? 'drop-after' : 'drop-before');
     });
     element.addEventListener('drop', (event) => {
       event.preventDefault();
@@ -157,6 +158,12 @@ export class Thumbnails {
     const element = this.elements[viewIndex];
     if (!element || element.dataset.rendered === 'yes') return;
     element.dataset.rendered = 'yes';
+    await this.viewer.drawing(() => this.draw(viewIndex, element));
+  }
+
+  async draw(viewIndex, element) {
+    // The list may have been rebuilt while this waited its turn.
+    if (this.elements[viewIndex] !== element) return;
 
     const step = this.model?.buildPlan()[viewIndex];
     const doc = step && this.viewer.docs.get(step.sourceId);
@@ -182,6 +189,9 @@ export class Thumbnails {
     } catch {
       element.dataset.rendered = 'no';
       return;
+    } finally {
+      // A thumbnail is drawn once: the page's decoded pictures are not needed after.
+      page.cleanup();
     }
 
     // The list may have been rebuilt while this was rendering.

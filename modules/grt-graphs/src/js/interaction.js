@@ -34,6 +34,9 @@ export function hitTarget(element) {
   return none;
 }
 
+/** The least a node measures, as the model keeps it: past it the far side stays where it is. */
+const MIN_SIDE = 20;
+
 export class Interaction {
   /**
    * @param {SVGSVGElement} svg
@@ -55,6 +58,9 @@ export class Interaction {
     this.onEditText = () => {};
     this.onSelectionChange = () => {};
     this.newRouting = () => 'orthogonal';   // the shape a new connector takes.
+    this.snapMove = null;                   // what to add to a move so it lands on a guide, a border or a point.
+    this.helplines = () => true;            // whether guides show while moving.
+    this.locked = () => false;              // whether a node's layer is locked, so it cannot be chosen.
 
     svg.addEventListener('mousedown', (e) => this.down(e));
     window.addEventListener('mousemove', (e) => this.move(e));
@@ -98,7 +104,9 @@ export class Interaction {
     }
 
     const point = this.renderer.toDiagram(event.clientX, event.clientY);
-    const hit = hitTarget(event.target);
+    const found = hitTarget(event.target);
+    // A node on a locked layer is pressed through, as if the page were there.
+    const hit = found.id && this.model.node(found.id) && this.locked(this.model.node(found.id)) ? { kind: 'canvas', id: null, port: null, handle: null } : found;
     const id = hit.id;
 
     if (hit.kind === 'port' && this.model.node(id)) {
@@ -184,10 +192,16 @@ export class Interaction {
         return;
 
       case 'move': {
-        const dx = this.snap(point.x - this.gesture.origin.x);
-        const dy = this.snap(point.y - this.gesture.origin.y);
+        let dx = this.snap(point.x - this.gesture.origin.x);
+        let dy = this.snap(point.y - this.gesture.origin.y);
         if (Math.abs(dx) < DRAG_THRESHOLD && Math.abs(dy) < DRAG_THRESHOLD
           && !this.gesture.moved) return;
+        const box = this.snapMove && this.movedBox(dx, dy);
+        if (box) {
+          const extra = this.snapMove(box, this.gesture.ids);
+          dx += extra.dx;
+          dy += extra.dy;
+        }
 
         // Applied as a delta against what was already applied, so the model
         // never accumulates rounding from every intermediate mouse position.
@@ -198,7 +212,7 @@ export class Interaction {
         );
         this.gesture.applied = { dx, dy };
         this.gesture.moved = true;
-        this.extras.guides = this.alignmentGuides();
+        this.extras.guides = this.helplines() ? this.alignmentGuides() : [];
         this.onChange();
         return;
       }
@@ -210,8 +224,8 @@ export class Interaction {
 
         if (handle.includes('e')) w = this.snap(point.x) - start.x;
         if (handle.includes('s')) h = this.snap(point.y) - start.y;
-        if (handle.includes('w')) { x = this.snap(point.x); w = start.x + start.w - x; }
-        if (handle.includes('n')) { y = this.snap(point.y); h = start.y + start.h - y; }
+        if (handle.includes('w')) { x = Math.min(this.snap(point.x), start.x + start.w - MIN_SIDE); w = start.x + start.w - x; }
+        if (handle.includes('n')) { y = Math.min(this.snap(point.y), start.y + start.h - MIN_SIDE); h = start.y + start.h - y; }
 
         this.model.setNodeBounds(this.gesture.id, { x, y, w, h });
         this.onChange();
@@ -292,7 +306,7 @@ export class Interaction {
         const box = normalise(gesture.origin, gesture.current);
         if (box.w > 2 && box.h > 2) {
           for (const node of this.model.nodes) {
-            if (node.hidden) continue;
+            if (node.hidden || this.locked(node)) continue;
             if (node.x + node.w >= box.x && node.x <= box.x + box.w
               && node.y + node.h >= box.y && node.y <= box.y + box.h) {
               this.selection.add(node.id);
@@ -311,7 +325,8 @@ export class Interaction {
 
   doubleClick(event) {
     if (this.ignore?.(event)) return;
-    const { id } = hitTarget(event.target);
+    const found = hitTarget(event.target);
+    const id = found.id && this.model.node(found.id) && this.locked(this.model.node(found.id)) ? null : found.id;
 
     // Double-clicking a bent connector straightens it.
     if (id && this.model.edge(id)) {
@@ -351,6 +366,19 @@ export class Interaction {
     } else {
       this.renderer.panBy(-event.deltaX, -event.deltaY);
     }
+  }
+
+  /** The box of the nodes being moved, were they moved so far from where the move began. */
+  movedBox(dx, dy) {
+    const { applied, ids } = this.gesture;
+    const moving = this.model.nodes.filter((n) => ids.includes(n.id) && !n.hidden);
+    if (!moving.length) return null;
+    return {
+      x: Math.min(...moving.map((n) => n.x - applied.dx)) + dx,
+      y: Math.min(...moving.map((n) => n.y - applied.dy)) + dy,
+      r: Math.max(...moving.map((n) => n.x + n.w - applied.dx)) + dx,
+      b: Math.max(...moving.map((n) => n.y + n.h - applied.dy)) + dy,
+    };
   }
 
   /** Lines shown when a dragged node lines up with another. */

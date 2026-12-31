@@ -1,18 +1,31 @@
 /** The editor's document model as OpenDocument text, packaged or flat. */
 
-import { tag, xmlDocument } from '../xml.js';
+import { NS, tag, xmlDocument } from '../xml.js';
 import { formatLength, toMm } from '../units.js';
-import { pageDimensions, DEFAULT_PAGE, normaliseRunning, normaliseHeadingNumbers, normaliseNoteSettings } from '../editor/model.js';
+import { pageDimensions, DEFAULT_PAGE, normaliseRunning, normaliseHeadingNumbers, normaliseNoteSettings, cellPieces, withoutTables } from '../editor/model.js';
+import { watermarkSize } from '../editor/watermark.js';
+import { dataStyleElement, valueAttributes } from './odt-cells.js';
 
 /** Paper's number formats as OpenDocument writes them. */
 const ODF_NUMBER = { decimal: '1', 'lower-alpha': 'a', 'upper-alpha': 'A', 'lower-roman': 'i', 'upper-roman': 'I' };
 import { documentFields, runListsOf, referenceText } from '../editor/fields.js';
 import { odfChartDocument, CHART_MIMETYPE } from './chart-object.js';
-import { mathmlWithTex, odfFormulaXml, FORMULA_MIMETYPE } from './math-ml.js';
+import { mathmlWithTex, odfFormulaXml, FORMULA_MIMETYPE, formulaSettingsXml } from './math-ml.js';
 import { Losses } from '../losses.js';
 import { writeTextDrawing } from './odt-drawings.js';
+import { cleanMedia, MEDIA_TYPES as SOUND_TYPES } from '../draw/media.js';
+import { writeImageMap } from '../draw/image-map.js';
+import { versionFiles } from './odf-versions.js';
+import { contentShown } from '../editor/content-controls.js';
+import { writeOdfForms, FORMX } from './odf-forms.js';
+
+// A control's implementation is named as ooo:com.sun.star..., which LibreOffice reads only with the prefix declared.
+const OOO = 'http://openoffice.org/2004/office';
+import { fieldText, holds } from '../editor/doc-fields.js';
+import { withTheme, cleanTheme } from '../color-themes.js';
+import { themeElement } from './odf-theme.js';
 import {
-  MIMETYPES, ODF_VERSION, ROOT_NAMESPACES, odfPackage, MEDIA_TYPES, extensionOf, toBase64,
+  MIMETYPES, ODF_VERSION, ROOT_NAMESPACES, odfPackage, MEDIA_TYPES, extensionOf, toBase64, fromBase64,
 } from './odf.js';
 
 const FONTS = {
@@ -53,10 +66,18 @@ const mmToPx = (mm) => (mm * 96) / 25.4;
  * @param {{flat?: boolean}} options
  * @returns {{entries?: object[], text?: string, losses: Losses}}
  */
-export function writeOdt(document, images = new Map(), { flat = false } = {}) {
-  const writer = new TextWriter(document, images, flat);
+/** Writer's First Page style, which title pages take. */
+const TITLE_MASTER = 'First_20_Page';
+
+export function writeOdt(document, images = new Map(), { flat = false, master = null } = {}) {
+  // The colours a theme gives titles and headings are written into their styles, so LibreOffice shows them too.
+  const writer = new TextWriter(withTheme(document), images, flat);
+  writer.masterParts = master;
   return writer.write();
 }
+
+/** A master document's type: a text whose sections are linked to text files of their own. */
+export const MASTER_MIMETYPE = 'application/vnd.oasis.opendocument.text-master';
 
 /** Paper's kinds of source as ODF names them. */
 const ODF_CITE = { book: 'book', article: 'article', website: 'www', thesis: 'phdthesis', report: 'techreport', misc: 'misc' };
@@ -74,6 +95,7 @@ class TextWriter {
     this.losses = new Losses();
     this.paragraphStyles = new Map();
     this.textStyles = new Map();
+    this.rubyStyles = new Map();
     this.graphicStyles = new Map();
     this.pictures = new Map();
     this.frames = 0;
@@ -88,6 +110,36 @@ class TextWriter {
     this.drawStyles = new Map();
     this.drawNamed = new Map();
     this.drawIds = new Map();
+    // Frames are found by name in a chain, so each frame's name is made unique.
+    this.frameNames = new Map();
+    const used = new Set();
+    for (const o of this.drawings.filter((d) => d.frame)) {
+      const base = o.name || 'Frame';
+      let name = base;
+      for (let n = 2; used.has(name); n += 1) name = `${base}${n}`;
+      used.add(name);
+      this.frameNames.set(o.id, name);
+    }
+    // Form controls: each shape names its control in office:forms by an id.
+    this.controlIds = new Map(this.drawings.filter((d) => d.kind === 'control').map((d, i) => [d.id, `control${i + 1}`]));
+  }
+
+  /** office:forms, which leads the text: the forms and the controls in them. */
+  formsElement() {
+    const controls = this.drawings.filter((d) => d.kind === 'control' && this.controlIds.has(d.id)).map((d) => ({ id: this.controlIds.get(d.id), control: d.control }));
+    if (!controls.length && !(this.doc.forms ?? []).some((f) => f.hidden?.length)) return null;
+    const options = this.doc.formOptions ?? {};
+    return writeOdfForms(this.doc.forms ?? [], controls, '', {
+      design: options.openInDesign === true, autoFocus: options.autoFocus === true,
+      // An image control's picture goes into the package like any other.
+      picture: (url) => {
+        const m = /^data:image\/(png|jpeg|gif|webp);base64,(.*)$/s.exec(url ?? '');
+        if (!m) return null;
+        const href = `Pictures/control${this.pictures.size + 1}.${m[1] === 'jpeg' ? 'jpg' : m[1]}`;
+        this.pictures.set(href, fromBase64(m[2]));
+        return href;
+      },
+    });
   }
 
   /** An automatic graphic style for a drawing, one per look. */
@@ -115,8 +167,25 @@ class TextWriter {
         return { href };
       },
       pictureByHref: (href) => this.pictures.get(href) ?? null,
+      // A sound or a film goes into the package, stored as it is; a linked one stays a link.
+      media: (x) => {
+        const m = cleanMedia(x.media);
+        if (m.link) return m.link;
+        const data = /^data:([^;,]+);base64,(.*)$/s.exec(m.resource ?? '');
+        if (!data) { this.losses.add('Sounds and films whose file was missing'); return null; }
+        if (this.flat) { this.losses.add('Sounds and films, which a flat file cannot hold'); return null; }
+        this.media ??= new Map();
+        if (!this.media.has(m.resource)) {
+          const ext = Object.entries(SOUND_TYPES).find(([, t]) => t === m.mime)?.[0] ?? 'bin';
+          this.media.set(m.resource, { name: `Media/media${this.media.size + 1}.${ext}`, bytes: fromBase64(data[2]), type: m.mime });
+        }
+        return this.media.get(m.resource).name;
+      },
       page: { left: mmToPx(this.page.margins.left), top: mmToPx(this.page.margins.top) },
       flat: this.flat,
+      frameName: (id) => this.frameNames.get(id) ?? null,
+      chained: (id) => this.drawings.some((d) => d.chain === id),
+      controlId: (id) => this.controlIds.get(id) ?? null,
     });
     if (!element) this.losses.add('Drawings that could not be written, left out');
     return element;
@@ -128,7 +197,7 @@ class TextWriter {
   }
 
   write() {
-    this.fields = documentFields({ blocks: this.doc.blocks });
+    this.fields = documentFields({ blocks: this.doc.blocks, userFields: this.doc.userFields });
     // A file written from the working document holds the covered text in full; only the redacted export leaves it out.
     if (this.doc.blocks.some((block) => [...runListsOf(block)].some(({ runs }) => runs.some((run) => run.redact)))) {
       this.losses.add('Text marked to be covered, written in full: File, Export Redacted makes a copy without it');
@@ -147,16 +216,22 @@ class TextWriter {
     const sections = this.sections();
     const recording = Boolean(this.doc.review?.recording);
     const body = [
+      this.formsElement(),
       this.regions.length || recording ? tag('text:tracked-changes', { 'text:track-changes': recording ? 'true' : 'false' }, this.regions) : null,
       sequences.length ? tag('text:sequence-decls', {}, sequences.map((name) => tag('text:sequence-decl', { 'text:display-outline-level': '0', 'text:name': name }))) : null,
+      Object.keys(this.doc.userFields ?? {}).length ? tag('text:user-field-decls', {}, Object.entries(this.doc.userFields).map(([name, value]) => tag('text:user-field-decl', { 'office:value-type': 'string', 'office:string-value': value, 'text:name': name }))) : null,
       ...sections,
     ];
     const master = this.masterPage();
 
     if (this.flat) {
+      if (this.doc.versions?.length) this.losses.add('Versions, which a flat file cannot hold');
       const root = tag('office:document', {
         ...ROOT_NAMESPACES,
         ...REVIEW_NAMESPACES,
+        'xmlns:form': NS.form,
+        'xmlns:formx': FORMX,
+        'xmlns:ooo': OOO,
         'office:version': ODF_VERSION,
         'office:mimetype': MIMETYPES.text,
       },
@@ -168,7 +243,7 @@ class TextWriter {
       return { text: xmlDocument(root), losses: this.losses };
     }
 
-    const content = tag('office:document-content', { ...ROOT_NAMESPACES, ...REVIEW_NAMESPACES, 'office:version': ODF_VERSION },
+    const content = tag('office:document-content', { ...ROOT_NAMESPACES, ...REVIEW_NAMESPACES, 'xmlns:form': NS.form, 'xmlns:formx': FORMX, 'xmlns:ooo': OOO, 'office:version': ODF_VERSION },
       this.fontFaces(),
       tag('office:automatic-styles', {}, this.automaticStyles()),
       tag('office:body', {}, tag('office:text', {}, body)));
@@ -185,12 +260,31 @@ class TextWriter {
         name, data: bytes, mediaType: MEDIA_TYPES[extensionOf(name)] ?? 'application/octet-stream',
       })),
       ...this.fontFiles(),
+      ...[...(this.media?.values() ?? [])].map((m) => ({ name: m.name, data: m.bytes, mediaType: m.type, store: true })),
+      ...versionFiles(this.doc.versions),
+      ...this.settingsFiles(),
       ...this.objects.flatMap((object) => [
         { name: `${object.folder}/`, mediaType: object.mediaType ?? CHART_MIMETYPE, manifestOnly: true },
         { name: `${object.folder}/content.xml`, data: object.xml, mediaType: 'text/xml' },
+        ...(object.settings ? [{ name: `${object.folder}/settings.xml`, data: object.settings, mediaType: 'text/xml' }] : []),
       ]),
     ];
-    return { entries: odfPackage(MIMETYPES.text, files), losses: this.losses };
+    return { entries: odfPackage(this.masterParts ? MASTER_MIMETYPE : MIMETYPES.text, files), losses: this.losses };
+  }
+
+  /** Tools › Protect Document: fields and bookmarks protected, as LibreOffice keeps them among the document's settings. */
+  settingsFiles() {
+    const p = this.doc.protection;
+    if (!p?.fields && !p?.bookmarks) return [];
+    const CONFIG = 'urn:oasis:names:tc:opendocument:xmlns:config:1.0';
+    const item = (name, on) => tag('config:config-item', { 'config:name': name, 'config:type': 'boolean' }, on ? 'true' : 'false');
+    return [{
+      name: 'settings.xml',
+      data: xmlDocument(tag('office:document-settings', { 'xmlns:office': NS.office, 'xmlns:config': CONFIG, 'xmlns:ooo': 'http://openoffice.org/2004/office', 'office:version': ODF_VERSION },
+        tag('office:settings', {}, tag('config:config-item-set', { 'config:name': 'ooo:configuration-settings' },
+          item('ProtectFields', p.fields), item('ProtectBookmarks', p.bookmarks))))),
+      mediaType: 'text/xml',
+    }];
   }
 
   // Fonts
@@ -355,7 +449,9 @@ class TextWriter {
       this.listStyle('number'),
       this.outlineStyle(),
       this.notesConfiguration(),
+      this.lineNumbering(),
       ...this.drawNamed.values(),
+      themeElement(cleanTheme(this.doc.theme)),
     );
     return tag('office:styles', {}, styles);
   }
@@ -375,6 +471,17 @@ class TextWriter {
       }, tag('style:list-level-properties', { 'text:list-level-position-and-space-mode': 'label-alignment' },
         tag('style:list-level-label-alignment', { 'text:label-followed-by': 'listtab' })));
     }));
+  }
+
+  /** Tools › Line Numbering, in LibreOffice's configuration; with none, lines are not numbered. */
+  lineNumbering() {
+    const n = this.doc.lineNumbering;
+    if (!n) return null;
+    return tag('text:linenumbering-configuration', {
+      'text:number-lines': 'true', 'text:increment': String(n.every), 'text:offset': formatLength(n.distance, 'cm'),
+      'text:number-position': n.position, 'style:num-format': '1', 'text:count-empty-lines': String(n.countBlank),
+      'text:count-in-text-boxes': 'false', 'text:restart-on-page': String(n.restart),
+    }, n.separator ? tag('text:linenumbering-separator', { 'text:increment': String(n.separatorEvery) }, n.separator) : null);
   }
 
   /** How footnotes and endnotes count, when it is not the usual way. */
@@ -409,12 +516,14 @@ class TextWriter {
 
   // Automatic styles
 
-  paragraphStyle(parent, { align = 'left', breakBefore = false, para = null } = {}) {
-    const needsOwn = (align && align !== 'left') || breakBefore || para;
+  paragraphStyle(parent, { align = 'left', breakBefore = false, pageNumber = null, para = null, titlePage = false } = {}) {
+    const needsOwn = (align && align !== 'left') || breakBefore || para || titlePage;
     if (!needsOwn) return parent;
-    const key = `${parent}|${align}|${breakBefore}|${JSON.stringify(para ?? {})}`;
+    const restart = breakBefore === true && pageNumber ? pageNumber : null;
+    if (titlePage) this.titlePages = true;
+    const key = `${parent}|${align}|${breakBefore}|${restart}|${JSON.stringify(para ?? {})}|${Boolean(titlePage)}`;
     if (!this.paragraphStyles.has(key)) {
-      this.paragraphStyles.set(key, { name: `P${this.paragraphStyles.size + 1}`, parent, align, breakBefore, para });
+      this.paragraphStyles.set(key, { name: `P${this.paragraphStyles.size + 1}`, parent, align, breakBefore, pageNumber: restart, para, titlePage: Boolean(titlePage) });
     }
     return this.paragraphStyles.get(key).name;
   }
@@ -461,18 +570,29 @@ class TextWriter {
     for (const style of this.paragraphStyles.values()) {
       const props = {};
       if (style.align && style.align !== 'left') props['fo:text-align'] = alignValue[style.align];
-      if (style.breakBefore) props['fo:break-before'] = 'page';
+      // A page numbered afresh starts with the page style again, as LibreOffice writes it; a plain break is a break.
+      if (style.breakBefore === true && style.pageNumber) props['style:page-number'] = String(style.pageNumber);
+      else if (style.breakBefore === true && !style.titlePage) props['fo:break-before'] = 'page';
+      else if (style.breakBefore === 'column') props['fo:break-before'] = 'column';
       const para = style.para ?? {};
       if (para.spaceBefore !== undefined) props['fo:margin-top'] = formatLength(mmFromPt(para.spaceBefore), 'cm');
       if (para.spaceAfter !== undefined) props['fo:margin-bottom'] = formatLength(mmFromPt(para.spaceAfter), 'cm');
       if (para.lineHeight !== undefined) props['fo:line-height'] = `${Math.round((para.lineHeight / 1.15) * 100)}%`;
       if (para.indent !== undefined) props['fo:margin-left'] = formatLength(mmFromPt(para.indent), 'cm');
+      if (para.firstLine !== undefined) props['fo:text-indent'] = formatLength(mmFromPt(para.firstLine), 'cm');
       out.push(tag('style:style', {
         'style:name': style.name, 'style:family': 'paragraph', 'style:parent-style-name': style.parent,
+        // A title page starts with Writer's First Page style, which goes on with the default style.
+        'style:master-page-name': style.titlePage ? TITLE_MASTER : style.breakBefore === true && style.pageNumber ? 'Standard' : null,
       }, tag('style:paragraph-properties', props)));
     }
     for (const style of this.textStyles.values()) {
       out.push(tag('style:style', { 'style:name': style.name, 'style:family': 'text' }, tag('style:text-properties', style.props)));
+    }
+    for (const entry of this.dataStyles?.values() ?? []) out.push(entry.element);
+    for (const [key, name] of this.rubyStyles) {
+      const [position, align] = key.split('|');
+      out.push(tag('style:style', { 'style:name': name, 'style:family': 'ruby' }, tag('style:ruby-properties', { 'style:ruby-position': position, 'style:ruby-align': align })));
     }
     out.push(...this.tableStyles);
     out.push(...this.drawStyles.values());
@@ -542,21 +662,74 @@ class TextWriter {
       }
       return tag('text:p', { 'text:style-name': alignStyles.get(key) }, slotContent(slot.text));
     };
+    // A watermark is Writer's: a shape of words in the header, standing in the middle of the page behind the text.
+    const mark = this.page.watermark ? this.watermarkShape(this.page.watermark) : null;
     const band = (part, which, element) => {
       const slot = running[part][which];
-      return tag(element, {}, slot ? paragraphFor(part, slot) : tag('text:p', { 'text:style-name': part === 'header' ? 'Header' : 'Footer' }));
+      const paragraph = slot ? paragraphFor(part, slot) : tag('text:p', { 'text:style-name': part === 'header' ? 'Header' : 'Footer' });
+      if (part === 'header' && mark) paragraph.children.push(mark);
+      return tag(element, {}, paragraph);
     };
 
     const children = [];
     for (const part of ['header', 'footer']) {
       const slots = running[part];
-      const any = slots.default || (running.evenDifferent && slots.even) || (running.firstDifferent && slots.first);
+      const any = slots.default || (running.evenDifferent && slots.even) || (running.firstDifferent && slots.first) || (part === 'header' && mark);
       if (!any) continue;
       children.push(band(part, 'default', `style:${part}`));
       if (running.evenDifferent) children.push(band(part, 'even', `style:${part}-left`));
       if (running.firstDifferent) children.push(band(part, 'first', `style:${part}-first`));
     }
-    return tag('style:master-page', { 'style:name': 'Standard', 'style:page-layout-name': 'Mpm1' }, children);
+    const standard = tag('style:master-page', { 'style:name': 'Standard', 'style:page-layout-name': 'Mpm1' }, children);
+    if (!this.titlePages) return standard;
+    // Title pages show the first page's header and footer, which are most often none.
+    const first = ['header', 'footer'].filter((part) => running[part].first || (part === 'header' && mark)).map((part) => band(part, 'first', `style:${part}`));
+    return [standard, tag('style:master-page', { 'style:name': TITLE_MASTER, 'style:display-name': 'First Page', 'style:page-layout-name': 'Mpm1', 'style:next-style-name': 'Standard' }, first)];
+  }
+
+  /** The data style a cell's number format takes, written once among the automatic styles. */
+  dataStyle(format) {
+    if (!format) return null;
+    this.dataStyles ??= new Map();
+    const key = JSON.stringify(format);
+    if (!this.dataStyles.has(key)) {
+      const name = `N${this.dataStyles.size + 1}`;
+      this.dataStyles.set(key, { name, element: dataStyleElement(name, format) });
+    }
+    return this.dataStyles.get(key).name;
+  }
+
+  /** Writer's watermark: words of Fontwork, pale and turned, in the middle of the page. */
+  watermarkShape(w) {
+    const size = pageDimensions(this.page);
+    const landscape = this.page.orientation === 'landscape';
+    const width = landscape ? size.h : size.w;
+    const height = landscape ? size.w : size.h;
+    const font = watermarkSize(w, width, height);
+    const sw = font * 0.55 * [...w.text].length;
+    const sh = font;
+    const turn = (w.angle * Math.PI) / 180;
+    const cx = width / 2 - this.page.margins.left;
+    const cy = height / 2 - this.page.margins.top * 0.4;
+    const tx = cx - ((sw / 2) * Math.cos(turn) + (sh / 2) * Math.sin(turn));
+    const ty = cy - (-(sw / 2) * Math.sin(turn) + (sh / 2) * Math.cos(turn));
+    const mm = (v) => `${v.toFixed(2)}mm`;
+    this.masterAutomatic.push(tag('style:style', { 'style:name': 'Mwm1', 'style:family': 'graphic' },
+      tag('style:graphic-properties', {
+        'draw:stroke': 'none', 'draw:fill': 'solid', 'draw:fill-color': w.color, 'draw:opacity': `${100 - w.transparency}%`, 'draw:shadow': 'hidden',
+        'style:run-through': 'background', 'style:wrap': 'run-through', 'style:number-wrapped-paragraphs': 'no-limit',
+        'style:vertical-pos': 'middle', 'style:vertical-rel': 'page', 'style:horizontal-pos': 'center', 'style:horizontal-rel': 'page',
+        'draw:wrap-influence-on-position': 'once-concurrent', 'style:flow-with-text': 'false',
+      }),
+      tag('style:text-properties', { 'fo:font-family': w.font ?? 'Liberation Sans', 'fo:font-size': `${(font / 0.3528).toFixed(1)}pt` })));
+    return tag('draw:custom-shape', {
+      'text:anchor-type': 'char', 'draw:z-index': '0', 'draw:name': 'PowerPlusWaterMarkObject1', 'draw:style-name': 'Mwm1',
+      'svg:width': mm(sw), 'svg:height': mm(sh), 'draw:transform': `rotate (${Number(turn.toFixed(12))}) translate (${mm(tx)} ${mm(ty)})`,
+    }, tag('text:p', {}, w.text), tag('draw:enhanced-geometry', {
+      'svg:viewBox': '0 0 21600 21600', 'draw:text-areas': '0 0 21600 21600', 'draw:text-path': 'true', 'draw:text-path-mode': 'shape',
+      'draw:text-path-scale': 'shape', 'draw:text-path-same-letter-heights': 'false', 'draw:type': 'fontwork-plain-text',
+      'draw:enhanced-path': 'M 0 0 L 21600 0 N M 0 21600 L 21600 21600 N',
+    }));
   }
 
   // Body
@@ -574,7 +747,7 @@ class TextWriter {
       case 'code': {
         const lines = splitLines(block.runs);
         return lines.map((runs, i) => tag('text:p', {
-          'text:style-name': this.paragraphStyle(NAMED.code.name, { breakBefore: i === 0 && block.breakBefore }),
+          'text:style-name': this.paragraphStyle(NAMED.code.name, { breakBefore: i === 0 && block.breakBefore, pageNumber: block.pageNumber, titlePage: i === 0 && block.titlePage }),
         }, this.runs(runs, { keepNewlines: false })));
       }
       case 'list':
@@ -600,9 +773,20 @@ class TextWriter {
 
   /** The body: blocks after a section mark of several columns go inside a section that flows in them. */
   sections() {
-    const out = [];
+    const all = [];
+    let out = all;
     let section = null;
+    // A master document puts each part in a section linked to its file, with a copy of the part inside, as LibreOffice keeps one.
+    const parts = new Map((this.masterParts ?? []).map((part) => [part.from, part]));
     for (const block of this.doc.blocks) {
+      const part = parts.get(block.id);
+      if (part) {
+        const linked = tag('text:section', { 'text:name': part.name },
+          tag('text:section-source', { 'xlink:href': part.href, 'xlink:type': 'simple', 'text:filter-name': 'writer8' }));
+        all.push(linked);
+        out = linked.children;
+        section = null;
+      }
       if (block.kind === 'section') {
         section = null;
         if (block.columns > 1) {
@@ -628,6 +812,7 @@ class TextWriter {
       if (section) section.children.push(...elements);
       else out.push(...elements);
     }
+    out = all;
     // Drawings anchored to a page stand before the text, each naming its page.
     const known = new Set(this.doc.blocks.map((b) => b.id));
     const onPages = this.drawings.filter((o) => o.anchor?.type === 'page'
@@ -637,16 +822,23 @@ class TextWriter {
   }
 
   /** A table: its width the text column's, its columns in proportion, its borders on each cell. */
-  table(block) {
+  table(block, width = null) {
     this.tableCount += 1;
     const name = `Table${this.tableCount}`;
     const size = pageDimensions(this.page);
     const landscape = this.page.orientation === 'landscape';
-    const content = (landscape ? size.h : size.w) - this.page.margins.left - this.page.margins.right;
+    // A table inside a cell is as wide as the cell, less its padding.
+    const content = width ?? (landscape ? size.h : size.w) - this.page.margins.left - this.page.margins.right;
     const cols = block.rows[0]?.cells.length ?? 1;
     const total = block.widths.reduce((a, b) => a + b, 0) || cols;
-    this.tableStyles.push(tag('style:style', { 'style:name': name, 'style:family': 'table' },
-      tag('style:table-properties', { 'style:width': `${content.toFixed(2)}mm`, 'table:align': 'margins', 'fo:break-before': block.breakBefore ? 'page' : null })));
+    const restart = block.breakBefore === true && block.pageNumber ? block.pageNumber : null;
+    if (block.titlePage) this.titlePages = true;
+    this.tableStyles.push(tag('style:style', { 'style:name': name, 'style:family': 'table', 'style:master-page-name': block.titlePage ? TITLE_MASTER : restart ? 'Standard' : null },
+      tag('style:table-properties', {
+        'style:width': `${content.toFixed(2)}mm`, 'table:align': 'margins',
+        'fo:break-before': restart || block.titlePage ? null : block.breakBefore === true ? 'page' : block.breakBefore === 'column' ? 'column' : null,
+        'style:page-number': restart ? String(restart) : null,
+      })));
     const columns = block.widths.map((width, c) => {
       const columnName = `${name}.C${c + 1}`;
       this.tableStyles.push(tag('style:style', { 'style:name': columnName, 'style:family': 'table-column' },
@@ -663,23 +855,33 @@ class TextWriter {
       for (const side of ['top', 'right', 'bottom', 'left']) {
         sides[side] = block.borders === 'all' || (block.borders === 'outer' && edge[side]) || (block.borders === 'rows' && side === 'top' && !edge.top);
       }
-      const key = JSON.stringify([sides, cell.bg ?? null, cell.valign ?? null]);
+      const key = JSON.stringify([sides, cell.bg ?? null, cell.valign ?? null, Boolean(cell.protect), cell.format ?? null, Number.isFinite(cell.value)]);
       if (!cellStyles.has(key)) {
         const styleName = `${name}.cell${cellStyles.size + 1}`;
-        const props = { 'fo:padding': '0.1cm', 'fo:background-color': cell.bg ?? null, 'style:vertical-align': cell.valign ?? null };
+        const props = { 'fo:padding': '0.1cm', 'fo:background-color': cell.bg ?? null, 'style:vertical-align': cell.valign ?? null, 'style:cell-protect': cell.protect ? 'protected' : null };
         for (const [side, on] of Object.entries(sides)) props[`fo:border-${side}`] = on ? line : 'none';
-        this.tableStyles.push(tag('style:style', { 'style:name': styleName, 'style:family': 'table-cell' }, tag('style:table-cell-properties', props)));
+        const data = cell.format ?? (Number.isFinite(cell.value) ? { kind: 'general' } : null);
+        this.tableStyles.push(tag('style:style', { 'style:name': styleName, 'style:family': 'table-cell', 'style:data-style-name': this.dataStyle(data) }, tag('style:table-cell-properties', props)));
         cellStyles.set(key, styleName);
       }
       return cellStyles.get(key);
     };
+    // A cell's paragraphs, and the tables inside it in their places; a table at the end is followed by a paragraph, as LibreOffice keeps it.
+    const cellBody = (row, c, cell) => {
+      const style = this.paragraphStyle(row.header ? 'Table_20_Heading' : 'Table_20_Contents', { align: cell.align ?? 'left' });
+      const span = block.widths.slice(c, c + (cell.colspan ?? 1)).reduce((a, b) => a + b, 0);
+      const pieces = cellPieces(cell.runs);
+      const out = pieces.map((piece) => (piece.table ? this.table(piece.table, Math.max(5, (content * span) / total - 2)) : tag('text:p', { 'text:style-name': style }, this.runs(piece.runs))));
+      if (pieces[pieces.length - 1]?.table) out.push(tag('text:p', { 'text:style-name': style }));
+      return out;
+    };
     const rowElement = (row, r) => tag('table:table-row', {}, row.cells.map((cell, c) => (cell.covered
       ? tag('table:covered-table-cell', {})
       : tag('table:table-cell', {
-        'table:style-name': cellStyle(r, c, cell), 'office:value-type': 'string',
+        'table:style-name': cellStyle(r, c, cell), ...valueAttributes(cell),
         'table:number-columns-spanned': cell.colspan > 1 ? String(cell.colspan) : null,
         'table:number-rows-spanned': cell.rowspan > 1 ? String(cell.rowspan) : null,
-      }, tag('text:p', { 'text:style-name': this.paragraphStyle(row.header ? 'Table_20_Heading' : 'Table_20_Contents', { align: cell.align ?? 'left' }) }, this.runs(cell.runs))))));
+      }, cellBody(row, c, cell)))));
     const headerCount = block.rows.findIndex((row) => !row.header);
     const heads = headerCount === -1 ? block.rows.length : headerCount;
     return tag('table:table', { 'table:name': name, 'table:style-name': name },
@@ -725,7 +927,7 @@ class TextWriter {
     }, tag('draw:object', this.flat ? {} : { 'xlink:href': `./${folder}`, 'xlink:type': 'simple', 'xlink:show': 'embed', 'xlink:actuate': 'onLoad' },
       this.flat ? odfChartDocument(block, { ...size, inline: true }) : null));
     if (block.link) this.losses.add('Charts taking their data from a spreadsheet, kept with the data they had');
-    return tag('text:p', { 'text:style-name': this.paragraphStyle('Standard', { align: block.align ?? 'center', breakBefore: block.breakBefore }) }, frame);
+    return tag('text:p', { 'text:style-name': this.paragraphStyle('Standard', { align: block.align ?? 'center', breakBefore: block.breakBefore, pageNumber: block.pageNumber, titlePage: block.titlePage }) }, frame);
   }
 
   /** An object of the text as the OpenDocument element that does the same. */
@@ -745,7 +947,8 @@ class TextWriter {
         // A formula is an object of its own, its MathML holding the TeX it was typed as.
         this.frames += 1;
         const folder = `Object ${this.objects.length + 1}`;
-        if (!this.flat) this.objects.push({ folder, xml: odfFormulaXml(object), mediaType: FORMULA_MIMETYPE });
+        if (!this.flat) this.objects.push({ folder, xml: odfFormulaXml(object), mediaType: FORMULA_MIMETYPE, settings: formulaSettingsXml(object.format) });
+        if (this.flat && object.format) this.losses.add('The format of formulas, which a flat file does not carry');
         const length = (object.tex ?? object.mathml ?? '').length;
         return tag('draw:frame', {
           'draw:style-name': this.graphicStyle(), 'draw:name': `Formula${this.frames}`, 'text:anchor-type': 'as-char',
@@ -765,14 +968,38 @@ class TextWriter {
         const name = object.target.startsWith('heading:') ? `__RefHeading__${object.target.slice(8)}` : object.target;
         return tag('text:bookmark-ref', { 'text:reference-format': object.show === 'page' ? 'page' : 'text', 'text:ref-name': name }, shown);
       }
-      case 'field':
-        if (object.field === 'page') return tag('text:page-number', { 'text:select-page': 'current' }, '1');
-        if (object.field === 'pages') return tag('text:page-count', {}, '1');
-        if (object.field === 'date') return tag('text:date', {}, new Date().toISOString().slice(0, 10));
-        if (object.field === 'time') return tag('text:time', {}, new Date().toTimeString().slice(0, 5));
-        return tag('text:chapter', { 'text:display': 'name', 'text:outline-level': '1' }, '');
+      case 'field': {
+        const shown = fieldText(object, this.fields.context) ?? '';
+        const cond = (c) => `ooow:${c}`;
+        switch (object.field) {
+          case 'page': return tag('text:page-number', { 'text:select-page': 'current' }, '1');
+          case 'pages': return tag('text:page-count', {}, '1');
+          case 'date': return tag('text:date', {}, shown);
+          case 'time': return tag('text:time', {}, shown);
+          case 'filename': return tag('text:file-name', { 'text:display': 'name-and-extension' }, shown);
+          case 'words': return tag('text:word-count', {}, shown);
+          case 'characters': return tag('text:character-count', {}, shown);
+          case 'input': return tag('text:text-input', { 'text:description': object.hint ?? null }, shown);
+          case 'placeholder': return tag('text:placeholder', { 'text:placeholder-type': 'text', 'text:description': object.hint }, shown);
+          case 'list': return tag('text:drop-down', { 'text:name': 'List' }, [
+            ...object.items.map((item, i) => tag('text:label', { 'text:value': item, 'text:current-selected': i === object.chosen ? 'true' : null })), shown]);
+          case 'hidden-text': return tag('text:hidden-text', { 'text:condition': cond(object.condition), 'text:string-value': object.text, 'text:is-hidden': shown ? 'false' : 'true' });
+          case 'hidden-paragraph': return tag('text:hidden-paragraph', { 'text:condition': cond(object.condition), 'text:is-hidden': String(holds(object.condition, this.fields.context.userFields)) });
+          case 'conditional': return tag('text:conditional-text', {
+            'text:condition': cond(object.condition), 'text:string-value-if-true': object.then, 'text:string-value-if-false': object.else,
+            'text:current-value': String(holds(object.condition, this.fields.context.userFields)),
+          }, shown);
+          case 'user': return tag('text:user-field-get', { 'text:name': object.name }, shown);
+          default: return tag('text:chapter', { 'text:display': 'name', 'text:outline-level': '1' }, '');
+        }
+      }
       case 'merge':
-        return tag('text:database-display', { 'text:table-name': 'Data', 'text:table-type': 'table', 'text:column-name': object.name }, `<${object.name}>`);
+        return tag('text:database-display', { 'text:database-name': object.database ?? null, 'text:table-name': object.table ?? 'Data', 'text:table-type': 'table', 'text:column-name': object.name }, `<${object.name}>`);
+      case 'ruby': {
+        const key = `${object.position ?? 'above'}|${object.align ?? 'center'}`;
+        if (!this.rubyStyles.has(key)) this.rubyStyles.set(key, `Ru${this.rubyStyles.size + 1}`);
+        return tag('text:ruby', { 'text:style-name': this.rubyStyles.get(key) }, tag('text:ruby-base', {}, object.base), tag('text:ruby-text', {}, object.text));
+      }
       case 'cite':
         return tag('text:bibliography-mark', {
           'text:identifier': object.key, 'text:bibliography-type': ODF_CITE[object.kind] ?? 'book',
@@ -798,9 +1025,38 @@ class TextWriter {
         const o = this.drawings.find((d) => d.id === object.id);
         return o ? this.drawingElement({ ...o, anchor: { type: 'as-char' } }) : null;
       }
+      case 'content': return this.contentControl(object);
       default:
         return null;
     }
+  }
+
+  /** Form › Content Controls, as LibreOffice writes them: loext:content-control round the words it holds. */
+  contentControl(o) {
+    const k = o.kind;
+    const attrs = {
+      'loext:showing-place-holder': o.placeholder || (!o.text && !['checkbox', 'picture'].includes(k)) ? 'true' : null,
+      'loext:checkbox': k === 'checkbox' ? 'true' : null,
+      'loext:checked': k === 'checkbox' ? String(o.checked) : null,
+      'loext:checked-state': k === 'checkbox' ? o.checkedChar : null,
+      'loext:unchecked-state': k === 'checkbox' ? o.uncheckedChar : null,
+      'loext:picture': k === 'picture' ? 'true' : null,
+      'loext:date': k === 'date' ? 'true' : null,
+      // LibreOffice's date codes are D, M and Y where Word's are d, M and y.
+      'loext:date-format': k === 'date' ? o.format.replace(/d/g, 'D').replace(/y/g, 'Y') : null,
+      'loext:current-date': k === 'date' && o.date ? `${o.date}T00:00:00Z` : null,
+      'loext:plain-text': k === 'plain' ? 'true' : null,
+      'loext:combobox': k === 'combo' ? 'true' : null,
+      'loext:dropdown': k === 'dropdown' ? 'true' : null,
+      'loext:alias': o.alias ?? null,
+      'loext:tag': o.tag ?? null,
+    };
+    const items = (o.items ?? []).map((item) => tag('loext:list-item', { 'loext:display-text': item.display, 'loext:value': item.value }));
+    let inner;
+    if (k === 'picture') {
+      inner = o.resource ? this.drawingElement({ id: `cc-${o.resource}`, kind: 'image', resource: o.resource, x: 0, y: 0, w: o.w, h: o.h, rotation: 0, anchor: { type: 'as-char' } }) : null;
+    } else inner = contentShown(o);
+    return tag('loext:content-control', attrs, items, inner);
   }
 
   /** Block kinds belonging to another program, such as Notes' to-dos. */
@@ -834,7 +1090,7 @@ class TextWriter {
       }
       named = this.listVariants.get(key).attrs['style:name'];
     }
-    const paragraphStyle = this.paragraphStyle(NAMED.body.name, { align: block.align, breakBefore: block.breakBefore, para: block.para });
+    const paragraphStyle = this.paragraphStyle(NAMED.body.name, { align: block.align, breakBefore: block.breakBefore, pageNumber: block.pageNumber, titlePage: block.titlePage, para: block.para });
     const root = tag('text:list', { 'text:style-name': named });
     const stack = [{ level: 0, list: root, item: null }];
     for (const item of block.items) {
@@ -882,9 +1138,10 @@ class TextWriter {
       : tag('draw:image', {
         'xlink:href': name, 'xlink:type': 'simple', 'xlink:show': 'embed', 'xlink:actuate': 'onLoad',
         'draw:mime-type': MEDIA_TYPES[ext] ?? null,
-      }));
+      }), writeImageMap(block.imageMap, (px) => formatLength(mmFromPx(px), 'cm')),
+    block.alt ? tag('svg:title', {}, block.alt) : null, block.description ? tag('svg:desc', {}, block.description) : null);
 
-    const style = this.paragraphStyle('Standard', { align: block.align ?? 'center', breakBefore: block.breakBefore });
+    const style = this.paragraphStyle('Standard', { align: block.align ?? 'center', breakBefore: block.breakBefore, pageNumber: block.pageNumber, titlePage: block.titlePage });
     const caption = (block.caption ?? []).map((run) => run.text).join('');
     if (!caption) return [tag('text:p', { 'text:style-name': style }, picture)];
 
@@ -902,7 +1159,8 @@ class TextWriter {
 
   /** Runs as spans, spaces ODF would collapse written as text:s. */
   runs(list, { keepNewlines = true, changes = true, comments = true } = {}) {
-    const runs = list ?? [];
+    // A table among runs outside a cell is written as its text; cells split at their tables before they get here.
+    const runs = withoutTables(list ?? []);
     const out = [];
     let afterSpace = true;
     let insertion = null;

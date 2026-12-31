@@ -61,6 +61,7 @@ describe('search everywhere', () => {
     expect(rows[1].textContent).toMatch(/GRT Grid/);
 
     rows[1].click();
+    await tick(0);
     expect(open).not.toHaveBeenCalled();
     expect(at('state').textContent).toMatch(/GRT Grid/);
     rows[0].click();

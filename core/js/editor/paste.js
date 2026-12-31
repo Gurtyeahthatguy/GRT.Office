@@ -1,6 +1,6 @@
 /** Turning whatever the clipboard holds into the model. */
 
-import { normaliseRuns, makeBlock, MARKS, normaliseTable, TABLE_LIMITS } from './model.js';
+import { normaliseRuns, makeBlock, MARKS, normaliseTable, TABLE_LIMITS, OBJECT } from './model.js';
 
 /** Elements that turn into blocks of their own. */
 const BLOCK_TAGS = {
@@ -35,9 +35,10 @@ const IGNORED = new Set(['script', 'style', 'noscript', 'head', 'meta', 'link', 
  * Converts pasted HTML into blocks.
  * @param {string} html
  * @param {Document} document the parsing document (the page's own will do)
+ * @param {{lineBreaks?: boolean}} options whether a line may break inside a paragraph; without, a break is a space
  * @returns {{blocks: Object[], dropped: string[]}}
  */
-export function blocksFromHtml(html, document) {
+export function blocksFromHtml(html, document, { lineBreaks = false } = {}) {
   const parsed = new DOMParser().parseFromString(html, 'text/html');
   const dropped = new Set();
   const blocks = [];
@@ -84,7 +85,7 @@ export function blocksFromHtml(html, document) {
     }
 
     if (tag === 'br') {
-      addRun(inPre ? '\n' : ' ', marks);
+      addRun(inPre || lineBreaks ? '\n' : ' ', marks);
       return;
     }
 
@@ -109,8 +110,11 @@ export function blocksFromHtml(html, document) {
           open('paragraph');
           for (const child of td.childNodes) walk(child, marks, null);
           const inner = blocks.splice(from);
-          const lines = inner.flatMap((b) => (b.kind === 'list' ? b.items.map((item) => item.runs) : b.runs ? [b.runs] : []));
-          const cell = { runs: normaliseRuns(lines.flatMap((runs, i) => (i ? [{ text: '\n' }, ...runs] : runs))) };
+          // A table inside the cell stays one, on a line of its own; the table's cleaning cleans the cell's text too.
+          const lines = inner.flatMap((b) => (b.kind === 'list' ? b.items.map((item) => item.runs)
+            : b.kind === 'table' ? [[{ text: OBJECT, object: { type: 'table', rows: b.rows, widths: b.widths, borders: b.borders } }]]
+              : b.runs ? [b.runs] : []));
+          const cell = { runs: lines.flatMap((runs, i) => (i ? [{ text: '\n' }, ...runs] : runs)) };
           const colspan = Math.max(1, Math.min(td.colSpan || 1, TABLE_LIMITS.cols));
           const rowspan = Math.max(1, Math.min(td.rowSpan || 1, 100));
           if (colspan > 1) cell.colspan = colspan;
@@ -139,6 +143,8 @@ export function blocksFromHtml(html, document) {
       const level = Math.min((listContext?.level ?? -1) + 1, 5);
 
       for (const child of node.children) {
+        // Google Docs and older Word put a deeper list beside the items, not inside one.
+        if (['ul', 'ol'].includes(child.nodeName.toLowerCase())) { walk(child, marks, { block, level }); continue; }
         if (child.nodeName.toLowerCase() !== 'li') continue;
         block.items.push({ level, runs: [] });
         walk(child, marks, { block, level });
@@ -156,6 +162,13 @@ export function blocksFromHtml(html, document) {
     }
 
     const asBlock = BLOCK_TAGS[tag];
+    if (asBlock && listContext && current === listContext.block) {
+      // A paragraph inside an item is its text, and a second one a line below it.
+      const { runs } = current.items[current.items.length - 1];
+      if (runs.some((run) => run.text.trim())) runs.push({ text: lineBreaks ? '\n' : ' ' });
+      for (const child of node.childNodes) walk(child, marks, listContext, inPre || tag === 'pre');
+      return;
+    }
     if (asBlock) {
       open(asBlock.kind, asBlock);
       for (const child of node.childNodes) walk(child, marks, listContext, inPre || tag === 'pre');
@@ -184,16 +197,30 @@ export function blocksFromHtml(html, document) {
       if (block.kind === 'table') return block;
       if (block.kind === 'list') {
         block.items = block.items
-          .map((item) => ({ level: item.level, runs: normaliseRuns(item.runs) }))
+          .map((item) => ({ level: item.level, runs: normaliseRuns(tidyLines(item.runs)) }))
           .filter((item) => item.runs.some((run) => run.text.trim() !== ''));
         return block.items.length > 0 ? block : null;
       }
-      block.runs = normaliseRuns(block.runs);
+      block.runs = normaliseRuns(block.kind === 'code' ? block.runs : tidyLines(block.runs));
       return block.runs.some((run) => run.text.trim() !== '') ? block : null;
     })
     .filter(Boolean);
 
   return { blocks: cleaned, dropped: [...dropped].sort() };
+}
+
+/** Runs without the breaks and spaces at the end of a block, and without a space beside a break, as a page shows them. */
+function tidyLines(runs) {
+  if (!runs.some((run) => run.text === '\n')) return runs;
+  const out = runs.map((run) => ({ ...run }));
+  out.forEach((run, i) => {
+    if (run.text !== '\n') return;
+    if (out[i - 1] && out[i - 1].text !== '\n') out[i - 1].text = out[i - 1].text.replace(/ +$/, '');
+    if (out[i + 1] && out[i + 1].text !== '\n') out[i + 1].text = out[i + 1].text.replace(/^ +/, '');
+  });
+  const kept = out.filter((run) => run.text !== '' || run.object);
+  while (kept.length && !kept.at(-1).object && kept.at(-1).text.trim() === '') kept.pop();
+  return kept;
 }
 
 /** Converts plain text into blocks, one paragraph per line. */

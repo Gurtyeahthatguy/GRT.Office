@@ -25,6 +25,33 @@ beforeEach(() => {
   document.body.innerHTML = '<nav id="bar"></nav>';
 });
 
+describe('the menus for a screen reader', () => {
+  const voice = () => document.getElementById('grt-menu-voice')?.textContent;
+
+  it('say the menu once, then each row the keys reach with its keys, its submenu and its state', () => {
+    const list = menus();
+    list[0].items.push({ label: 'Rulers', run: () => {}, checked: () => true }, { label: 'Italic', run: () => {}, enabled: () => false });
+    createMenubar(document.getElementById('bar'), list);
+    key('F10');
+    expect(voice()).toBe('Format menu, Bold, Ctrl+B');
+    key('ArrowDown');
+    expect(voice()).toBe('Text, submenu');
+    key('ArrowRight');
+    expect(voice()).toBe('Text menu, UPPERCASE');
+    key('ArrowLeft');
+    key('ArrowDown');
+    expect(voice()).toBe('Rulers, checked');
+    expect(document.getElementById('grt-menu-voice').getAttribute('aria-live')).toBe('assertive');
+  });
+
+  it('stay silent for the mouse', () => {
+    createMenubar(document.getElementById('bar'), menus());
+    key('F10');
+    rowNamed('Text').dispatchEvent(new MouseEvent('mouseenter'));
+    expect(voice()).toBe('Format menu, Bold, Ctrl+B');
+  });
+});
+
 describe('a submenu', () => {
   it('opens beside its row and runs what is chosen in it', () => {
     createMenubar(document.getElementById('bar'), menus());

@@ -112,7 +112,7 @@ export async function textAttributesDialog(o) {
   const html = tabs([
     { label: 'Text', html: `${check('grow', 'Resize shape to fit text', t.grow)}${check('wrap', 'Word wrap text in shape', t.wrap !== false)}`
       + `<div class="form-grid">${number('padding', 'Spacing to borders', t.padding ?? 6, { min: 0, max: 500 })}`
-      + `<label class="field"><span>Text anchor</span><select data-field="anchor">${options(['top', 'middle', 'bottom'], { top: 'Top', middle: 'Center', bottom: 'Bottom' }, t.anchor ?? 'middle')}</select></label></div>` },
+      + `<label class="field"><span>Text anchor</span><select data-field="anchor">${options(['top', 'middle', 'bottom'], { top: 'Top', middle: 'Center', bottom: 'Bottom' }, t.anchor ?? t.valign ?? 'middle')}</select></label></div>` },
   ]);
   if (!(await ask('Text', html))) return null;
   const f = readFields();

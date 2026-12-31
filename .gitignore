@@ -25,8 +25,15 @@ modules/*/src/vendor/mathjax-newcm-font/
 
 .env*
 *.pem
+# The public half of the key that signs the releases.
+!/release-key.pem
 *.key
 *.p12
 *.pfx
 *.jks
 *.keystore
+# Throwaway keys of self-signed test certificates, for the signing tests.
+!modules/grt-paper/tests/signed/sign-*.p12
+
+# What libFuzzer leaves when it finds a crash.
+core/grt-container/fuzz/artifacts/

@@ -148,7 +148,7 @@ describe.skipIf(!tools)('XML signatures', () => {
     const pkg = new Package(new Map(Object.entries(files)));
     const losses = new Losses();
     expect(await noteSignatures(pkg, losses, {})).toBe(pkg);
-    expect(losses.lines()[0]).toMatch(/^Signed by Mario Rossi: valid, but its authority is not among the trusted ones\. GRT checks digital signatures and does not make them/);
+    expect(losses.lines()[0]).toMatch(/^Signed by Mario Rossi: valid, but its authority is not among the trusted ones\. GRT checks the signatures of documents and signs only PDFs/);
     expect(await noteSignatures(new Package(new Map([['content.xml', enc(CONTENT)]])), new Losses(), {})).toBeNull();
     const pem = readFileSync(join(dir, 'rsa.pem'));
     const { list, added } = addTrusted([], new Uint8Array(pem));

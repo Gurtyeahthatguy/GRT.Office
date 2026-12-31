@@ -7,6 +7,8 @@ const EPOCH = Date.UTC(1899, 11, 30);
 
 /** Whether a number format shows a date or a time rather than a number. */
 function dateKind(format) {
+  // [h]:mm counts hours past a day, so it is a length and not a moment.
+  if (/\[(h+|m+|s+)\]/i.test(String(format ?? ''))) return 'duration';
   const bare = String(format ?? '').replace(/"[^"]*"|\[[^\]]*\]|\\./g, '');
   if (!/[ymdhs]/i.test(bare) || /[#0?]/.test(bare)) return null;
   const date = /[yd]/i.test(bare) || /m{3,}/i.test(bare);
@@ -18,6 +20,10 @@ const pad = (n) => String(n).padStart(2, '0');
 
 /** A spreadsheet serial as ISO text: a date, a time or both. */
 export function serialText(serial, kind) {
+  if (kind === 'duration') {
+    const seconds = Math.round(Math.abs(serial) * 86400);
+    return `${serial < 0 ? '-' : ''}${pad(Math.floor(seconds / 3600))}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}`;
+  }
   const moment = new Date(EPOCH + Math.round(serial * DAY / 1000) * 1000);
   const date = `${moment.getUTCFullYear()}-${pad(moment.getUTCMonth() + 1)}-${pad(moment.getUTCDate())}`;
   const time = `${pad(moment.getUTCHours())}:${pad(moment.getUTCMinutes())}:${pad(moment.getUTCSeconds())}`;
@@ -32,7 +38,9 @@ export function textSerial(text) {
   if (!match) return null;
   const [, y, mo, d, h = 0, mi = 0, s = 0] = match.map((v) => (v === undefined ? undefined : Number(v)));
   const ms = Date.UTC(y, mo - 1, d, h, mi, s);
-  if (Number.isNaN(ms)) return null;
+  // A day that is not in the calendar, or a year JavaScript moves to 1900, stays the text it is.
+  const made = new Date(ms);
+  if (made.getUTCFullYear() !== y || made.getUTCMonth() !== mo - 1 || made.getUTCDate() !== d || h > 23 || mi > 59 || s > 59) return null;
   return (ms - EPOCH) / DAY;
 }
 

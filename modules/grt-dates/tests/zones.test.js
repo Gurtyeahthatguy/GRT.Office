@@ -3,7 +3,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { parse, serialise, durationMinutes } from '../src/js/ical.js';
 import { zoneName, zoneResolver, toLocal, readTimezone } from '../src/js/zones.js';
-import { createModel, addCalendar, occurrencesBetween, excludeOccurrence, moveTo } from '../src/js/model.js';
+import { createModel, addCalendar, occurrencesBetween, excludeOccurrence, moveTo, keyOf, updateEntry, removeEntry } from '../src/js/model.js';
 import { parseLine } from '../src/js/ical.js';
 
 // The local clock of these tests is Rome's, whatever the machine's is.
@@ -143,5 +143,129 @@ describe('reminders falling due', () => {
     expect(dueReminders(model, at(7, 59), at(8, 0)).map((d) => d.entry.summary)).toEqual(['Trip']);
     expect(dueReminders(model, at(17, 40), at(17, 45)).map((d) => [d.entry.summary, d.time])).toEqual([['Call', '18:00']]);
     expect(dueReminders(model, at(17, 45), at(17, 50))).toEqual([]);
+  });
+});
+
+describe('the end of a series and its exceptions, written in another zone than its own', () => {
+  it('ends at the instant UNTIL names', () => {
+    // 03:59:59 UTC on 1 October is still 30 September in New York.
+    const west = shown(calendar(...event('DTSTART;TZID=America/New_York:20260928T200000', 'RRULE:FREQ=DAILY;UNTIL=20261001T035959Z')), '2026-09-20', '2026-10-10');
+    expect(west.rows).toEqual(['2026-09-29 02:00', '2026-09-30 02:00', '2026-10-01 02:00']);
+    // 08:00 on 1 October in Tokyo is 23:00 UTC the day before.
+    const east = shown(calendar(...event('DTSTART;TZID=Asia/Tokyo:20260929T080000', 'RRULE:FREQ=DAILY;UNTIL=20260930T230000Z')), '2026-09-20', '2026-10-10');
+    expect(east.rows).toHaveLength(3);
+  });
+
+  it('excludes the occurrence an EXDATE in UTC names', () => {
+    const { rows, parsed } = shown(calendar(...event('DTSTART;TZID=America/New_York:20260907T200000', 'RRULE:FREQ=DAILY;COUNT=3', 'EXDATE:20260909T000000Z')), '2026-09-01', '2026-09-30');
+    expect(parsed.entries[0].exdate).toEqual(['2026-09-08']);
+    expect(rows).toEqual(['2026-09-08 02:00', '2026-09-10 02:00']);
+  });
+});
+
+describe('an hour the clocks skip or repeat', () => {
+  const instant = (date, time, zone) => new Date(zoneResolver([]).instant({ date, time }, zone)).toISOString().slice(0, 16);
+
+  it('is read with the offset before the change, on both sides of Greenwich', () => {
+    expect(instant('2026-03-08', '02:30', 'America/New_York')).toBe('2026-03-08T07:30');
+    expect(instant('2026-03-29', '02:30', 'Europe/Rome')).toBe('2026-03-29T01:30');
+    expect(instant('2026-11-01', '01:30', 'America/New_York')).toBe('2026-11-01T05:30');
+    expect(instant('2026-10-25', '02:30', 'Europe/Rome')).toBe('2026-10-25T00:30');
+    expect(instant('2026-10-25', '03:30', 'Europe/Rome')).toBe('2026-10-25T02:30');
+  });
+
+  it('is read the same with the rules of the file', () => {
+    const own = NEW_YORK.map((line) => line.replace('TZID:America/New_York', 'TZID:Own'));
+    const at = (stamp) => parse(calendar(...own, ...event(`DTSTART;TZID=Own:${stamp}`))).entries[0].start.time;
+    expect(at('20260308T023000')).toBe('08:30');
+    expect(at('20261101T013000')).toBe('06:30');
+    expect(at('20261101T030000')).toBe('09:00');
+  });
+});
+
+describe('a zone whose name needs quotes', () => {
+  it('is quoted when it is written, so the event keeps its hour', () => {
+    const name = '(UTC+01:00) Amsterdam, Berlin, Rome';
+    const zone = ['BEGIN:VTIMEZONE', `TZID:${name}`, 'BEGIN:STANDARD', 'DTSTART:16010101T000000', 'TZOFFSETFROM:+0100', 'TZOFFSETTO:+0100', 'END:STANDARD', 'END:VTIMEZONE'];
+    const text = calendar(...zone, ...event(`DTSTART;TZID="${name}":20260105T090000`, 'RRULE:FREQ=WEEKLY;COUNT=2', `EXDATE;TZID="${name}":20260112T090000`));
+    const first = shown(text, '2026-01-01', '2026-01-31');
+    expect(first.rows).toEqual(['2026-01-05 09:00']);
+    expect(shown(serialise(first.parsed), '2026-01-01', '2026-01-31').rows).toEqual(first.rows);
+  });
+});
+
+describe('one occurrence of a series changed by another program', () => {
+  const series = calendar(...NEW_YORK,
+    ...event('DTSTART;TZID=America/New_York:20260302T090000', 'DTEND;TZID=America/New_York:20260302T100000', 'RRULE:FREQ=WEEKLY;COUNT=3'),
+    'BEGIN:VEVENT', 'UID:e1', 'RECURRENCE-ID;TZID=America/New_York:20260309T090000', 'SUMMARY:Call, moved', 'DTSTART;TZID=America/New_York:20260310T110000', 'END:VEVENT');
+
+  it('takes the place of the occurrence it changes', () => {
+    expect(shown(series, '2026-03-01', '2026-03-31').rows).toEqual(['2026-03-02 15:00', '2026-03-10 16:00', '2026-03-16 14:00']);
+  });
+
+  it('is found by its own key, not by the series it belongs to', () => {
+    const { model } = shown(series, '2026-03-01', '2026-03-31');
+    const [first, moved] = occurrencesBetween(model, '2026-03-01', '2026-03-31');
+    expect(keyOf(moved.entry)).not.toBe(keyOf(first.entry));
+    updateEntry(model, keyOf(moved.entry), { summary: 'Mine' });
+    expect(model.calendars[0].entries.map((e) => e.summary)).toEqual(['Call', 'Mine']);
+  });
+
+  it('leaves no occurrence behind when it is deleted, and goes with its series', () => {
+    const one = shown(series, '2026-03-01', '2026-03-31').model;
+    removeEntry(one, keyOf(occurrencesBetween(one, '2026-03-10', '2026-03-10')[0].entry));
+    expect(occurrencesBetween(one, '2026-03-01', '2026-03-31').map((r) => r.date)).toEqual(['2026-03-02', '2026-03-16']);
+    const all = shown(series, '2026-03-01', '2026-03-31').model;
+    removeEntry(all, 'e1');
+    expect(all.calendars[0].entries).toEqual([]);
+  });
+
+  it('comes back from the file as it was, with the zone it names', () => {
+    const { parsed } = shown(series, '2026-03-01', '2026-03-31');
+    const written = serialise(parsed);
+    expect(written).toContain('RECURRENCE-ID;TZID=America/New_York:20260309T090000');
+    expect(shown(written, '2026-03-01', '2026-03-31').rows).toEqual(['2026-03-02 15:00', '2026-03-10 16:00', '2026-03-16 14:00']);
+  });
+});
+
+describe('a series from another zone changed here', () => {
+  it('keeps its deleted days when it takes the local clock', () => {
+    // 07:00 on Tuesday in Tokyo is 23:00 on Monday in Rome.
+    const { model } = shown(calendar(...event('DTSTART;TZID=Asia/Tokyo:20260106T070000', 'RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=3', 'EXDATE;TZID=Asia/Tokyo:20260113T070000')), '2026-01-01', '2026-01-31');
+    const dates = () => occurrencesBetween(model, '2026-01-01', '2026-01-31').map((r) => r.date);
+    expect(dates()).toEqual(['2026-01-05', '2026-01-19']);
+    moveTo(model, 'e1', '2026-01-05', '22:00');
+    expect(dates()).toEqual(['2026-01-05', '2026-01-19']);
+  });
+});
+
+describe('reminders other programs set', () => {
+  const due = async (lines, from, to) => {
+    const { dueReminders } = await import('../src/js/reminders.js');
+    const parsed = parse(calendar(...event(...lines)));
+    const model = createModel();
+    addCalendar(model, { name: 'x', entries: parsed.entries });
+    return dueReminders(model, from, to);
+  };
+
+  it('fall due a week ahead, and after the start', async () => {
+    const at = (day, h, m) => new Date(2026, 0, day, h, m).getTime();
+    const week = ['DTSTART:20260115T180000', 'BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:-P1W', 'END:VALARM'];
+    expect(await due(week, at(8, 17, 59), at(8, 18, 0))).toHaveLength(1);
+    const after = ['DTSTART:20260115T233000', 'BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:PT60M', 'END:VALARM'];
+    expect(await due(after, at(16, 0, 29), at(16, 0, 30))).toHaveLength(1);
+  });
+
+  it('say the day when it is not today, and sound again for an event moved later', async () => {
+    const { reminderText } = await import('../src/js/reminders.js');
+    const at = (day, h, m) => new Date(2026, 0, day, h, m).getTime();
+    const [day] = await due(['DTSTART;VALUE=DATE:20260115', 'BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:-P1D', 'END:VALARM'], at(13, 23, 59), at(14, 0, 0));
+    expect(reminderText(day).body).toBe('Thursday 15 January 2026');
+    const [evening] = await due(['DTSTART:20260115T180000', 'BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:-P1D', 'END:VALARM'], at(14, 17, 59), at(14, 18, 0));
+    expect(reminderText(evening).body).toBe('Thursday 15 January 2026, 18:00');
+    const quarter = (hour) => ['DTSTART:20260115T' + hour + '0000', 'BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:-PT15M', 'END:VALARM'];
+    const [early] = await due(quarter(10), at(15, 9, 44), at(15, 9, 45));
+    const [late] = await due(quarter(15), at(15, 14, 44), at(15, 14, 45));
+    expect(early.key).not.toBe(late.key);
   });
 });

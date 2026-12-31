@@ -1,4 +1,4 @@
-//! Writing tools that read dictionaries: synonyms from MyThes files, hyphenation patterns, and Hanja for Hangul.
+//! Writing tools that read dictionaries: synonyms from MyThes files and Hanja for Hangul.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -9,8 +9,6 @@ use crate::gz;
 
 const THES_IT: &[u8] = include_bytes!("../../dictionaries/th_it_IT_v2.dat.gz");
 const THES_EN: &[u8] = include_bytes!("../../dictionaries/th_en_US_v2.dat.gz");
-const HYPH_IT: &str = include_str!("../../dictionaries/hyph_it_IT.dic");
-const HYPH_EN: &[u8] = include_bytes!("../../dictionaries/hyph_en_US.dic.gz");
 const HANJA: &[u8] = include_bytes!("../../dictionaries/hanja.txt.gz");
 
 /// The most meanings and words given back for one look-up.
@@ -158,16 +156,6 @@ pub fn thesaurus_lookup(lang: String, word: String) -> Result<Vec<Value>, String
     Ok(thesaurus(name)?.lookup(&word))
 }
 
-/// The hyphenation patterns of a language, as the file holds them, for the page to apply.
-#[tauri::command(async)]
-pub fn hyphenation_patterns(lang: String) -> Result<Option<String>, String> {
-    match language(&lang) {
-        Some("it") => Ok(Some(HYPH_IT.to_string())),
-        Some("en") => gz::text(HYPH_EN).map(Some),
-        _ => Ok(None),
-    }
-}
-
 /// The words of a stretch of Hangul or Hanja and what each may become, for the conversion dialog.
 #[tauri::command(async)]
 pub fn hanja_words(text: String, to_hanja: bool) -> Result<Vec<Value>, String> {
@@ -214,13 +202,6 @@ mod tests {
         assert_eq!(t.lookup("uno"), vec![json!({ "pos": "a", "words": ["primo", "iniziale"] })]);
         assert_eq!(t.lookup("due"), vec![json!({ "pos": "", "words": ["coppia"] }), json!({ "pos": "b", "words": ["paio"] })]);
         assert!(t.lookup("rotto").is_empty());
-    }
-
-    #[test]
-    fn gives_hyphenation_patterns() {
-        assert!(hyphenation_patterns("it-IT".into()).unwrap().unwrap().starts_with("UTF-8"));
-        assert!(hyphenation_patterns("en".into()).unwrap().unwrap().contains("LEFTHYPHENMIN"));
-        assert_eq!(hyphenation_patterns("fr".into()).unwrap(), None);
     }
 
     #[test]

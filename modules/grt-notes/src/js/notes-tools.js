@@ -1,6 +1,6 @@
 /** Notes' tools for an archive of linked notes: mentions not yet linked, search operators, renaming with links, merging and splitting. */
 
-import { linkTarget } from './links.js';
+import { linkTarget, linkPath, linkKey, linkName } from './links.js';
 import { runsText, normaliseRuns, itemsOf } from './core/editor/model.js';
 
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -21,7 +21,7 @@ export function unlinkedMentions(title, path, catalogue, { limit = 200 } = {}) {
   const out = [];
   for (const row of catalogue) {
     if (row.path === path || !row.body) continue;
-    if ((row.links ?? []).some((l) => l.toLowerCase() === name.toLowerCase())) continue;
+    if ((row.links ?? []).some((l) => linkKey(l.split('/').pop()) === linkKey(name))) continue;
     const plain = row.body.replace(/\[\[[^\]\n]+\]\]/g, ' ');
     const match = pattern.exec(plain);
     if (!match) continue;
@@ -62,18 +62,20 @@ export function linkFirstMention(note, title) {
  * @returns {number} how many links changed
  */
 export function renameLinks(note, oldTitle, newTitle) {
-  const old = String(oldTitle).trim().toLowerCase();
+  const old = linkKey(linkName(oldTitle));
+  const reaches = (inner) => linkKey(linkPath(inner)) === linkKey(oldTitle) || linkKey(linkTarget(inner)) === old;
   let count = 0;
   for (const holder of runLists(note)) {
     let changed = false;
     for (const run of holder.runs) {
       if (run.object || !run.text.includes('[[')) continue;
       run.text = run.text.replace(/\[\[([^\]\n]+)\]\]/g, (whole, inner) => {
-        if (linkTarget(inner).toLowerCase() !== old) return whole;
+        if (!reaches(inner)) return whole;
         // [[Folder/Old#Heading|shown]]: the name changes, the heading and the words shown stay.
         const [target, ...shown] = inner.split('|');
         const [name, ...heading] = target.split('#');
-        const folder = name.includes('/') ? name.slice(0, name.lastIndexOf('/') + 1) : '';
+        // A title with a slash is a name, not a folder.
+        const folder = name.includes('/') && linkKey(name) !== linkKey(oldTitle) ? name.slice(0, name.lastIndexOf('/') + 1) : '';
         count += 1;
         changed = true;
         return `[[${folder}${newTitle}${heading.length ? `#${heading.join('#')}` : ''}${shown.length ? `|${shown.join('|')}` : ''}]]`;
@@ -83,6 +85,17 @@ export function renameLinks(note, oldTitle, newTitle) {
       holder.runs = normaliseRuns(holder.runs);
       note.dirty = true;
     }
+  }
+  // A note shown inside this one, `![[Old#^id]]`, follows its new title too.
+  for (const block of note.blocks ?? []) {
+    if (block.kind !== 'embed' || !block.wiki || !reaches(block.target)) continue;
+    const target = String(block.target);
+    const hash = target.indexOf('#');
+    const name = hash === -1 ? target : target.slice(0, hash);
+    const folder = name.includes('/') ? name.slice(0, name.lastIndexOf('/') + 1) : '';
+    block.target = `${folder}${newTitle}${hash === -1 ? '' : target.slice(hash)}`;
+    count += 1;
+    note.dirty = true;
   }
   return count;
 }
@@ -134,12 +147,38 @@ export function meetsOperators(note, path, parsed) {
 
 export const hasOperators = (parsed) => parsed.tags.length + parsed.paths.length + parsed.tasks.length + parsed.properties.length > 0;
 
+/** The items of a list as a person edits them: apart by commas, one holding a comma or a quote in quotes. */
+export const listText = (items) => (items ?? []).map((item) => (/[,"]|^\s|\s$/.test(item) ? `"${item.replace(/"/g, '""')}"` : item)).join(', ');
+
+/** The items read back from that text. */
+export function listItems(text) {
+  return [...String(text ?? '').matchAll(/\s*(?:"((?:[^"]|"")*)"\s*|([^,]*))(?:,|$)/g)]
+    .map(([, quoted, bare]) => (quoted !== undefined ? quoted.replace(/""/g, '"') : bare.trim())).filter(Boolean);
+}
+
+/** The tags and properties of one note added to another that lacks them; its own stay. Returns the names both have with another value. */
+export function addProperties(target, source) {
+  const kept = [];
+  const properties = structuredClone(target.properties ?? []);
+  for (const property of source.properties ?? []) {
+    if (property.key === 'tags' || property.key === 'tag') continue;
+    const own = property.key === null ? properties.some((p) => JSON.stringify(p.lines) === JSON.stringify(property.lines)) : properties.find((p) => p.key === property.key);
+    if (!own) properties.push(structuredClone(property));
+    else if (property.key !== null && JSON.stringify(own.value) !== JSON.stringify(property.value)) kept.push(property.key);
+  }
+  target.properties = properties;
+  const tags = [...new Set([...(target.tags ?? []), ...(source.tags ?? [])])];
+  if (source.tags?.length && !target.markdown && source.markdown) properties.push({ key: 'tags', type: 'list', value: tags });
+  if (tags.length !== (target.tags ?? []).length) { if (target.setTags) target.setTags(tags); else target.tags = tags; }
+  target.dirty = true;
+  return kept;
+}
+
 /** One note's blocks put after another's, under a heading with its title. */
 export function mergeInto(target, source) {
   const heading = { kind: 'heading', level: 2, style: 'h2', align: 'left', runs: [{ text: source.title || 'Merged note' }] };
   target.blocks.push(heading, ...structuredClone(source.blocks));
-  target.tags = [...new Set([...(target.tags ?? []), ...(source.tags ?? [])])];
-  target.dirty = true;
+  return addProperties(target, source);
 }
 
 /** The blocks from one on, taken out of a note for a new one. */

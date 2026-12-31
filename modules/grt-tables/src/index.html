@@ -9,7 +9,7 @@
   </head>
   <body>
     <nav id="menubar" aria-label="Menus"></nav>
-    <header class="toolbar">
+    <header id="toolbar-standard" class="toolbar">
       <div class="group">
         <button id="btn-new">New</button>
         <button id="btn-open">Open</button>
@@ -34,7 +34,7 @@
       </div>
 
       <span class="spacer"></span>
-      <button id="btn-settings">Settings</button>
+      <button id="btn-settings" title="Options (Ctrl+,)">Options</button>
     </header>
 
     <div id="readonly-bar" class="readonly-bar hidden">
@@ -57,6 +57,7 @@
         <section data-objects="queries" hidden><h2>Queries</h2><div id="query-list" class="object-list"></div></section>
         <section data-objects="forms" hidden><h2>Forms</h2><div id="form-list" class="object-list"></div></section>
         <section data-objects="reports" hidden><h2>Reports</h2><div id="report-list" class="object-list"></div></section>
+        <section id="preview" class="preview" aria-label="Preview" aria-live="polite" hidden></section>
       </aside>
 
       <section class="workspace">
@@ -66,11 +67,12 @@
           <button data-view="query" class="tab">Query</button>
           <button data-view="form" class="tab">Form</button>
           <button data-view="report" class="tab">Report</button>
+          <button data-view="views" class="tab" title="The table as a board, a gallery, a calendar or a form to fill in">Views</button>
         </nav>
 
         <div id="view-data" class="view">
           <div class="filter-bar">
-            <select id="filter-column"><option value="">Any column</option></select>
+            <select id="filter-column" aria-label="Column to search"><option value="">Any column</option></select>
             <input id="filter-value" type="search" placeholder="Contains…" title="Filter the rows (Ctrl+F)" />
             <span class="spacer"></span>
             <button id="btn-add-row">Add row</button>
@@ -91,7 +93,7 @@
         </div>
 
         <div id="view-form" class="view hidden">
-          <div class="filter-bar">
+          <div id="form-navigation" class="filter-bar">
             <button id="btn-form-first" title="First record (Home)">⏮</button>
             <button id="btn-form-prev" title="Previous record (Page Up)">◀</button>
             <span id="form-position" class="dim"></span>
@@ -112,10 +114,23 @@
           <div id="report-output" class="report-output"></div>
         </div>
 
+        <div id="view-views" class="view hidden">
+          <div class="filter-bar">
+            <label>View <select id="tableview-pick" aria-label="View of the table"></select></label>
+            <button id="btn-tableview-new">New View…</button>
+            <button id="btn-tableview-edit">Edit…</button>
+            <button id="btn-tableview-delete">Delete</button>
+            <span id="tableview-note" class="dim" role="status"></span>
+          </div>
+          <div id="tableview-host" class="tableview-host"></div>
+        </div>
+
         <div id="view-query" class="view hidden">
+          <div id="query-design" class="query-design hidden" aria-label="Query design"></div>
           <textarea id="query-input" class="query-input" spellcheck="false"
                     placeholder="SELECT * FROM …"></textarea>
           <div class="query-bar">
+            <button id="btn-query-design" aria-pressed="false" title="Draw the query as tables and a grid of fields">Design View</button>
             <button id="btn-run-query">Run</button>
             <button id="btn-save-query" title="Keep this query in the database">Save query…</button>
             <button id="btn-save-view" title="Keep this query as a view, which can be opened like a table">Save as view…</button>
@@ -126,7 +141,7 @@
       </section>
     </main>
 
-    <footer class="statusbar">
+    <footer id="statusbar" class="statusbar">
       <span id="db-path" class="dim"></span>
       <span class="spacer"></span>
       <span id="status-note" class="dim" role="status"></span>

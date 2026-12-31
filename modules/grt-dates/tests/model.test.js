@@ -5,7 +5,7 @@ import {
   createModel, createEvent, createTask, addCalendar, addEntry, updateEntry,
   removeEntry, findEntry, excludeOccurrence, calendarById, removeCalendar,
   visibleCalendars, occurrencesBetween, occurrencesOn, durationOf, tasks,
-  moveTo, fileNameFor, COLOURS,
+  moveTo, moveEntry, keyOf, daysBetween, fileNameFor, COLOURS,
 } from '../src/js/model.js';
 
 let model;
@@ -248,5 +248,55 @@ describe('a rule that runs past the year 9999', () => {
     ] });
     const rows = occurrencesBetween(model, '2026-01-01', '2026-01-31');
     expect(rows.map((r) => r.entry.summary)).toEqual(['Huge', 'Plain']);
+  });
+});
+
+describe('an event over several days', () => {
+  const days = (rows) => rows.map((r) => `${r.date} ${r.entry.summary}`);
+
+  it('is there on each of them, up to its exclusive end, whenever it began', () => {
+    const trip = createEvent({ summary: 'Trip', date: '2026-09-10', allDay: true });
+    trip.end = { date: '2026-09-14', time: null, zone: null };
+    addEntry(model, personal.id, trip);
+    expect(days(daysBetween(model, '2026-09-01', '2026-09-30'))).toEqual(['2026-09-10 Trip', '2026-09-11 Trip', '2026-09-12 Trip', '2026-09-13 Trip']);
+    expect(days(daysBetween(model, '2026-09-13', '2026-09-20'))).toEqual(['2026-09-13 Trip']);
+    expect(daysBetween(model, '2026-09-14', '2026-09-20')).toEqual([]);
+  });
+
+  it('carries a night over midnight, and nothing over when it ends there', () => {
+    addEntry(model, personal.id, createEvent({ summary: 'Shift', date: '2026-09-10', time: '22:00', durationMinutes: 480 }));
+    addEntry(model, personal.id, createEvent({ summary: 'Film', date: '2026-09-12', time: '22:00', durationMinutes: 120 }));
+    const rows = daysBetween(model, '2026-09-01', '2026-09-30');
+    expect(days(rows)).toEqual(['2026-09-10 Shift', '2026-09-11 Shift', '2026-09-12 Film']);
+    expect(rows[1]).toMatchObject({ minutes: 0, lengthMinutes: 360, first: '2026-09-10', continued: true });
+  });
+
+  it('is one hour long when the file gives no end', () => {
+    expect(durationOf({ allDay: false, start: { date: '2026-09-10', time: '10:00' }, end: null })).toBe(60);
+  });
+});
+
+describe('two entries with one UID', () => {
+  it('are changed each on its own, in one calendar or in two', () => {
+    const one = { ...createEvent({ summary: 'One', date: '2026-09-10' }), uid: 'same' };
+    const two = { ...createEvent({ summary: 'Two', date: '2026-09-11' }), uid: 'same' };
+    addCalendar(model, { name: 'A', path: '/a.ics', entries: [one] });
+    addCalendar(model, { name: 'B', path: '/b.ics', entries: [two] });
+    updateEntry(model, keyOf(two), { summary: 'Changed' });
+    expect([one.summary, two.summary]).toEqual(['One', 'Changed']);
+    expect(model.calendars.map((c) => c.dirty)).toEqual([true, false, true]);
+  });
+});
+
+describe('moving an entry to another calendar', () => {
+  it('takes its zone\'s rules and its changed occurrences along', () => {
+    const series = { ...createEvent({ summary: 'S', date: '2026-09-10' }), uid: 's', rrule: 'FREQ=DAILY;COUNT=3', zone: 'Own' };
+    const changed = { ...createEvent({ summary: 'C', date: '2026-09-11' }), uid: 's', recurrence: { date: '2026-09-11' } };
+    const from = addCalendar(model, { name: 'A', path: '/a.ics', entries: [series, changed], timezones: [{ tzid: 'Own', observances: [], lines: ['BEGIN:VTIMEZONE', 'TZID:Own', 'END:VTIMEZONE'] }] });
+    moveEntry(model, 's', personal.id);
+    expect(from.entries).toEqual([]);
+    expect(personal.entries).toEqual([series, changed]);
+    expect(personal.timezones.map((z) => z.tzid)).toEqual(['Own']);
+    expect([from.dirty, personal.dirty]).toEqual([true, true]);
   });
 });

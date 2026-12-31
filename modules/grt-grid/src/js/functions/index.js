@@ -1,7 +1,7 @@
 /** The library. */
 
 import {
-  ERROR, isError, isBlank, toNumber, toText, toBoolean, compare, collectNumbers, typedNumber, Matrix,
+  ERROR, isError, isBlank, toNumber, toText, toBoolean, compare, collectNumbers, typedNumber, roundBy, Matrix,
 } from '../engine/values.js';
 import { criterion } from './criteria.js';
 import { formatValue } from '../format.js';
@@ -17,6 +17,7 @@ import { PRICING } from './pricing.js';
 import { TEXT as TEXTS } from './text.js';
 import { INFORMATION } from './information.js';
 import { DATABASE } from './database.js';
+import { ENGINEERING } from './engineering.js';
 import { least, greatest } from '../core/extent.js';
 
 /** Functions that must be recomputed on every pass, whatever changed. */
@@ -65,10 +66,17 @@ function numberOf(arg) {
   return toNumber(arg.value);
 }
 
-const round = (value, digits) => {
-  const factor = 10 ** digits;
-  // Nudged before rounding.
-  return Math.round((value * factor).toPrecision(15) * 1) / factor;
+/** Halves go away from zero, below it too. */
+const away = (how) => (n) => Math.sign(n) * how(Math.abs(n));
+const toDigits = (how) => (args) => twoNumbers(args, (n, d) => roundBy(away(how), n, 10 ** Math.trunc(d)));
+
+/** A multiple of a step, counted on 15 digits; with no step given it is 1. */
+const toStep = (how, zero) => (args) => {
+  const [n, step] = [numberOf(args[0]), args[1] === undefined || args[1].missing ? 1 : numberOf(args[1])];
+  if (isError(n)) return n;
+  if (isError(step)) return step;
+  if (step === 0) return zero;
+  return guardNumber(Number((how(Number((n / step).toPrecision(15))) * step).toPrecision(15)));
 };
 
 // The library
@@ -87,17 +95,11 @@ export const FUNCTIONS = {
   LN: (args) => oneNumber(args, (n) => (n <= 0 ? ERROR.num : Math.log(n))),
   LOG10: (args) => oneNumber(args, (n) => (n <= 0 ? ERROR.num : Math.log10(n))),
 
-  ROUND: (args) => twoNumbers(args, (n, d) => round(n, Math.trunc(d))),
-  ROUNDUP: (args) => twoNumbers(args, (n, d) => {
-    const factor = 10 ** Math.trunc(d);
-    return (n < 0 ? -Math.ceil(Math.abs(n) * factor) : Math.ceil(n * factor)) / factor;
-  }),
-  ROUNDDOWN: (args) => twoNumbers(args, (n, d) => {
-    const factor = 10 ** Math.trunc(d);
-    return (n < 0 ? -Math.floor(Math.abs(n) * factor) : Math.floor(n * factor)) / factor;
-  }),
-  CEILING: (args) => twoNumbers(args, (n, step) => (step === 0 ? 0 : Math.ceil(n / step) * step)),
-  FLOOR: (args) => twoNumbers(args, (n, step) => (step === 0 ? ERROR.div0 : Math.floor(n / step) * step)),
+  ROUND: toDigits(Math.round),
+  ROUNDUP: toDigits(Math.ceil),
+  ROUNDDOWN: toDigits(Math.floor),
+  CEILING: toStep(Math.ceil, 0),
+  FLOOR: toStep(Math.floor, ERROR.div0),
   RAND: () => Math.random(),
   RANDBETWEEN: (args) => twoNumbers(args, (a, b) => (
     Math.floor(Math.random() * (Math.floor(b) - Math.ceil(a) + 1)) + Math.ceil(a)
@@ -106,13 +108,13 @@ export const FUNCTIONS = {
   /** Statistics. */
   AVERAGE: (args) => withNumbers(args, (numbers) => (numbers.length === 0 ? ERROR.div0 : sumOf(numbers) / numbers.length)),
   // COUNT reads typed text that is a number, where the others refuse it; text in cells it skips, as they do.
-  COUNT: (args) => firstError(args) ?? args.reduce((count, arg) => {
+  COUNT: (args) => args.reduce((count, arg) => {
     if (arg.missing) return count;
-    if (arg.matrix || arg.reference) return count + collectNumbers(arg.values ?? []).length;
+    if (arg.matrix || arg.reference) return count + collectNumbers((arg.values ?? []).filter((v) => !isError(v))).length;
     return count + (isError(toNumber(arg.value)) ? 0 : 1);
   }, 0),
-  COUNTA: (args) => (firstError(args) ?? spread(args).filter((v) => !isBlank(v)).length),
-  COUNTBLANK: (args) => (firstError(args) ?? spread(args).filter(isBlank).length),
+  COUNTA: (args) => spread(args).filter((v) => !isBlank(v)).length,
+  COUNTBLANK: (args) => spread(args).filter(isBlank).length,
   MIN: (args) => withNumbers(args, (numbers) => (numbers.length === 0 ? 0 : least(numbers))),
   MAX: (args) => withNumbers(args, (numbers) => (numbers.length === 0 ? 0 : greatest(numbers))),
   MEDIAN: (args) => {
@@ -142,6 +144,7 @@ export const FUNCTIONS = {
   )),
   AVERAGEIF: (args) => conditional(args, (matched, sumValues) => {
     const numbers = collectNumbers(sumValues ?? matched);
+    if (isError(numbers)) return numbers;
     return numbers.length === 0 ? ERROR.div0 : sumOf(numbers) / numbers.length;
   }),
 
@@ -262,7 +265,7 @@ export const FUNCTIONS = {
     if (!kind) return ERROR.num;
     return datePart(args, (d) => ((d.getDay() - kind[0] + 7) % 7) + kind[1]);
   },
-  DAYS: (args) => twoNumbers(args, (a, b) => Math.round(a - b)),
+  DAYS: (args) => twoNumbers(args, (a, b) => Math.floor(a) - Math.floor(b)),
 
   /** Lookup. */
   VLOOKUP: (args) => lookup(args, 'v'),
@@ -292,13 +295,14 @@ export const FUNCTIONS = {
     const mode = args[2] ? Math.trunc(numberOf(args[2])) : 1;
 
     if (mode === 0) {
-      const at = values.findIndex((value) => compare(value, needle) === 0);
+      const at = values.findIndex((value) => meets(value, needle) && compare(value, needle) === 0);
       return at === -1 ? ERROR.na : at + 1;
     }
 
     // Sorted search: the last value not greater than the needle.
     let best = -1;
     for (let i = 0; i < values.length; i += 1) {
+      if (!meets(values[i], needle)) continue;
       const result = compare(values[i], needle);
       if (isError(result)) return result;
       if (mode > 0 ? result <= 0 : result >= 0) best = i;
@@ -363,9 +367,6 @@ const CONDITION_WORK = 20_000_000;
 
 /** The shape shared by COUNTIF, SUMIF and AVERAGEIF. */
 function conditional(args, finish) {
-  const error = firstError([args[0]].filter(Boolean));
-  if (error) return error;
-
   const values = args[0]?.values ?? [args[0]?.value ?? null];
   // A block of conditions gives a block of answers, one per condition, as Excel 365 does.
   const conditions = args[1]?.matrix;
@@ -393,6 +394,13 @@ function conditional(args, finish) {
   return finish(matched, matchedSums);
 }
 
+/** Whether a cell can be what a search looks for: never an empty one, nor one of another kind, which no order places. */
+function meets(value, needle) {
+  if (isBlank(value)) return false;
+  if (isError(needle)) return true;
+  return typeof value === typeof (needle ?? 0) && !isError(value);
+}
+
 function lookup(args, direction) {
   const needle = args[0]?.value ?? null;
   const grid = args[1]?.grid;
@@ -410,6 +418,7 @@ function lookup(args, direction) {
   let best = -1;
   for (let i = 0; i < outer; i += 1) {
     const first = direction === 'v' ? grid[i]?.[0] : grid[0]?.[i];
+    if (!meets(first, needle)) continue;
     const result = compare(first, needle);
     if (isError(result)) return result;
     if (result === 0) { best = i; break; }
@@ -431,7 +440,7 @@ function dateSerial(date) {
 
 function fromSerial(serial) {
   const epoch = Date.UTC(1899, 11, 30);
-  return new Date(epoch + Math.round(serial) * 86400000);
+  return new Date(epoch + Math.floor(serial + 1e-9) * 86400000);
 }
 
 function datePart(args, apply) {
@@ -444,7 +453,7 @@ function datePart(args, apply) {
 export { dateSerial, fromSerial };
 
 // The families kept in their own files join the library; a name defined here is not replaced.
-for (const family of [DATETIME, LOOKUP, ARRAYS, STATISTICS, DISTRIBUTIONS, ETS, MATHS, FINANCIAL, PRICING, TEXTS, INFORMATION, DATABASE]) {
+for (const family of [DATETIME, LOOKUP, ARRAYS, STATISTICS, DISTRIBUTIONS, ETS, MATHS, FINANCIAL, PRICING, TEXTS, INFORMATION, DATABASE, ENGINEERING]) {
   for (const [name, implementation] of Object.entries(family)) {
     if (!(name in FUNCTIONS)) FUNCTIONS[name] = implementation;
   }

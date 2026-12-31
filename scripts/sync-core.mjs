@@ -43,8 +43,8 @@ if (['modules/grt-paper', 'modules/grt-slides', 'modules/grt-notes'].includes(ta
   console.log(`vendor-math → ${target}/src/vendor`);
 }
 
-// The Chinese conversion tables go only to Paper, the program with Tools > Language.
-if (target.replace(/\/$/, '') === 'modules/grt-paper') {
+// The Chinese conversion tables go only to Paper and Grid, the programs with Tools > Language > Chinese Conversion.
+if (['modules/grt-paper', 'modules/grt-grid'].includes(target.replace(/\/$/, ''))) {
   cpSync(join(repo, 'core', 'vendor-lang'), vendor, { recursive: true, filter: (source) => !source.endsWith('VERSIONS.txt') });
   console.log(`vendor-lang → ${target}/src/vendor`);
 }

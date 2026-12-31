@@ -4,23 +4,28 @@ import { backUp, restoreBackup } from './core/backup.js';
 import {
   createModel, createEvent, createTask, addCalendar, addEntry, updateEntry,
   removeEntry, findEntry, excludeOccurrence, calendarById, removeCalendar,
-  fileNameFor,
+  fileNameFor, moveEntry, onLocalClock, repeats, occurrenceAlone, changeOccurrence, replaceEntries,
 } from './model.js';
+import { calendarHistory } from './history.js';
+import { mergeEntries, isWhole } from './merging.js';
 import { draw, drawCalendars, drawTasks, viewTitle, entryAt, dateAt } from './render.js';
 import { describe } from './recurrence.js';
 import {
   today, addDays, addMonths, longDate, addMinutes, minutesBetween,
 } from './time.js';
-import { allDayEndFor, allDayLastDay } from './ical.js';
+import { allDayEndFor, allDayLastDay, parse } from './ical.js';
 import * as io from './io.js';
 import * as settingsStore from './settings.js';
-import { showPanel, readFields, escapeHtml, isDialogOpen } from './core/panel.js';
+import { showPanel, showChoice, readFields, escapeHtml, isDialogOpen } from './core/panel.js';
 import { openPalette, isPaletteOpen } from './core/palette.js';
+import { installHelp, openHelp } from './core/help.js';
+import { Tabs } from './core/tabs.js';
 import { THEMES, applyTheme } from './core/theme.js';
 import { SaveBeforeClose } from './core/closing.js';
 import { printPreview, pageControls, isPrintPreviewOpen } from './core/print.js';
 import { printablePages } from './printing.js';
 import { REMINDERS, dueReminders, reminderText } from './reminders.js';
+import { parseQuickEvent, describeQuickEvent, quickEventMinutes } from './quick-add.js';
 
 const el = (id) => document.getElementById(id);
 
@@ -30,6 +35,26 @@ let runtime = { ephemeral: false, version: '0.0.0', defaultDirectory: null };
 
 /** Which entry the open panel is editing. */
 let editing = null;
+
+/** Every change to an entry goes through here, so it can be undone. */
+const history = calendarHistory(model);
+
+/** Makes a change to the entries, shows it and saves it. */
+function change(mutate) {
+  history.do(mutate);
+  refresh();
+  autoSave();
+}
+
+function stepBack(redo = false) {
+  if (!(redo ? history.redo() : history.undo())) {
+    toast(redo ? 'Nothing to redo' : 'Nothing to undo');
+    return;
+  }
+  refresh();
+  autoSave();
+  toast(redo ? 'Done again' : 'Undone');
+}
 
 let toastTimer = null;
 function toast(message, isError = false) {
@@ -97,12 +122,19 @@ async function checkReminders(now = Date.now()) {
     fired.add(due.key);
     const { summary, body } = reminderText(due);
     try {
-      await io.notifyDesktop(summary, body);
+      await io.notifyDesktop(summary, body, due.key);
     } catch {
       // Without a notification service, the reminder shows in the window.
       toast(`${summary}${body ? `: ${body}` : ''}`);
     }
   }
+}
+
+/** What a calendar's file held when it was last read or written, which tells what changed here from what changed there. */
+function startFrom(calendar, text) {
+  calendar.disk = text;
+  // An entry without a UID gets one here, which has to be the same when the file is read again to compare.
+  calendar.base = calendar.entries.some((entry) => entry.unnamed) ? io.calendarText(calendar) : text;
 }
 
 /** Loads whatever calendars are in the folder. */
@@ -127,7 +159,9 @@ async function loadCalendars() {
         entries: parsed.entries,
         timezones: parsed.timezones,
         kept: parsed.kept,
+        properties: parsed.properties,
       });
+      startFrom(calendar, parsed.text);
       calendar.visible = !settings.hiddenCalendars.includes(calendar.name);
       if (parsed.unsupported.length > 0) {
         console.info(`${found.name}: components kept but not shown: ${parsed.unsupported.join(', ')}`);
@@ -147,10 +181,20 @@ async function loadCalendars() {
 }
 
 async function openCalendarFile(path) {
+  // One file is one calendar: opened again, the one in the list is shown.
+  const already = model.calendars.find((calendar) => calendar.path === path);
+  if (already) {
+    already.visible = true;
+    document.title = `${already.name} - GRT Dates`;
+    toast(`${already.name} is already open`);
+    return;
+  }
   try {
     const parsed = await io.readCalendar(path);
     const name = parsed.name || path.split(/[/\\]/).pop().replace(/\.ics$/i, '');
-    addCalendar(model, { name, path, entries: parsed.entries, timezones: parsed.timezones, kept: parsed.kept });
+    startFrom(addCalendar(model, { name, path, entries: parsed.entries, timezones: parsed.timezones, kept: parsed.kept, properties: parsed.properties }), parsed.text);
+    // The window and its tab are named after the calendar last opened.
+    document.title = `${name} - GRT Dates`;
     const notes = [];
     if (parsed.unsupported.length > 0) notes.push(`These parts were kept in the file but are not shown: ${parsed.unsupported.join(', ')}.`);
     if (parsed.dropped > 0) notes.push(`${parsed.dropped} ${parsed.dropped === 1 ? 'entry is' : 'entries are'} dated outside the years 1 to 9999, kept in the file but not shown.`);
@@ -185,20 +229,98 @@ function showSaveState(state) {
   node.classList.toggle('unsaved', state === 'unsaved');
 }
 
+/** Saves and rereads go one after the other, so no save starts on a calendar being brought together with its file. */
+let turn = Promise.resolve();
+function inTurn(run) {
+  const done = turn.then(run);
+  turn = done.catch(() => {});
+  return done;
+}
+
 /**
  * Writes every calendar that has changed, now.
- * @param {{silent?: boolean}} options `silent` false reports failures in a
+ * @param {{silent?: boolean}} options `silent` false reports failures in a dialog
  */
 async function saveDirty(options = {}) {
   try {
-    return await writeDirty(options);
+    return await inTurn(() => writeDirty(options));
   } finally {
     closing.update();
   }
 }
 
+/** Writes one calendar, taking in first what another tab or program wrote to its file. */
+async function writeOne(calendar) {
+  for (let tries = 0; tries < 5; tries += 1) {
+    if (calendar.found !== undefined) await takeIn(calendar);
+    const text = io.calendarText(calendar);
+    if (await io.writeText(calendar.path, text)) {
+      startFrom(calendar, text);
+      if (io.calendarText(calendar) === text) calendar.dirty = false;
+      return;
+    }
+    // Read whatever it holds: until it is taken in, no save writes over it.
+    calendar.found = null;
+    calendar.found = await io.reopenText(calendar.path).catch(() => null);
+  }
+  throw new Error('its file keeps changing on disk');
+}
+
+/** Brings a calendar together with the text found in its file, asking only when the same entry changed on both sides. */
+async function takeIn(calendar) {
+  const file = escapeHtml(String(calendar.path).split(/[\\/]/).pop());
+  const ask = async (html, choices) => {
+    if (isDialogOpen()) throw new Error('its file changed on disk');
+    const choice = await showChoice('Changed on disk', html, [{ id: 'cancel', label: 'Cancel' }, ...choices]);
+    if (!choice || choice === 'cancel') throw new Error('its file changed on disk');
+    return choice;
+  };
+
+  const text = calendar.found;
+  if (text === null || !isWhole(text)) {
+    await ask(`<p>${file} was changed by another program and is no longer a whole calendar. Saving now replaces what it holds.</p>`, [{ id: 'save', label: 'Save Anyway', primary: true }]);
+    delete calendar.found;
+    return;
+  }
+
+  const base = parse(calendar.base ?? '').entries;
+  const { conflicts } = mergeEntries(base, calendar.entries, parse(text).entries);
+  let pick = 'theirs';
+  if (conflicts.length > 0 && calendar.dirty) {
+    const names = conflicts.slice(0, 8).map((entry) => `<li>${escapeHtml(entry.summary || '(no title)')}</li>`).join('');
+    pick = await ask(`<p>Changed both here and in ${file} by another window or program:</p><ul>${names}</ul>${conflicts.length > 8 ? `<p>and ${conflicts.length - 8} more.</p>` : ''}`, [
+      { id: 'theirs', label: 'Take the Other' },
+      { id: 'mine', label: 'Keep Mine', primary: true },
+    ]);
+  }
+  const theirs = parse(text);
+  replaceEntries(model, calendar, mergeEntries(base, calendar.entries, theirs.entries, pick).entries);
+  calendar.timezones = [...theirs.timezones, ...calendar.timezones.filter((zone) => !theirs.timezones.some((t) => t.tzid === zone.tzid))];
+  calendar.kept = theirs.kept;
+  calendar.properties = theirs.properties;
+  calendar.name = theirs.name || calendar.name;
+  startFrom(calendar, text);
+  delete calendar.found;
+  // The steps held are of the calendar as it was before the other changes came in.
+  history.clear();
+  refresh();
+}
+
+/** Rereads the calendars another tab or program wrote to while this one was not looking. */
+async function reread() {
+  for (const calendar of [...model.calendars]) {
+    // One being changed here is brought together when it is saved.
+    if (!calendar.path || calendar.dirty || isDialogOpen()) continue;
+    const text = await io.reopenText(calendar.path).catch(() => undefined);
+    if (text === undefined || text === calendar.disk) continue;
+    calendar.found = text;
+    if (text !== null && isWhole(text) && !calendar.dirty && !isDialogOpen()) await takeIn(calendar);
+  }
+}
+
 async function writeDirty({ silent = true } = {}) {
   const pending = model.calendars.filter((calendar) => calendar.dirty && calendar.path);
+  saveProblem = null;
 
   if (pending.length === 0) {
     const homeless = model.calendars.some((calendar) => calendar.dirty && !calendar.path);
@@ -208,22 +330,21 @@ async function writeDirty({ silent = true } = {}) {
 
   showSaveState('saving');
 
+  // One that cannot be written does not keep the others from their files.
+  let failed = 0;
   for (const calendar of pending) {
     try {
-      const text = io.calendarText(calendar);
-      await io.writeCalendar(calendar.path, calendar);
-      if (io.calendarText(calendar) === text) calendar.dirty = false;
+      await writeOne(calendar);
     } catch (error) {
+      failed += 1;
       saveProblem = `${calendar.name}: ${error?.message ?? error}`;
-      showSaveState('failed');
       if (!silent) await io.notify(`Cannot save ${calendar.name}.\n\n${error}`, 'Save failed');
-      return false;
     }
   }
 
-  showSaveState('saved');
+  showSaveState(failed > 0 ? 'failed' : 'saved');
   drawCalendars(model, el('calendars'));
-  return true;
+  return failed === 0;
 }
 
 /** Called after every change that touched the model. */
@@ -239,7 +360,14 @@ function autoSave() {
 
 async function giveItAFile(calendar) {
   if (runtime.ephemeral || calendar.path || !model.directory) return false;
-  calendar.path = `${model.directory}/${fileNameFor(model, calendar.name)}`;
+  // A file put in the folder since the program started is not in the list, and is not written over.
+  const taken = [];
+  let name = fileNameFor(model, calendar.name);
+  while (await io.fileExists(`${model.directory}/${name}`)) {
+    taken.push(name);
+    name = fileNameFor(model, calendar.name, taken);
+  }
+  calendar.path = `${model.directory}/${name}`;
   return saveDirty();
 }
 
@@ -247,6 +375,8 @@ async function saveCalendarAs(calendar) {
   const path = await io.pickToSave(fileNameFor(model, calendar.name));
   if (!path) return;
   calendar.path = path.endsWith('.ics') ? path : `${path}.ics`;
+  // The file chosen is replaced, as the dialog said.
+  delete calendar.found;
   calendar.dirty = true;
   await saveDirty({ silent: false });
   refresh();
@@ -259,7 +389,22 @@ function wireSafetyNet() {
   window.addEventListener('blur', flush);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flush();
+    else look();
   });
+  let looked = 0;
+  const look = () => {
+    // Coming back gives both a focus and a visibility change.
+    if (Date.now() - looked < 500) return;
+    looked = Date.now();
+    inTurn(reread);
+  };
+  window.addEventListener('focus', look);
+  // A tab brought to the front may get neither, as the window had the focus all along.
+  let front = null;
+  io.onFrontTab((active) => {
+    if (active !== front && active === tabs.state.me) look();
+    front = active;
+  }).catch(() => {});
 }
 
 // Drawing
@@ -323,9 +468,10 @@ const REPEATS = [
   ['FREQ=YEARLY', 'Every year'],
 ];
 
-function eventForm(entry, calendarId) {
+/** @param {boolean} [alone] whether it is one occurrence of a series, which has no rule or calendar of its own */
+function eventForm(entry, calendarId, alone = false) {
   const start = entry.start ?? { date: today(), time: '09:00' };
-  const end = entry.end ?? { date: start.date, time: '10:00' };
+  const end = entry.end ?? (entry.allDay ? { date: allDayEndFor(start.date), time: null } : addMinutes({ date: start.date, time: start.time ?? '09:00' }, 60));
   const lastDay = entry.allDay ? allDayLastDay(end.date) : end.date;
 
   const calendars = model.calendars.map((calendar) => (
@@ -340,9 +486,14 @@ function eventForm(entry, calendarId) {
     ? `<option value="${escapeHtml(entry.rrule)}" selected>${escapeHtml(describe(entry.rrule) ?? entry.rrule)}</option>`
     : '';
 
-  const repeats = REPEATS.map(([value, label]) => (
+  const rules = REPEATS.map(([value, label]) => (
     `<option value="${value}"${known && value === (entry.rrule ?? '') ? ' selected' : ''}>${label}</option>`
   )).join('');
+
+  // A reminder the list does not have is offered back as it stands, as a rule is.
+  const before = entry.alarms?.[0]?.before;
+  const reminders = before === undefined || REMINDERS.some(([value]) => value === String(before)) ? REMINDERS
+    : [...REMINDERS, [String(before), `${Math.abs(before)} minutes ${before > 0 ? 'before' : 'after'}`]];
 
   return `
     <label>Title<input data-field="summary" value="${escapeHtml(entry.summary)}" placeholder="What is it?"></label>
@@ -355,24 +506,36 @@ function eventForm(entry, calendarId) {
       <label>Ends<input type="date" data-field="endDate" value="${lastDay}"></label>
       <label>at<input type="time" data-field="endTime" value="${end.time ?? '10:00'}"></label>
     </div>
-    <label>Repeat<select data-field="rrule">${repeats}${custom}</select></label>
-    <label>Reminder<select data-field="reminder">${REMINDERS.map(([value, label]) => `<option value="${value}"${value === String(entry.alarms?.[0]?.before ?? '') ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
-    <label>Calendar<select data-field="calendar">${calendars}</select></label>
+    ${alone ? '' : `<label>Repeat<select data-field="rrule">${rules}${custom}</select></label>`}
+    <label>Reminder<select data-field="reminder">${reminders.map(([value, label]) => `<option value="${value}"${value === String(before ?? '') ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
+    ${alone ? '' : `<label>Calendar<select data-field="calendar">${calendars}</select></label>`}
     <label>Location<input data-field="location" value="${escapeHtml(entry.location)}"></label>
     <label>Notes<textarea data-field="description" rows="3">${escapeHtml(entry.description)}</textarea></label>
   `;
 }
 
-function readEventForm(fields) {
+/** @param {object} fields the form as it is now @param {object} shown the form as it was opened, which gives what was left empty and the length */
+function readEventForm(fields, shown = fields) {
+  fields = { ...fields };
+  for (const key of ['startDate', 'startTime', 'endDate', 'endTime']) fields[key] = fields[key] || shown[key] || (key === 'endDate' ? fields.startDate : '09:00');
   const allDay = Boolean(fields.allDay);
   const start = { date: fields.startDate, time: allDay ? null : fields.startTime, zone: null };
+  const moved = fields.startDate !== shown.startDate || fields.startTime !== shown.startTime;
+  if (moved && fields.endDate === shown.endDate && fields.endTime === shown.endTime) {
+    // Only the start was changed: the event keeps its length.
+    const length = minutesBetween({ date: shown.startDate, time: shown.startTime }, { date: shown.endDate, time: shown.endTime });
+    const end = addMinutes({ date: fields.startDate, time: fields.startTime }, Math.max(0, length));
+    fields.endDate = allDay ? addDays(fields.startDate, Math.max(0, minutesBetween({ date: shown.startDate, time: '00:00' }, { date: shown.endDate, time: '00:00' }) / 1440)) : end.date;
+    fields.endTime = end.time;
+  }
 
   let end;
   if (allDay) {
     // DTEND is exclusive: an event covering only today ends tomorrow.
-    end = { date: allDayEndFor(fields.endDate || fields.startDate), time: null, zone: null };
+    // Text sorts as dates do.
+    end = { date: allDayEndFor(fields.endDate > fields.startDate ? fields.endDate : fields.startDate), time: null, zone: null };
   } else {
-    end = { date: fields.endDate || fields.startDate, time: fields.endTime, zone: null };
+    end = { date: fields.endDate, time: fields.endTime, zone: null };
     // An end before the start is a typo, not an instruction.
     if (minutesBetween(start, end) <= 0) {
       end = { ...addMinutes({ date: start.date, time: start.time }, 60), zone: null };
@@ -391,65 +554,80 @@ function readEventForm(fields) {
   };
 }
 
-async function newEvent(date = model.cursor, time = null) {
+async function newEvent(date = model.cursor, time = null, prepared = null) {
   const target = model.calendars.find((calendar) => calendar.visible) ?? model.calendars[0];
   if (!target) return;
 
-  const draft = createEvent({ date, time: time ?? '09:00', allDay: time === null && model.view === 'month' });
-  const confirmed = await showPanel('New event', eventForm(draft, target.id), 'Add');
-  if (!confirmed) return;
+  const draft = prepared ?? createEvent({ date, time: time ?? '09:00', allDay: time === null && model.view === 'month' });
+  const asked = showPanel('New event', eventForm(draft, target.id), 'Add');
+  const shown = readFields();
+  if (!(await asked)) return false;
 
   const fields = readFields();
-  const changes = readEventForm(fields);
+  const changes = readEventForm(fields, shown);
   if (!changes.summary.trim()) changes.summary = '(no title)';
 
   Object.assign(draft, changes);
-  addEntry(model, fields.calendar || target.id, draft);
-  refresh();
-  autoSave();
+  change(() => addEntry(model, fields.calendar || target.id, draft));
+  return true;
 }
 
-async function editEvent(uid, occurrenceDate) {
+/** @param {?object} typed what was typed for the series before choosing to change this occurrence only */
+async function editEvent(uid, occurrenceDate, typed = null) {
   const found = findEntry(model, uid);
   if (!found) return;
 
-  const { entry, calendar } = found;
-  const repeating = Boolean(entry.rrule);
+  const { calendar } = found;
+  const alone = typed && occurrenceAlone(model, uid, occurrenceDate);
+  const entry = alone || found.entry;
+  const repeating = repeats(entry);
   editing = { uid, date: occurrenceDate };
 
-  const confirmed = await showPanel(
-    repeating ? `Event, ${longDate(occurrenceDate)}` : 'Event',
-    eventForm(entry, calendar.id)
-      + (repeating ? '<p class="hint">Changes apply to the whole series. Use Delete to remove just this one.</p>' : '')
-      + '<button type="button" id="panel-delete" class="danger">Delete</button>',
+  const asked = showPanel(
+    repeating || alone ? `Event, ${longDate(occurrenceDate)}` : 'Event',
+    eventForm(onLocalClock(entry, calendar), calendar.id, Boolean(entry.recurrence))
+      + (repeating ? '<p class="hint">Changes apply to the whole series. <button type="button" id="panel-alone">Change just this one</button></p>' : '')
+      + (alone ? '<p class="hint">Changes apply to this one only. The rest of the series stays as it is.</p>' : '')
+      + (alone ? '' : '<button type="button" id="panel-delete" class="danger">Delete</button>'),
     'Save',
   );
+  const shown = readFields();
+  editing.shown = shown;
+  for (const [key, value] of Object.entries(typed ?? {})) {
+    const field = document.querySelector(`#panel-body [data-field="${key}"]`);
+    if (field) field[field.type === 'checkbox' ? 'checked' : 'value'] = value;
+  }
+  const confirmed = await asked;
 
   editing = null;
   if (!confirmed) return;
 
   const fields = readFields();
-  const changes = readEventForm(fields);
+  const changes = readEventForm(fields, shown);
+  // Only what was changed here is changed: the rest stays as the file had it, its zone included.
+  const same = (...keys) => keys.every((key) => fields[key] === shown[key]);
+  for (const key of ['summary', 'location', 'description', 'rrule']) if (same(key)) delete changes[key];
+  if (same('allDay', 'startDate', 'startTime', 'endDate', 'endTime')) for (const key of ['allDay', 'start', 'end']) delete changes[key];
   // Only the first reminder is in the dialog; any others the file had stay.
-  changes.alarms = [...changes.alarms, ...(entry.alarms ?? []).slice(1)];
-  updateEntry(model, uid, changes);
-
+  if (same('reminder')) delete changes.alarms;
+  else changes.alarms = [...changes.alarms, ...(entry.alarms ?? []).slice(1)];
   // Moving an entry to another calendar is a remove and an add.
-  if (fields.calendar && fields.calendar !== calendar.id) {
-    const moved = removeEntry(model, uid);
-    if (moved) addEntry(model, fields.calendar, moved);
-  }
-
-  refresh();
-  autoSave();
+  const moved = fields.calendar && fields.calendar !== calendar.id;
+  if (Object.keys(changes).length === 0 && !moved) return;
+  change(() => {
+    if (alone) changeOccurrence(model, uid, occurrenceDate, changes);
+    else if (Object.keys(changes).length > 0) updateEntry(model, uid, changes);
+    if (moved) moveEntry(model, uid, fields.calendar);
+  });
 }
 
 async function deleteOccurrence(uid, date) {
   const found = findEntry(model, uid);
   if (!found) return;
 
-  if (!found.entry.rrule) {
-    removeEntry(model, uid);
+  const title = found.entry.summary || '(no title)';
+  if (!repeats(found.entry)) {
+    change(() => removeEntry(model, uid));
   } else {
     const whole = await showPanel(
       'Delete repeating event',
@@ -460,12 +638,54 @@ async function deleteOccurrence(uid, date) {
     );
     if (!whole) return;
     const chosen = document.querySelector('input[name="scope"]:checked')?.value ?? 'one';
-    if (chosen === 'all') removeEntry(model, uid);
-    else excludeOccurrence(model, uid, date);
+    change(() => (chosen === 'all' ? removeEntry(model, uid) : excludeOccurrence(model, uid, date)));
   }
+  toast(`Deleted ${title}. Ctrl+Z brings it back.`);
+}
 
+// Events written in words
+
+/** The language that orders numeric dates, 3/1, and settles words both languages have. */
+const LOCALE = globalThis.navigator?.language || 'en-GB';
+
+/** Reads a line as an event, shows what was understood, and adds it only when that is confirmed. */
+async function quickAdd(text) {
+  const target = model.calendars.find((calendar) => calendar.visible) ?? model.calendars[0];
+  if (!target) return false;
+  const event = parseQuickEvent(text, { today: today(), locale: LOCALE });
+  if (!event.ok) { toast(event.reason); return false; }
+
+  const title = event.summary || '(no title)';
+  const understood = event.understood.map((u) => `"${escapeHtml(u.text)}" as ${escapeHtml(u.means)}`).join('; ');
+  const choice = await showChoice('Add this event?', `
+    <p class="quick-title">${escapeHtml(title)}</p>
+    <p>${escapeHtml(describeQuickEvent(event))}</p>
+    ${understood ? `<p class="hint">Understood: ${understood}.</p>` : ''}
+    ${event.warnings.map((warning) => `<p class="hint quick-warning">${escapeHtml(warning)}.</p>`).join('')}
+    <p class="hint">In the calendar ${escapeHtml(target.name)}.</p>`, [
+    { id: 'cancel', label: 'Cancel' },
+    { id: 'edit', label: 'Edit…' },
+    { id: 'add', label: 'Add', primary: true },
+  ]);
+  if (choice !== 'add' && choice !== 'edit') return false;
+
+  const draft = createEvent({
+    summary: title, date: event.start.date, time: event.start.time ?? '09:00',
+    allDay: event.allDay, durationMinutes: quickEventMinutes(event) ?? 60,
+  });
+  if (event.allDay) draft.end = { date: event.end.date, time: null, zone: null };
+  // The line stays in its box until the event is added, so a cancelled edit loses nothing.
+  if (choice === 'edit') {
+    if (!(await newEvent(event.start.date, null, draft))) return false;
+  } else {
+    change(() => addEntry(model, target.id, draft));
+    toast(`Added ${title}`);
+  }
+  el('quick-add').value = '';
+  // The view goes to the day of the event, so it is seen where it was put.
+  model.cursor = draft.start.date;
   refresh();
-  autoSave();
+  return true;
 }
 
 // Tasks
@@ -492,20 +712,16 @@ async function newTask() {
     due: fields.due || null,
     priority: Number(fields.priority) || 0,
   });
-  addEntry(model, target.id, task);
-  refresh();
-  autoSave();
+  change(() => addEntry(model, target.id, task));
 }
 
 function toggleTask(uid) {
   const found = findEntry(model, uid);
   if (!found) return;
-  updateEntry(model, uid, {
+  change(() => updateEntry(model, uid, {
     completed: !found.entry.completed,
     status: found.entry.completed ? 'NEEDS-ACTION' : 'COMPLETED',
-  });
-  refresh();
-  autoSave();
+  }));
 }
 
 // Calendars
@@ -620,6 +836,13 @@ function wire() {
     model.search = event.target.value;
     refresh();
   };
+  el('quick-add').addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') { event.target.value = ''; event.target.blur(); return; }
+    if (event.key !== 'Enter' || event.isComposing || !event.target.value.trim()) return;
+    // Taken here, so the Enter does not reach the dialog's Add button as it opens.
+    event.preventDefault();
+    quickAdd(event.target.value);
+  });
 
   el('surface').addEventListener('click', onSurfaceClick);
   el('calendars').addEventListener('click', onCalendarsClick);
@@ -696,7 +919,7 @@ async function editTask(uid) {
   if (!found) return;
   const task = found.entry;
 
-  const confirmed = await showPanel('Task', `
+  const asked = showPanel('Task', `
     <label>Task<input data-field="summary" value="${escapeHtml(task.summary)}"></label>
     <label>Due<input type="date" data-field="due" value="${task.due?.date ?? ''}"></label>
     <label>Priority<select data-field="priority">
@@ -707,19 +930,20 @@ async function editTask(uid) {
     </select></label>
     <label class="inline"><input type="checkbox" data-field="completed"${task.completed ? ' checked' : ''}> Done</label>
   `, 'Save');
-
-  if (!confirmed) return;
+  const shown = readFields();
+  if (!(await asked)) return;
 
   const fields = readFields();
-  updateEntry(model, uid, {
-    summary: fields.summary || '(no title)',
-    due: fields.due ? { date: fields.due, time: null, zone: null } : null,
-    priority: Number(fields.priority) || 0,
-    completed: Boolean(fields.completed),
-    status: fields.completed ? 'COMPLETED' : 'NEEDS-ACTION',
-  });
-  refresh();
-  autoSave();
+  const changes = {};
+  if (fields.summary !== shown.summary) changes.summary = fields.summary || '(no title)';
+  // A new day keeps the hour the task was due at.
+  if (fields.due !== shown.due) changes.due = fields.due ? { date: fields.due, time: task.due?.time ?? null, zone: null } : null;
+  if (fields.priority !== shown.priority) changes.priority = Number(fields.priority) || 0;
+  if (fields.completed !== shown.completed) {
+    changes.completed = Boolean(fields.completed);
+    changes.status = fields.completed ? 'COMPLETED' : 'NEEDS-ACTION';
+  }
+  if (Object.keys(changes).length > 0) change(() => updateEntry(model, uid, changes));
 }
 
 function onKey(event) {
@@ -729,6 +953,8 @@ function onKey(event) {
 
   const control = event.ctrlKey || event.metaKey;
 
+  if (control && event.key.toLowerCase() === 'z') { event.preventDefault(); stepBack(event.shiftKey); return; }
+  if (control && event.key.toLowerCase() === 'y') { event.preventDefault(); stepBack(true); return; }
   if (control && event.key === 'k') { event.preventDefault(); openPalette(commands()); return; }
   if (control && event.key === 'n') { event.preventDefault(); newEvent(); return; }
   if (control && event.key === 's') { event.preventDefault(); el('btn-save').click(); return; }
@@ -748,6 +974,7 @@ function onKey(event) {
     w: () => setView('week'),
     d: () => setView('day'),
     a: () => setView('agenda'),
+    q: () => el('quick-add').focus(),
   };
 
   const action = keys[event.key];
@@ -763,25 +990,45 @@ async function guardBackup(run) {
   }
 }
 
+const tabs = new Tabs({ pickFile: () => io.pickToOpen('Open in a new tab'), toast });
+tabs.install().catch(() => {});
+installHelp({ name: 'GRT Dates', about: 'calendar and tasks', commands });
+
 function commands() {
   return [
-    { label: 'New event', run: () => newEvent() },
+    ...tabs.commands(),
+    { label: 'Help', hint: 'F1', run: () => openHelp() },
+    { label: 'New event', hint: 'Ctrl+N', run: () => newEvent() },
+    { label: 'Quick add event…', hint: 'Q', run: () => el('quick-add').focus(), aliases: ['Add an event in words', 'Natural language event', 'Quick event'] },
+    { label: 'Undo', hint: 'Ctrl+Z', run: () => stepBack() },
+    { label: 'Redo', hint: 'Ctrl+Shift+Z', run: () => stepBack(true) },
     { label: 'New task', run: () => newTask() },
     { label: 'New calendar', run: () => newCalendar() },
     { label: 'Open calendar', run: () => el('btn-open').click() },
-    { label: 'Save', run: () => el('btn-save').click() },
-    { label: 'Go to today', run: () => { model.cursor = today(); refresh(); } },
-    { label: 'Go to date…', run: () => goToDate() },
-    { label: 'Month view', run: () => setView('month') },
-    { label: 'Week view', run: () => setView('week') },
-    { label: 'Day view', run: () => setView('day') },
-    { label: 'Agenda view', run: () => setView('agenda') },
-    { label: 'Print…', run: () => printCalendar() },
+    { label: 'Save', hint: 'Ctrl+S', run: () => el('btn-save').click() },
+    { label: 'Go to today', hint: 'T', run: () => { model.cursor = today(); refresh(); } },
+    { label: 'Go to date…', hint: 'Ctrl+G', run: () => goToDate() },
+    { label: 'Month view', hint: 'M', run: () => setView('month') },
+    { label: 'Week view', hint: 'W', run: () => setView('week') },
+    { label: 'Day view', hint: 'D', run: () => setView('day') },
+    { label: 'Agenda view', hint: 'A', run: () => setView('agenda') },
+    { label: 'Print…', hint: 'Ctrl+P', run: () => printCalendar() },
     { label: 'Back up the calendars…', run: () => guardBackup(() => backUp({ folder: model.directory, what: 'the calendars', name: 'GRT Calendar', toast })), aliases: ['Backup', 'Copy to an external disk', 'Encrypted backup'] },
     { label: 'Restore a backup…', run: () => guardBackup(() => restoreBackup({ toast })), aliases: ['Restore', 'Backup'] },
     { label: 'Settings', run: () => openSettings() },
   ];
 }
+
+/** The button inside the panel of a series that changes one occurrence only, keeping what was typed so far. */
+document.addEventListener('click', (event) => {
+  if (event.target?.id !== 'panel-alone' || !editing) return;
+  const { uid, date, shown } = editing;
+  const typed = Object.fromEntries(Object.entries(readFields()).filter(([key, value]) => value !== shown[key]));
+  editing = null;
+  el('panel-cancel').click();
+  // The panel closed above is done with before another takes its place.
+  setTimeout(() => editEvent(uid, date, typed));
+});
 
 /** Delete button inside the event panel. */
 document.addEventListener('click', (event) => {
@@ -794,4 +1041,4 @@ document.addEventListener('click', (event) => {
 
 start();
 
-export { model, readEventForm };
+export { model, readEventForm, quickAdd };

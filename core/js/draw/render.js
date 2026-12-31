@@ -1,7 +1,10 @@
 /** A drawing object as SVG, drawn in its own box; the program places the box and turns it. */
 
+import { mediaSvg } from './media.js';
+import { tableSvg } from './tables.js';
+import { controlSvg } from './controls.js';
 import { presetDefinition, shapeGeometry, pathData } from './geometry.js';
-import { subpathsData, gluePoints, toLocal, toPage as toPageImported, cleanLine, cleanFill } from './objects.js';
+import { subpathsData, gluePoints, toLocal, toPage as toPageImported, cleanLine, cleanFill, ungroup } from './objects.js';
 import { sceneSvg, projectedFaces } from './three.js';
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -102,8 +105,10 @@ export function connectorPoints(o, objects) {
     const glue = gluePoints(other);
     return glue[e.glue] ?? glue[0] ?? fallback;
   };
-  const a = end(o.from, { x: o.x, y: o.y });
-  const b = end(o.to, { x: o.x + o.w, y: o.y + o.h });
+  // An end that hangs on nothing is at a corner of the box, the flips saying which.
+  const corner = (first) => ({ x: first === Boolean(o.flipH) ? o.x + o.w : o.x, y: first === Boolean(o.flipV) ? o.y + o.h : o.y });
+  const a = end(o.from, corner(true));
+  const b = end(o.to, corner(false));
   if (o.routing === 'line' || o.routing === 'curve') return [a, b];
   // Standard: out horizontally, across, in horizontally, as LibreOffice's standard connector does by default.
   const mid = (a.x + b.x) / 2;
@@ -116,6 +121,9 @@ export function fitConnector(o, objects) {
   const points = connectorPoints(o, objects);
   const xs = points.map((p) => p.x);
   const ys = points.map((p) => p.y);
+  const [a, b] = [points[0], points[points.length - 1]];
+  if (a.x > b.x) o.flipH = true; else delete o.flipH;
+  if (a.y > b.y) o.flipV = true; else delete o.flipV;
   o.x = Math.min(...xs);
   o.y = Math.min(...ys);
   o.w = Math.max(Math.max(...xs) - o.x, 1);
@@ -132,7 +140,8 @@ export function fitConnector(o, objects) {
 export function drawingSvg(o, options = {}) {
   const key = `${options.idPrefix ?? 'd'}-${safeId(o.id)}`;
   const body = drawingBody(o, key, options);
-  const flipped = o.flipH || o.flipV
+  // A connector's flips are in its points already.
+  const flipped = o.kind !== 'connector' && (o.flipH || o.flipV)
     ? `<g transform="translate(${o.flipH ? f(o.w) : 0} ${o.flipV ? f(o.h) : 0}) scale(${o.flipH ? -1 : 1} ${o.flipV ? -1 : 1})">${body.content}</g>`
     : body.content;
   const shadow = o.shadow ? `<filter id="sh-${key}"><feDropShadow dx="3" dy="3" stdDeviation="1" flood-opacity=".35"/></filter>` : '';
@@ -162,7 +171,8 @@ function drawingBody(o, key, options) {
   if (o.kind === 'path') {
     const p = paint(o, key, defaults);
     const closed = (o.subpaths ?? []).some((s) => s.closed);
-    return { defs: p.defs, content: `<path d="${subpathsData(o.subpaths ?? [])}" fill-rule="evenodd" ${closed ? p.fill() : 'fill="none"'} ${p.stroke}${closed ? '' : p.markers}/>` };
+    // A redaction covers all that its line goes round, where the line crosses itself too.
+    return { defs: p.defs, content: `<path d="${subpathsData(o.subpaths ?? [])}" fill-rule="${o.redaction ? 'nonzero' : 'evenodd'}" ${closed ? p.fill() : 'fill="none"'} ${p.stroke}${closed ? '' : p.markers}/>` };
   }
   if (o.kind === 'line') {
     const p = paint(o, key, { ...defaults, line: { ...defaults.line, color: o.fill ?? defaults.line?.color, width: o.thickness ?? defaults.line?.width, end: o.arrow ? 'arrow' : defaults.line?.end } });
@@ -202,12 +212,15 @@ function drawingBody(o, key, options) {
       const cx = c.x - o.x + c.w / 2;
       const cy = c.y - o.y + c.h / 2;
       const turn = c.rotation ? ` rotate(${f(c.rotation)} ${f(c.w / 2)} ${f(c.h / 2)})` : '';
-      const mirror = c.flipH || c.flipV ? ` translate(${c.flipH ? f(c.w) : 0} ${c.flipV ? f(c.h) : 0}) scale(${c.flipH ? -1 : 1} ${c.flipV ? -1 : 1})` : '';
+      const mirror = c.kind !== 'connector' && (c.flipH || c.flipV) ? ` translate(${c.flipH ? f(c.w) : 0} ${c.flipV ? f(c.h) : 0}) scale(${c.flipH ? -1 : 1} ${c.flipV ? -1 : 1})` : '';
       return { defs: inner.defs, content: `<g transform="translate(${f(cx - c.w / 2)} ${f(cy - c.h / 2)})${turn}${mirror}">${inner.content}</g>` };
     });
     return { defs: parts.map((p) => p.defs).join(''), content: parts.map((p) => p.content).join('') };
   }
   if (o.kind === 'scene3d') return { defs: '', content: sceneSvg(o) };
+  if (o.kind === 'control') return { defs: '', content: controlSvg(o, options.shown?.(o)) };
+  if (o.kind === 'media') return { defs: '', content: mediaSvg(o) };
+  if (o.kind === 'table') return { defs: '', content: tableSvg(o, { text: options.cellText, chosen: options.cells?.(o) }) };
   // Kinds the program draws itself, such as charts, formulas and text boxes.
   return options.custom?.(o) ?? { defs: '', content: '' };
 }
@@ -232,7 +245,8 @@ export function pagePaths(o, objects = [], defaults = {}) {
   const at = (p) => { const q = toPageFn(o, p); return `${f2(q.x)} ${f2(q.y)}`; };
   const fromSegments = (segments) => segments.map((s) => (s.type === 'M' || s.type === 'L' ? `${s.type}${at(s.to)}` : s.type === 'C' ? `C${at(s.c1)} ${at(s.c2)} ${at(s.to)}` : 'Z')).join('');
   if (o.kind === 'group') {
-    for (const c of o.children ?? []) out.push(...pagePaths(c, o.children, defaults));
+    const members = ungroup(o);
+    for (const c of members) out.push(...pagePaths(c, members, defaults));
     return out;
   }
   if (o.kind === 'shape') {

@@ -200,6 +200,41 @@ describe('the drag that did nothing', () => {
   });
 });
 
+describe('sizing with the pointer', () => {
+  const press = (node, x, y) => node.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, button: 0, clientX: x, clientY: y }));
+  const drop = (x, y) => {
+    for (const kind of ['mousemove', 'mouseup']) window.dispatchEvent(new window.MouseEvent(kind, { bubbles: true, clientX: x, clientY: y }));
+  };
+
+  it('gives a node handles on its sides as well as its corners, apart from the ports', async () => {
+    el('btn-add').click();
+    await settle();
+    const names = [...el('canvas').querySelectorAll('.handle')].map((h) => h.dataset.handle).sort();
+    expect(names).toEqual(['e', 'n', 'ne', 'nw', 's', 'se', 'sw', 'w']);
+    const side = el('canvas').querySelector('.handle[data-handle="e"]');
+    const port = el('canvas').querySelector('.port[data-port="right"]');
+    expect(Number(port.getAttribute('cx')) - Number(side.getAttribute('x'))).toBeGreaterThan(15);
+    const right = Number(side.getAttribute('x'));
+    press(side, right + 5, 100);
+    drop(right + 65, 100);
+    await settle();
+    expect(Number(el('canvas').querySelector('.handle[data-handle="e"]').getAttribute('x'))).toBeGreaterThan(right + 30);
+  });
+
+  it('passes the presses on the handles over the canvas to the drawing layer', async () => {
+    const handle = document.createElement('div');
+    handle.className = 'handle handle-se';
+    Object.assign(handle.dataset, { handle: 'se', id: 'nothing' });
+    el('draw-overlay').append(handle);
+    let landed = null;
+    const { DrawLayer } = await import('../src/js/core/draw/layer.js');
+    const down = DrawLayer.prototype.down;
+    DrawLayer.prototype.down = function seen(event) { landed = event.target; };
+    try { press(handle, 5, 5); } finally { DrawLayer.prototype.down = down; handle.remove(); }
+    expect(landed).toBe(handle);
+  });
+});
+
 describe('connecting two nodes', () => {
   it('drags from a port to another node and makes a link', async () => {
     el('btn-add').click();
@@ -494,5 +529,146 @@ describe('other programs’ diagrams, and printing', () => {
     preview().querySelector('[data-print="go"]').click();
     await until(() => commands().includes('print_page'));
     expect(window.__TAURI_CALLS__.find((c) => c.command === 'print_page').payload).toEqual({ width: 297, height: 210 });
+  });
+});
+
+describe('the View menu in the program', () => {
+  const key = (k, extra = {}) => document.dispatchEvent(new window.KeyboardEvent('keydown', { key: k, bubbles: true, ...extra }));
+
+  it('shows the rulers with Ctrl+Shift+R and the Styles deck with F11, and hides the sidebar with Ctrl+F5', async () => {
+    // jsdom draws on no canvas; the ruler is made all the same.
+    vi.spyOn(window.HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    key('R', { code: 'KeyR', ctrlKey: true, shiftKey: true });
+    await until(() => el('ruler-h'));
+    expect(el('ruler-h').classList.contains('hidden')).toBe(false);
+    key('F11');
+    await until(() => el('properties').querySelector('[data-deck="styles"][aria-selected="true"]'));
+    expect(el('properties').querySelector('[data-deck-style="accent"]')).not.toBeNull();
+    key('F5', { ctrlKey: true });
+    await until(() => el('properties').classList.contains('hidden'));
+    expect(el('properties').classList.contains('hidden')).toBe(true);
+    vi.restoreAllMocks();
+  });
+});
+
+describe('the Insert menu in the program', () => {
+  /** Runs a menu entry through this program's own menu bar; a program of an earlier test still answers keys. */
+  const menu = (path) => {
+    const [top, ...rest] = path;
+    [...el('menubar').children].find((b) => b.textContent === top).dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    for (const label of rest) {
+      const row = [...document.querySelectorAll('[role="menu"] [role^="menuitem"]')].find((r) => r.firstChild.textContent === label);
+      row.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    }
+  };
+
+  it('puts a table in from Insert › Table… and shows the layer tabs', async () => {
+    await until(() => el('layer-tabs').children.length === 3);
+    expect([...el('layer-tabs').children].map((t) => t.textContent)).toEqual(['Layout', 'Controls', 'Dimension Lines']);
+    menu(['Insert', 'Table…']);
+    await until(() => el('panel-title').textContent === 'Insert Table');
+    el('panel-body').querySelector('[data-field="cols"]').value = '2';
+    el('panel-body').querySelector('[data-field="rows"]').value = '3';
+    el('panel-confirm').click();
+    await until(() => el('canvas').querySelectorAll('.draw-object rect[data-row]').length === 6);
+    expect(el('canvas').querySelectorAll('.draw-object rect[data-row]').length).toBe(6);
+  });
+
+  it('edits the master in View › Master, and gives the page a paper and a colour from Page › Page Properties…', async () => {
+    menu(['View', 'Master']);
+    await until(() => el('page-count').textContent === 'Master: Default');
+    expect(el('pages-pane').querySelector('.current').title).toBe('Default');
+    menu(['View', 'Normal']);
+    await until(() => el('page-count').textContent.endsWith('(1 of 1)'));
+    menu(['Page', 'Page Properties…']);
+    await until(() => el('panel-title').textContent === 'Page Properties');
+    el('panel-body').querySelector('[data-field="paper"]').value = 'A5';
+    el('panel-body').querySelector('[data-field="fill"]').value = 'solid';
+    el('panel-body').querySelector('[data-field="color"]').value = '#ffeedd';
+    el('panel-confirm').click();
+    await until(() => el('canvas').querySelector('.page-paper')?.getAttribute('fill') === '#ffeedd');
+    expect(Math.round(Number(el('canvas').querySelector('.page-paper').getAttribute('width')) / (96 / 25.4))).toBe(148);
+  });
+
+  it('makes the drawing read-only from Edit › Edit Mode, and editable again', async () => {
+    menu(['Edit', 'Edit Mode']);
+    el('btn-add').click();
+    await settle();
+    expect(nodes().length).toBe(0);
+    expect(el('toast').textContent).toMatch(/read-only/);
+    menu(['Edit', 'Edit Mode']);
+    el('btn-add').click();
+    await until(() => nodes().length === 1);
+    expect(nodes().length).toBe(1);
+    menu(['Tools', 'Redact', 'Export Redacted PDF (White)']);
+    await until(() => el('toast').textContent.startsWith('Draw over what to hide first'));
+    expect(commands()).not.toContain('plugin:dialog|save');
+  });
+
+  it('puts right what is typed, and marks words spelled wrong once Automatic Spell Checking is on', async () => {
+    window.__TAURI_ANSWERS__ = { spell_check: ({ words }) => words.map((w) => w !== 'Wrnog'), spell_added: () => [] };
+    el('btn-add').click();
+    await settle();
+    nodes()[0].dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+    await settle();
+    const input = el('text-editor');
+    // A key AutoCorrect has nothing to do with is left to the text box; a straight quote becomes a typographic one.
+    input.value = 'Wrnog ';
+    input.setSelectionRange(6, 6);
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'x', bubbles: true, cancelable: true }));
+    expect(input.value).toBe('Wrnog ');
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: '"', bubbles: true, cancelable: true }));
+    expect(input.value).toBe('Wrnog “');
+    // Leaving the box keeps the text; Enter would reach the programs of earlier tests too.
+    input.value = 'Wrnog word';
+    input.blur();
+    await settle();
+    expect(el('canvas').textContent).toContain('Wrnog word');
+    menu(['Tools', 'Automatic Spell Checking']);
+    await until(() => el('canvas').querySelector('.misspelt'), 3000);
+    expect(el('canvas').querySelector('.misspelt').textContent).toBe('Wrnog');
+    menu(['Tools', 'Automatic Spell Checking']);
+    await until(() => !el('canvas').querySelector('.misspelt'));
+    expect(el('canvas').querySelector('.misspelt')).toBeNull();
+    delete window.__TAURI_ANSWERS__;
+  });
+
+  it('keeps a version from File › Versions…, and has Draw\'s Window and Help entries', async () => {
+    window.__TAURI_ANSWERS__ = { zip_block: () => [0x50, 0x4b, 3, 4, 0, 0] };
+    menu(['File', 'Versions…']);
+    await until(() => el('panel-title').textContent === 'Versions');
+    document.querySelector('[data-choice="new"]').click();
+    await until(() => el('panel-title').textContent === 'Insert Version Comment');
+    el('panel-body').querySelector('[data-field="comment"]').value = 'before the review';
+    el('panel-confirm').click();
+    await until(() => el('toast').textContent.startsWith('Version 1 kept'));
+    expect(commands()).toContain('zip_block');
+    await until(() => el('panel-title').textContent === 'Versions' && !el('overlay').classList.contains('hidden'));
+    expect(el('panel-body').textContent).toContain('Version 1: before the review');
+    document.querySelector('[data-choice="close"]').click();
+    delete window.__TAURI_ANSWERS__;
+    menu(['Help', 'Show Tip of the Day']);
+    await until(() => el('panel-title').textContent === 'Tip of the Day');
+    document.querySelector('[data-choice="ok"]').click();
+    expect([...el('menubar').children].map((b) => b.textContent).slice(-2)).toEqual(['Window', 'Help']);
+  });
+
+  it('writes a drawing again as ODG from File › Wizards › Document Converter…', async () => {
+    window.__TAURI_FILES__ = { '/in/plan.canvas': JSON.stringify({ nodes: [{ id: 'a', type: 'text', x: 0, y: 0, width: 200, height: 60, text: 'Kitchen' }], edges: [] }) };
+    menu(['File', 'Wizards', 'Document Converter…']);
+    await until(() => el('panel-title').textContent === 'Document Converter');
+    window.__TAURI_PICK__ = { open: ['/in/plan.canvas'] };
+    el('panel-body').querySelector('[data-pick="files"]').click();
+    await until(() => el('panel-body').querySelector('.converter-files').textContent.includes('plan.canvas'));
+    window.__TAURI_PICK__ = { open: '/out' };
+    el('panel-body').querySelector('[data-pick="folder"]').click();
+    await until(() => el('panel-body').querySelector('.converter-folder').textContent === '/out');
+    el('panel-confirm').click();
+    await until(() => window.__TAURI_WRITTEN__?.['/out/plan.odg']);
+    expect(window.__TAURI_WRITTEN__['/out/plan.odg']).toBeTruthy();
+    await until(() => el('panel-body').textContent.includes('1 of 1 written'));
+    expect(el('panel-body').textContent).toContain('1 of 1 written into /out');
+    delete window.__TAURI_PICK__;
+    delete window.__TAURI_FILES__;
   });
 });

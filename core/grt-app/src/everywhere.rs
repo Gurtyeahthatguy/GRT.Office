@@ -449,14 +449,14 @@ mod tests {
         let dir = scratch("index");
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::create_dir_all(dir.join(".hidden")).unwrap();
-        fs::write(dir.join("a.grt"), document("paper", json!({ "blocks": [{ "runs": [{ "text": "Città di Bologna" }] }] }))).unwrap();
-        fs::write(dir.join("sub/b.grt"), document("grid", json!({ "cells": { "A1": { "v": "Bologna budget" } } }))).unwrap();
-        fs::write(dir.join(".hidden/c.grt"), document("paper", json!({ "text": "Bologna" }))).unwrap();
+        fs::write(dir.join("a.grt"), document("paper", json!({ "blocks": [{ "runs": [{ "text": "Città di Torino" }] }] }))).unwrap();
+        fs::write(dir.join("sub/b.grt"), document("grid", json!({ "cells": { "A1": { "v": "Torino budget" } } }))).unwrap();
+        fs::write(dir.join(".hidden/c.grt"), document("paper", json!({ "text": "Torino" }))).unwrap();
         fs::write(dir.join("broken.grt"), b"not a zip").unwrap();
         let connection = open(None).unwrap();
         let summary = refresh(&connection, &dir).unwrap();
         assert_eq!(summary, Summary { documents: 3, read: 2, locked: 0, failed: 1 });
-        let hits = search(&connection, "bologna", 10).unwrap();
+        let hits = search(&connection, "torino", 10).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(search(&connection, "citta", 10).unwrap()[0]["kind"], "paper");
         assert_eq!(search(&connection, "bud", 10).unwrap()[0]["kind"], "grid");
@@ -470,7 +470,7 @@ mod tests {
         fs::write(dir.join("a.grt"), document("paper", json!({ "text": "Modena" }))).unwrap();
         fs::remove_file(dir.join("sub/b.grt")).unwrap();
         refresh(&connection, &dir).unwrap();
-        assert!(search(&connection, "bologna", 10).unwrap().is_empty());
+        assert!(search(&connection, "torino", 10).unwrap().is_empty());
         assert_eq!(search(&connection, "modena", 10).unwrap().len(), 1);
         // Another folder starts afresh.
         let other = scratch("other");
@@ -510,8 +510,8 @@ mod tests {
 
     #[test]
     fn finds_words_in_memory_as_the_index_would() {
-        assert_eq!(find_in("La Città di Bologna", "citta bol").as_deref(), Some("La Città di Bologna"));
-        assert!(find_in("Bologna", "bologna modena").is_none());
+        assert_eq!(find_in("La Città di Torino", "citta tor").as_deref(), Some("La Città di Torino"));
+        assert!(find_in("Torino", "torino modena").is_none());
         assert!(find_in("anything", "  ").is_none());
         // A letter that folds into two keeps the snippet in bounds.
         assert!(find_in("İİİİ word", "word").is_some());

@@ -1,7 +1,9 @@
 /** A text document as an EPUB 3 book: chapters at its first-level headings, notes, formulas, pictures and drawings, and clean metadata. */
 
-import { runsText, OBJECT } from '../editor/model.js';
+import { contentShown } from '../editor/content-controls.js';
+import { runsText, OBJECT, flattenNestedTables, withoutDeletions } from '../editor/model.js';
 import { documentFields, referenceText } from '../editor/fields.js';
+import { fieldText } from '../editor/doc-fields.js';
 import { chartSvg } from '../charts.js';
 import { ownChartSpec } from './chart-object.js';
 import { mathmlWithTex } from './math-ml.js';
@@ -43,10 +45,13 @@ function hashOf(text) {
  * @param {{title?: string, author?: string, language?: string, date?: string}} options
  * @returns {{entries: {name: string, data: string|Uint8Array, store?: boolean}[], losses: Losses}}
  */
-export function writeEpub(document, images = new Map(), options = {}) {
+export function writeEpub(given, images = new Map(), options = {}) {
+  // A table inside a cell is kept as its text, which this format holds.
+  const { document, found: tablesInCells } = flattenNestedTables(withoutDeletions(given));
   const losses = new Losses();
+  if (tablesInCells) losses.add('Tables inside tables, kept as text');
   const blocks = document.blocks ?? [];
-  const fields = documentFields({ blocks, headingNumbers: document.headingNumbers, noteSettings: document.noteSettings });
+  const fields = documentFields({ blocks, headingNumbers: document.headingNumbers, noteSettings: document.noteSettings, userFields: document.userFields });
   const drawings = Array.isArray(document.drawings) ? document.drawings : [];
 
   // Pictures, each once, under a plain name.
@@ -55,7 +60,7 @@ export function writeEpub(document, images = new Map(), options = {}) {
     if (pictures.has(resource)) return pictures.get(resource).href;
     const bytes = images.get(resource);
     const ext = extensionOf(resource ?? '');
-    if (!bytes || !MEDIA_TYPES[ext] || !/^image\//.test(MEDIA_TYPES[ext])) { losses.add('Pictures whose file was missing'); return null; }
+    if (!bytes || !MEDIA_TYPES[ext] || !/^image\/(?!x-)/.test(MEDIA_TYPES[ext])) { losses.add('Pictures whose file was missing'); return null; }
     const href = `images/picture${pictures.size + 1}.${ext}`;
     pictures.set(resource, { href, bytes, type: MEDIA_TYPES[ext] });
     return href;
@@ -112,10 +117,13 @@ export function writeEpub(document, images = new Map(), options = {}) {
         return mathmlWithTex({ ...object, mathml });
       }
       case 'field':
-        if (object.field === 'date') return esc(new Date().toISOString().slice(0, 10));
         if (object.field === 'page' || object.field === 'pages') { losses.add('Page numbers, which a book reader works out itself'); return ''; }
-        return '';
+        return esc(fieldText(object, fields.context) ?? '');
       case 'cite': return `[${esc(object.key)}]`;
+      case 'ruby': return `<ruby>${esc(object.base)}<rt>${esc(object.text)}</rt></ruby>`;
+      case 'content':
+        if (object.kind === 'picture') { losses.add('Pictures in content controls, left out of the book'); return ''; }
+        return esc(contentShown(object));
       case 'merge': return `«${esc(object.name)}»`;
       case 'comment': losses.add('Comments, left out of the book'); return '';
       case 'drawing': {
@@ -188,7 +196,7 @@ export function writeEpub(document, images = new Map(), options = {}) {
       case 'image': {
         const href = picture(block.resource);
         const caption = runsText(block.caption ?? []) ? `<figcaption>${runsXhtml(block.caption)}</figcaption>` : '';
-        if (href) current.parts.push(`<figure><img src="${href}" alt="${esc(runsText(block.caption ?? []))}" style="width:${Math.round(block.w ?? 400)}px;max-width:100%"/>${caption}</figure>`);
+        if (href) current.parts.push(`<figure><img src="${href}" alt="${esc(block.alt ?? runsText(block.caption ?? []))}" style="width:${Math.round(block.w ?? 400)}px;max-width:100%"/>${caption}</figure>`);
         break;
       }
       case 'chart': {

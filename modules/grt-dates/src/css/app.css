@@ -35,6 +35,16 @@
   --grid-line: #332948;
 }
 
+:root[data-theme="contrast"] {
+  --today: #333300;
+  --grid-line: #9a9a9a;
+}
+
+:root[data-theme="solarized"] {
+  --today: #124a55;
+  --grid-line: #0b4250;
+}
+
 body {
   display: flex;
   flex-direction: column;
@@ -80,8 +90,8 @@ button {
 }
 
 button:hover { background: var(--bg-sunken); }
-button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.active { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 
 input[type="search"], input[type="text"], input[type="date"], input[type="time"],
 textarea, select, input:not([type]) {
@@ -198,7 +208,7 @@ main {
 
 .is-today .day-number {
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-text);
   border-radius: 50%;
   min-width: 20px;
   text-align: center;
@@ -223,7 +233,7 @@ main {
   white-space: nowrap;
 }
 
-.chip.all-day { background: var(--chip, var(--accent)); color: #fff; border-left-color: transparent; }
+.chip.all-day { background: var(--chip, var(--accent)); color: var(--chip-text, var(--accent-text)); border-left-color: transparent; }
 .chip-time { color: var(--text-dim); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
 .chip.all-day .chip-time { color: inherit; }
 .chip-text { overflow: hidden; text-overflow: ellipsis; }
@@ -532,3 +542,9 @@ main {
 /* The title opens Go to date. */
 #view-title { cursor: pointer; border-radius: 4px; }
 #view-title:hover, #view-title:focus-visible { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+
+/* Quick add: an event written in words, and what was understood of it. */
+.quick-add { flex: 1 1 16em; min-width: 10em; }
+#search { flex: 1 1 10em; }
+.quick-title { font-size: 16px; font-weight: 600; margin: 0 0 4px; }
+.quick-warning { color: var(--danger); }

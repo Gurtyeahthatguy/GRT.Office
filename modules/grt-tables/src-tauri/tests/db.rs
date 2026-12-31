@@ -442,6 +442,39 @@ fn undo_brings_back_a_dropped_table_with_its_rows_index_and_trigger() {
 }
 
 #[test]
+fn a_table_made_again_under_a_working_name_is_one_step_and_undo_puts_it_back() {
+    let mut database = memory();
+    contacts(&database);
+    let ada = add(&mut database, "Ada");
+    schema(&mut database, "CREATE TABLE calls (id INTEGER PRIMARY KEY, who INTEGER REFERENCES contacts(id)); CREATE TABLE towns (id INTEGER PRIMARY KEY, name TEXT);");
+    schema(&mut database, &format!("INSERT INTO calls VALUES (1, {ada}); INSERT INTO towns VALUES (1, 'Rome');"));
+    let keys = |database: &Database| -> i64 {
+        database.connection.query_row("SELECT count(*) FROM pragma_foreign_key_list('contacts')", [], |row| row.get(0)).unwrap()
+    };
+    let (columns, definition): (String, String) = database
+        .connection
+        .query_row("SELECT (SELECT group_concat(name) FROM pragma_table_info('contacts')), sql FROM sqlite_schema WHERE name = 'contacts'", [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    // What Relationships runs, a row of another table changed with it.
+    let remade = definition.replacen("contacts", "_grt_rebuild", 1);
+    let remade = format!("{}, town INTEGER REFERENCES towns(id))", remade.trim_end().trim_end_matches(')'));
+    schema(&mut database, &format!(
+        "CREATE TEMP TABLE keep AS SELECT * FROM main.calls; DELETE FROM main.calls; {remade};
+         INSERT INTO main._grt_rebuild ({columns}) SELECT {columns} FROM main.contacts; DROP TABLE main.contacts;
+         ALTER TABLE main._grt_rebuild RENAME TO contacts; INSERT INTO main.calls SELECT * FROM temp.keep; DROP TABLE temp.keep;
+         UPDATE towns SET name = 'Milan';"
+    ));
+    assert_eq!((keys(&database), names(&database, "contacts")), (1, vec!["Ada".to_string()]));
+
+    undo::undo(&mut database).unwrap();
+    assert_eq!((keys(&database), names(&database, "contacts"), names(&database, "towns")), (0, vec!["Ada".to_string()], vec!["Rome".to_string()]));
+    let calls: i64 = database.connection.query_row("SELECT who FROM calls", [], |row| row.get(0)).unwrap();
+    assert_eq!(calls, ada);
+    let broken: i64 = database.connection.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get(0)).unwrap();
+    assert_eq!(broken, 0);
+}
+
+#[test]
 fn undo_takes_back_an_added_column() {
     let mut database = memory();
     contacts(&database);

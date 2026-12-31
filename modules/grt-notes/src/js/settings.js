@@ -3,6 +3,7 @@
 import { isTheme, applyTheme } from './core/theme.js';
 import { readSettings, writeSettings } from './io.js';
 import { autocorrectSettings } from './core/autocorrect-ui.js';
+import { cleanWriting } from './core/writing-mode.js';
 
 export const DEFAULTS = {
   theme: 'system',
@@ -20,6 +21,8 @@ export const DEFAULTS = {
   autocorrect: null,
   // Spelling as you type with GRT's own dictionaries, grammar with it, and the language of text that names none.
   spelling: { auto: true, grammar: false, language: /^it\b/i.test(globalThis.navigator?.language ?? '') ? 'it-IT' : 'en-US' },
+  // Writing mode's options: typewriter scrolling, dimming, the word goal.
+  writing: cleanWriting(null),
 };
 
 export function normalise(raw = {}) {
@@ -45,6 +48,8 @@ export function normalise(raw = {}) {
     grammar: typeof spelling.grammar === 'boolean' ? spelling.grammar : DEFAULTS.spelling.grammar,
     language: /^(it|en)-[A-Z]{2}$/.test(spelling.language ?? '') ? spelling.language : DEFAULTS.spelling.language,
   };
+
+  settings.writing = cleanWriting(raw.writing);
 
   for (const key of ['bookmarks', 'historyNotebooks']) {
     if (Array.isArray(raw[key])) settings[key] = [...new Set(raw[key].filter((p) => typeof p === 'string' && p))].slice(0, 1000);

@@ -1,7 +1,7 @@
 /** Reminders: which ones fall due between two moments, worked out from the events shown, with no network and nothing scheduled outside the program. */
 
-import { occurrencesBetween } from './model.js';
-import { addDays, today, dayNumber, parseDate } from './time.js';
+import { occurrencesBetween, keyOf } from './model.js';
+import { addDays, today, dayNumber, parseDate, longDate } from './time.js';
 
 /** The choices the event dialog offers, in minutes before the start. */
 export const REMINDERS = [
@@ -23,16 +23,21 @@ function instantOf(date, time) {
 export function dueReminders(model, from, to) {
   if (!(to > from)) return [];
   const first = today(new Date(from));
-  // The longest reminder offered is a day, so tomorrow's and the day after's events can be due now.
-  const last = addDays(today(new Date(to)), 2);
+  const last = today(new Date(to));
   if (dayNumber(last) - dayNumber(first) > 40) return [];
+  // As many days ahead, and behind, as the reminders there are may ask for; a year at most.
+  const before = model.calendars.flatMap((c) => c.entries).flatMap((e) => e.alarms ?? []).map((a) => a.before);
+  if (before.length === 0) return [];
+  const days = (minutes) => Math.min(366, Math.max(0, Math.ceil(minutes / 1440)) + 1);
+  const ahead = days(before.reduce((a, b) => Math.max(a, b), 0));
+  const behind = days(-before.reduce((a, b) => Math.min(a, b), 0));
   // Every calendar reminds, shown or hidden, whatever the search box holds.
   const everything = { ...model, search: '', calendars: model.calendars.map((c) => ({ ...c, visible: true })) };
   const out = [];
-  for (const row of occurrencesBetween(everything, first, last)) {
+  for (const row of occurrencesBetween(everything, addDays(first, -behind), addDays(last, ahead))) {
     for (const alarm of row.entry.alarms ?? []) {
       const at = instantOf(row.date, row.time) - alarm.before * 60000;
-      if (at > from && at <= to) out.push({ key: `${row.entry.uid}|${row.date}|${alarm.before}`, entry: row.entry, date: row.date, time: row.time, at });
+      if (at > from && at <= to) out.push({ key: `${keyOf(row.entry)}|${row.date}|${row.time}|${alarm.before}`, entry: row.entry, date: row.date, time: row.time, at });
     }
   }
   return out.sort((a, b) => a.at - b.at);
@@ -40,7 +45,8 @@ export function dueReminders(model, from, to) {
 
 /** What a reminder says: the title, and when and where. */
 export function reminderText(due) {
-  const when = due.time ? `${due.time}` : 'Today';
+  const isToday = due.date === today(new Date(due.at));
+  const when = isToday ? due.time ?? 'Today' : [longDate(due.date), due.time].filter(Boolean).join(', ');
   return {
     summary: due.entry.summary || 'Event',
     body: [when, due.entry.location].filter(Boolean).join(', '),

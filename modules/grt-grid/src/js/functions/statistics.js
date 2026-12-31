@@ -60,9 +60,16 @@ const deviation = (list, sample) => {
   return isError(v) ? v : Math.sqrt(v);
 };
 
+/** Which quarter was asked for, or the error it is. */
+const quartOf = (arg) => {
+  const n = toNumber(arg?.value);
+  return isError(n) ? n : Math.trunc(n);
+};
+
 /** The value at fraction p of the sorted list, interpolated as PERCENTILE.INC does. */
 function percentile(list, p) {
   if (isError(list)) return list;
+  if (isError(p)) return p;
   if (list.length === 0 || p < 0 || p > 1) return ERROR.num;
   const sorted = [...list].sort((a, b) => a - b);
   const at = p * (sorted.length - 1);
@@ -112,7 +119,28 @@ function matchingIndices(pairsArgs, size) {
   return out;
 }
 
+/** Runs a count or sum once per condition when a condition is a block, so {1,2} gives two answers, as COUNTIF does. */
+function perCondition(pairsArgs, run) {
+  const blocks = pairsArgs.filter((arg, i) => i % 2 === 1 && arg.matrix && arg.matrix.rows * arg.matrix.cols > 1).map((arg) => arg.matrix);
+  if (blocks.length === 0) return run(pairsArgs);
+  const rows = Math.max(...blocks.map((m) => m.rows));
+  const cols = Math.max(...blocks.map((m) => m.cols));
+  if (rows * cols * blockOf(pairsArgs[0]).flat.length > CONDITION_WORK) return ERROR.num;
+  return Matrix.of(rows, cols, (r, c) => run(pairsArgs.map((arg, i) => {
+    if (i % 2 === 0 || !arg.matrix) return arg;
+    const value = arg.matrix.at(r, c);
+    return { value, values: [value], matrix: null };
+  })));
+}
+
+/** How many tests one call may make when given a block of conditions. */
+const CONDITION_WORK = 20_000_000;
+
 function conditional(target, pairsArgs, finish) {
+  return perCondition(pairsArgs, (one) => conditionalOne(target, one, finish));
+}
+
+function conditionalOne(target, pairsArgs, finish) {
   if (pairsArgs.length === 0 || pairsArgs.length % 2 !== 0) return ERROR.value;
   const values = blockOf(target).flat;
   const hits = matchingIndices(pairsArgs, values.length);
@@ -219,16 +247,19 @@ export const STATISTICS = {
   PERCENTILE: (args) => percentile(numbers([args[0]]), toNumber(args[1]?.value)),
   'PERCENTILE.INC': (args) => percentile(numbers([args[0]]), toNumber(args[1]?.value)),
   QUARTILE: (args) => {
-    const q = Math.trunc(toNumber(args[1]?.value));
+    const q = quartOf(args[1]);
+    if (isError(q)) return q;
     return q < 0 || q > 4 ? ERROR.num : percentile(numbers([args[0]]), q / 4);
   },
   'QUARTILE.INC': (args) => {
-    const q = Math.trunc(toNumber(args[1]?.value));
+    const q = quartOf(args[1]);
+    if (isError(q)) return q;
     return q < 0 || q > 4 ? ERROR.num : percentile(numbers([args[0]]), q / 4);
   },
   'PERCENTILE.EXC': (args) => percentileExclusive(numbers([args[0]]), toNumber(args[1]?.value)),
   'QUARTILE.EXC': (args) => {
-    const q = Math.trunc(toNumber(args[1]?.value));
+    const q = quartOf(args[1]);
+    if (isError(q)) return q;
     return q < 1 || q > 3 ? ERROR.num : percentileExclusive(numbers([args[0]]), q / 4);
   },
   RANK: rank,
@@ -259,8 +290,10 @@ export const STATISTICS = {
   },
   COUNTIFS: (args) => {
     if (args.length === 0 || args.length % 2 !== 0) return ERROR.value;
-    const hits = matchingIndices(args, blockOf(args[0]).flat.length);
-    return isError(hits) ? hits : hits.length;
+    return perCondition(args, (one) => {
+      const hits = matchingIndices(one, blockOf(one[0]).flat.length);
+      return isError(hits) ? hits : hits.length;
+    });
   },
   AVERAGEIFS: (args) => conditional(args[0], args.slice(1), (found) => (found.length === 0 ? ERROR.div0 : mean(found))),
   MAXIFS: (args) => conditional(args[0], args.slice(1), (found) => (found.length === 0 ? 0 : greatest(found))),

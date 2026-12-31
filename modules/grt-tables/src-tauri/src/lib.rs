@@ -6,19 +6,18 @@ pub mod undo;
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use percent_encoding::percent_decode_str;
 use tauri::ipc::{InvokeBody, Request, Response};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Listener, Manager, State};
 
 use db::Database;
 
 #[derive(Default)]
-struct Open(Mutex<Option<Database>>);
+/// The database each tab has open.
+struct Open(Mutex<HashMap<String, Database>>);
 
 fn is_ephemeral() -> bool {
     std::env::args().any(|arg| arg == "--ephemeral")
@@ -27,6 +26,7 @@ fn is_ephemeral() -> bool {
 /// Runs an action against the open database.
 fn with_db<T>(
     state: &State<'_, Open>,
+    webview: &tauri::Webview,
     action: impl FnOnce(&mut Database) -> Result<T, String>,
 ) -> Result<T, String> {
     let mut held = state
@@ -34,7 +34,7 @@ fn with_db<T>(
         .lock()
         .map_err(|_| "The database is unavailable".to_string())?;
     let database = held
-        .as_mut()
+        .get_mut(webview.label())
         .ok_or_else(|| "No database is open".to_string())?;
     action(database)
 }
@@ -53,39 +53,41 @@ fn describe(database: &Database) -> Result<serde_json::Value, String> {
 /// A new database.
 #[tauri::command]
 fn create_database(
-    state: State<'_, Open>,
+    webview: tauri::Webview, state: State<'_, Open>,
     path: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let target = if is_ephemeral() { None } else { path };
     let database = Database::create(target.as_deref().map(Path::new))?;
     let described = describe(&database)?;
 
-    *state
+    state
         .0
         .lock()
-        .map_err(|_| "The database is unavailable".to_string())? = Some(database);
+        .map_err(|_| "The database is unavailable".to_string())?
+        .insert(webview.label().to_string(), database);
 
     Ok(described)
 }
 
 /// Opens an existing database.
 #[tauri::command]
-fn open_database(state: State<'_, Open>, path: String) -> Result<serde_json::Value, String> {
+fn open_database(webview: tauri::Webview, state: State<'_, Open>, path: String) -> Result<serde_json::Value, String> {
     let database = Database::open(Path::new(&path))?;
     let described = describe(&database)?;
 
-    *state
+    state
         .0
         .lock()
-        .map_err(|_| "The database is unavailable".to_string())? = Some(database);
+        .map_err(|_| "The database is unavailable".to_string())?
+        .insert(webview.label().to_string(), database);
 
     Ok(described)
 }
 
 /// Lets the user write to a database that was opened rather than created.
 #[tauri::command]
-fn unlock_database(state: State<'_, Open>) -> Result<bool, String> {
-    with_db(&state, |database| {
+fn unlock_database(webview: tauri::Webview, state: State<'_, Open>) -> Result<bool, String> {
+    with_db(&state, &webview, |database| {
         database.read_only = false;
         Ok(true)
     })
@@ -93,13 +95,13 @@ fn unlock_database(state: State<'_, Open>) -> Result<bool, String> {
 
 /// Closes the database, removing the journal files SQLite leaves beside it.
 #[tauri::command]
-fn close_database(state: State<'_, Open>) -> Result<serde_json::Value, String> {
+fn close_database(webview: tauri::Webview, state: State<'_, Open>) -> Result<serde_json::Value, String> {
     let mut held = state
         .0
         .lock()
         .map_err(|_| "The database is unavailable".to_string())?;
 
-    let Some(database) = held.take() else {
+    let Some(database) = held.remove(webview.label()) else {
         return Ok(serde_json::json!({ "removed": [] }));
     };
 
@@ -115,15 +117,15 @@ fn close_database(state: State<'_, Open>) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-fn database_info(state: State<'_, Open>) -> Result<serde_json::Value, String> {
-    with_db(&state, |database| describe(database))
+fn database_info(webview: tauri::Webview, state: State<'_, Open>) -> Result<serde_json::Value, String> {
+    with_db(&state, &webview, |database| describe(database))
 }
 
 // Reading.
 
 #[tauri::command]
-fn table_schema(state: State<'_, Open>, table: String) -> Result<serde_json::Value, String> {
-    with_db(&state, |database| {
+fn table_schema(webview: tauri::Webview, state: State<'_, Open>, table: String) -> Result<serde_json::Value, String> {
+    with_db(&state, &webview, |database| {
         db::describe_table(&database.connection, &table)
     })
 }
@@ -131,7 +133,7 @@ fn table_schema(state: State<'_, Open>, table: String) -> Result<serde_json::Val
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn table_page(
-    state: State<'_, Open>,
+    webview: tauri::Webview, state: State<'_, Open>,
     table: String,
     limit: Option<i64>,
     offset: Option<i64>,
@@ -140,7 +142,7 @@ fn table_page(
     filter_column: Option<String>,
     filter_value: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    with_db(&state, |database| {
+    with_db(&state, &webview, |database| {
         db::select_page(
             &database.connection,
             &table,
@@ -158,31 +160,47 @@ fn table_page(
 
 #[tauri::command]
 fn insert_row(
-    state: State<'_, Open>,
+    webview: tauri::Webview, state: State<'_, Open>,
     table: String,
     values: HashMap<String, serde_json::Value>,
-) -> Result<i64, String> {
-    with_db(&state, |database| {
-        undo::step(database, None, |connection| db::insert_row(connection, &table, &values))
+) -> Result<serde_json::Value, String> {
+    with_db(&state, &webview, |database| {
+        undo::step(database, None, |connection| db::insert_row(connection, &table, &values)).map(db::whole)
     })
 }
 
 #[tauri::command]
 fn update_row(
-    state: State<'_, Open>,
+    webview: tauri::Webview, state: State<'_, Open>,
     table: String,
-    rowid: i64,
+    rowid: serde_json::Value,
     values: HashMap<String, serde_json::Value>,
 ) -> Result<usize, String> {
-    with_db(&state, |database| {
+    with_db(&state, &webview, |database| {
+        let rowid = db::rowid_of(&rowid)?;
         undo::step(database, None, |connection| db::update_row(connection, &table, rowid, &values))
     })
 }
 
 #[tauri::command]
-fn delete_row(state: State<'_, Open>, table: String, rowid: i64) -> Result<usize, String> {
-    with_db(&state, |database| {
+fn delete_row(webview: tauri::Webview, state: State<'_, Open>, table: String, rowid: serde_json::Value) -> Result<usize, String> {
+    with_db(&state, &webview, |database| {
+        let rowid = db::rowid_of(&rowid)?;
         undo::step(database, None, |connection| db::delete_row(connection, &table, rowid))
+    })
+}
+
+/// A table made and filled from a file, as one step.
+#[tauri::command(async)]
+fn import_rows(
+    webview: tauri::Webview, state: State<'_, Open>,
+    create: String,
+    table: String,
+    columns: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+) -> Result<usize, String> {
+    with_db(&state, &webview, |database| {
+        undo::step(database, Some(&create), |connection| db::import_rows(connection, &create, &table, &columns, &rows))
     })
 }
 
@@ -190,8 +208,8 @@ fn delete_row(state: State<'_, Open>, table: String, rowid: i64) -> Result<usize
 
 /// Runs a schema statement written by the designer.
 #[tauri::command(async)]
-fn run_schema(state: State<'_, Open>, sql: String) -> Result<serde_json::Value, String> {
-    with_db(&state, |database| {
+fn run_schema(webview: tauri::Webview, state: State<'_, Open>, sql: String) -> Result<serde_json::Value, String> {
+    with_db(&state, &webview, |database| {
         db::as_user(database, &sql, |database| {
             undo::step(database, Some(&sql), |connection| connection.execute_batch(&sql).map_err(|e| format!("{e}")))
         })?;
@@ -212,11 +230,11 @@ fn inspect_sql(sql: String) -> serde_json::Value {
 
 #[tauri::command(async)]
 fn run_query(
-    state: State<'_, Open>,
+    webview: tauri::Webview, state: State<'_, Open>,
     sql: String,
     params: Option<Vec<serde_json::Value>>,
 ) -> Result<serde_json::Value, String> {
-    with_db(&state, |database| {
+    with_db(&state, &webview, |database| {
         let bound = params.unwrap_or_default();
         db::as_user(database, &sql, |database| {
             if !db::is_write(&sql) {
@@ -230,21 +248,21 @@ fn run_query(
 // Undo.
 
 #[tauri::command]
-fn undo(state: State<'_, Open>) -> Result<bool, String> {
-    with_db(&state, undo::undo)
+fn undo(webview: tauri::Webview, state: State<'_, Open>) -> Result<bool, String> {
+    with_db(&state, &webview, undo::undo)
 }
 
 #[tauri::command]
-fn undo_depth(state: State<'_, Open>) -> Result<usize, String> {
-    with_db(&state, |database| Ok(database.undo.len()))
+fn undo_depth(webview: tauri::Webview, state: State<'_, Open>) -> Result<usize, String> {
+    with_db(&state, &webview, |database| Ok(database.undo.len()))
 }
 
 // Sharing.
 
 /// "Prepare for sharing": compact the file and remove what is beside it.
 #[tauri::command]
-fn prepare_for_sharing(state: State<'_, Open>) -> Result<serde_json::Value, String> {
-    with_db(&state, |database| {
+fn prepare_for_sharing(webview: tauri::Webview, state: State<'_, Open>) -> Result<serde_json::Value, String> {
+    with_db(&state, &webview, |database| {
         database.refuse_if_read_only()?;
 
         undo::clear(database);
@@ -263,8 +281,8 @@ fn prepare_for_sharing(state: State<'_, Open>) -> Result<serde_json::Value, Stri
 // The readable archive.
 
 #[tauri::command(async)]
-fn export_grt(state: State<'_, Open>, path: String, password: Option<String>) -> Result<(), String> {
-    let parts = with_db(&state, |database| export::parts_of(&database.connection))?;
+fn export_grt(webview: tauri::Webview, state: State<'_, Open>, path: String, password: Option<String>) -> Result<(), String> {
+    let parts = with_db(&state, &webview, |database| export::parts_of(&database.connection))?;
 
     let mut entries = vec![grt_container::Entry::new(
         grt_container::README_NAME,
@@ -282,7 +300,7 @@ fn export_grt(state: State<'_, Open>, path: String, password: Option<String>) ->
 
 #[tauri::command(async)]
 fn import_grt(
-    state: State<'_, Open>,
+    webview: tauri::Webview, state: State<'_, Open>,
     archive: String,
     into: Option<String>,
     password: Option<String>,
@@ -301,14 +319,14 @@ fn import_grt(
     let data = text_of(export::DATA).unwrap_or_default();
 
     let target = if is_ephemeral() { None } else { into };
-    let database = Database::create(target.as_deref().map(Path::new))?;
-    export::restore(&database.connection, &schema, &data)?;
+    let database = export::rebuild(target.as_deref().map(Path::new), &schema, &data)?;
 
     let described = describe(&database)?;
-    *state
+    state
         .0
         .lock()
-        .map_err(|_| "The database is unavailable".to_string())? = Some(database);
+        .map_err(|_| "The database is unavailable".to_string())?
+        .insert(webview.label().to_string(), database);
 
     Ok(described)
 }
@@ -316,38 +334,39 @@ fn import_grt(
 // Other formats: rows read whole, and a database built from SQL that GRT wrote itself.
 
 #[tauri::command(async)]
-fn all_rows(state: State<'_, Open>, table: String) -> Result<serde_json::Value, String> {
-    with_db(&state, |database| db::all_rows(&database.connection, &table))
+fn all_rows(webview: tauri::Webview, state: State<'_, Open>, table: String) -> Result<serde_json::Value, String> {
+    with_db(&state, &webview, |database| db::all_rows(&database.connection, &table))
 }
 
 #[tauri::command(async)]
 fn import_sql(
-    state: State<'_, Open>,
+    webview: tauri::Webview, state: State<'_, Open>,
     schema: String,
     data: String,
     into: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let target = if is_ephemeral() { None } else { into };
-    let database = Database::create(target.as_deref().map(Path::new))?;
-    export::restore(&database.connection, &schema, &data)?;
+    let database = export::rebuild(target.as_deref().map(Path::new), &schema, &data)?;
     let described = describe(&database)?;
-    *state
+    state
         .0
         .lock()
-        .map_err(|_| "The database is unavailable".to_string())? = Some(database);
+        .map_err(|_| "The database is unavailable".to_string())?
+        .insert(webview.label().to_string(), database);
     Ok(described)
 }
 
 // Files.
 
 #[tauri::command(async)]
-fn read_file(path: String) -> Result<Response, String> {
-    let bytes = fs::read(&path).map_err(|e| format!("Cannot read {path}: {e}"))?;
+fn read_file(webview: tauri::Webview, path: String) -> Result<Response, String> {
+    let bytes = grt_app::disk::read_whole(&path)?;
+    grt_app::disk::opened(webview.label(), Path::new(&path));
     Ok(Response::new(bytes))
 }
 
 #[tauri::command(async)]
-fn write_file_atomic(request: Request<'_>) -> Result<(), String> {
+fn write_file_atomic(webview: tauri::Webview, request: Request<'_>) -> Result<(), String> {
     let encoded = request
         .headers()
         .get("x-grt-path")
@@ -365,7 +384,11 @@ fn write_file_atomic(request: Request<'_>) -> Result<(), String> {
         InvokeBody::Json(_) => return Err("Expected a raw byte payload, got JSON".to_string()),
     };
 
-    atomic_write(Path::new(&decoded), bytes)
+    let target = Path::new(&decoded);
+    grt_app::disk::before_write(webview.label(), target, grt_app::disk::overwrite_asked(&request))?;
+    atomic_write(target, bytes)?;
+    grt_app::disk::written(webview.label(), target);
+    Ok(())
 }
 
 #[tauri::command]
@@ -376,11 +399,11 @@ fn file_exists(path: String) -> bool {
 // Settings and startup.
 
 #[tauri::command]
-fn runtime_info() -> serde_json::Value {
+fn runtime_info(webview: tauri::Webview) -> serde_json::Value {
     serde_json::json!({
         "ephemeral": is_ephemeral(),
         "version": env!("CARGO_PKG_VERSION"),
-        "initialFile": initial_file(),
+        "initialFile": grt_app::commands::start_file(&webview, initial_file),
     })
 }
 
@@ -403,11 +426,7 @@ fn read_settings(app: AppHandle) -> serde_json::Value {
     if is_ephemeral() {
         return serde_json::json!({});
     }
-    settings_path(&app)
-        .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+    settings_path(&app).map(|path| grt_app::settings::read(&path)).unwrap_or_else(|_| serde_json::json!({}))
 }
 
 #[tauri::command]
@@ -415,14 +434,7 @@ fn write_settings(app: AppHandle, settings: serde_json::Value) -> Result<bool, S
     if is_ephemeral() {
         return Ok(false);
     }
-    let path = settings_path(&app)?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    }
-    let text = serde_json::to_string_pretty(&settings)
-        .map_err(|e| format!("Cannot serialise settings: {e}"))?;
-    atomic_write(&path, text.as_bytes())?;
-    Ok(true)
+    grt_app::settings::write(&settings_path(&app)?, settings)
 }
 
 #[tauri::command]
@@ -437,64 +449,40 @@ fn forget_settings(app: AppHandle) -> Result<(), String> {
 
 // Atomic writing.
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn temp_path_beside(target: &Path) -> PathBuf {
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = format!(".grt-write-{}-{}", std::process::id(), n);
-    match target.parent() {
-        Some(dir) => dir.join(name),
-        None => PathBuf::from(name),
-    }
-}
-
+/// Replaces a file whole or not at all, through the one writer every GRT program shares.
 fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let temp = temp_path_beside(target);
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("Cannot write {}: {e}", target.display()));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(target) {
-            let mode = meta.permissions().mode();
-            let _ = fs::set_permissions(&temp, fs::Permissions::from_mode(mode));
-        }
-    }
-
-    if let Err(e) = fs::rename(&temp, target) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("Cannot replace {}: {e}", target.display()));
-    }
-
-    #[cfg(unix)]
-    if let Some(dir) = target.parent() {
-        if let Ok(handle) = fs::File::open(dir) {
-            let _ = handle.sync_all();
-        }
-    }
-
-    Ok(())
+    grt_app::package::write_atomically(target, bytes).map_err(|e| format!("Cannot write {}: {e}", target.display()))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .setup(grt_app::setup)
+        .setup(|app| {
+            grt_app::setup(app)?;
+            // A tab that closes lets its database go, with the journal files SQLite left beside it.
+            let handle = app.handle().clone();
+            app.listen_any(grt_app::tabs::TAB_CLOSED, move |event| {
+                let Ok(label) = serde_json::from_str::<String>(event.payload()) else { return };
+                let gone = handle.state::<Open>().0.lock().ok().and_then(|mut open| open.remove(&label));
+                if let Some(path) = gone.and_then(|database| database.path.clone()) {
+                    db::remove_side_files(&path);
+                }
+            });
+            Ok(())
+        })
         .manage(Open::default())
+        .manage(grt_app::CloseGuard::default())
+        .manage(grt_app::Recovery::default())
         .plugin(tauri_plugin_dialog::init())
         .manage(grt_app::everywhere::Everywhere::default())
         .invoke_handler(tauri::generate_handler![
+            grt_app::commands::close_stay,
+            grt_app::commands::tab_open,
+            grt_app::commands::tab_show,
+            grt_app::commands::tab_step,
+            grt_app::commands::tab_close,
+            grt_app::commands::tab_title,
+            grt_app::commands::tab_list,
             grt_app::everywhere::everywhere_folder,
             grt_app::everywhere::everywhere_search,
             grt_app::everywhere::everywhere_search_locked,
@@ -509,6 +497,7 @@ pub fn run() {
             insert_row,
             update_row,
             delete_row,
+            import_rows,
             run_schema,
             inspect_sql,
             run_query,
@@ -519,6 +508,8 @@ pub fn run() {
             import_grt,
             all_rows,
             import_sql,
+            grt_app::clipboard::clipboard_read,
+            grt_app::clipboard::clipboard_write,
             read_file,
             write_file_atomic,
             file_exists,

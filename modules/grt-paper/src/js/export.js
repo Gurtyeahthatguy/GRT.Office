@@ -1,6 +1,12 @@
 /** PDF, Markdown, HTML and plain text. */
 
-import { runsText, pageDimensions, slotFor } from './core/editor/model.js';
+import { contentShown } from './core/editor/content-controls.js';
+import { writeMarkdown } from './core/formats/markdown-write.js';
+import { runsText, pageDimensions, slotFor, nestedTableText, withoutDeletions } from './core/editor/model.js';
+import { documentFields, referenceText, runListsOf } from './core/editor/fields.js';
+import { mathmlWithTex } from './core/formats/math-ml.js';
+import { texToMathml } from './core/math.js';
+import { fieldText } from './core/editor/doc-fields.js';
 
 const escapeHtml = (value) => String(value ?? '')
   .replace(/[<>&"']/g, (c) => ({
@@ -9,70 +15,79 @@ const escapeHtml = (value) => String(value ?? '')
 
 const MM_TO_PT = 72 / 25.4;
 
+/**
+ * The document with each object of the text turned into what it reads as, so no object character reaches a web page or a text file.
+ * @param {(object: Object, fields: Object, visit: Function) => ?{text: string, html?: string}} [show] what an object reads as where it is not the plain text
+ */
+export function readable(model, show = null) {
+  const context = documentFields(model).context;
+  const { blocks } = withoutDeletions({ blocks: structuredClone(model.blocks) });
+  const fields = show ? { ...documentFields(Object.assign(Object.create(Object.getPrototypeOf(model)), model, { blocks })), context } : null;
+  const visit = (runs) => {
+    for (const run of runs) {
+      if (!run.object) continue;
+      // A table inside a cell stays a table, its own cells made readable in turn.
+      if (run.object.type === 'table') { for (const row of run.object.rows) for (const cell of row.cells) visit(cell.runs); continue; }
+      const own = show?.(run.object, fields, visit);
+      if (own) { Object.assign(run, own); delete run.object; continue; }
+      run.text = run.object.type === 'field' ? fieldText(run.object, context) ?? '' : run.object.type === 'ruby' ? run.object.base : run.object.type === 'content' ? contentShown(run.object) : '';
+      delete run.object;
+    }
+  };
+  for (const block of blocks) for (const { runs } of runListsOf(block)) visit(runs);
+  return Object.assign(Object.create(Object.getPrototypeOf(model)), model, { blocks });
+}
+
 // Markdown
 
+/** What each field and control of the document shows, for writers that keep the other objects. */
+export function shownBy(model) {
+  const context = documentFields(model).context;
+  return (object) => (object?.type === 'field' ? fieldText(object, context) ?? ''
+    : object?.type === 'content' ? contentShown(object) : object?.type === 'ruby' ? object.base : null);
+}
+
 /**
+ * The document as GitHub's Markdown, and what Markdown cannot hold.
  * @param {PaperModel} model
+ * @param {Map<string, Uint8Array>} [images] the pictures' bytes by resource
  * @returns {{text: string, lost: string[]}}
  */
-export function toMarkdown(model) {
-  const lost = new Set();
-  const lines = [];
-
-  const runsToMarkdown = (runs) => (runs ?? []).map((run) => {
-    let text = run.text.replace(/([\\`*_[\]])/g, '\\$1');
-    if (run.italic) text = `*${text}*`;
-    if (run.bold) text = `**${text}**`;
-    if (run.strike) text = `~~${text}~~`;
-    if (run.underline) lost.add('underlining');
-    if (run.color || run.highlight) lost.add('text colour and highlighting');
-    if (run.sup || run.sub) lost.add('superscript and subscript');
-    return text;
-  }).join('');
-
-  for (const block of model.blocks) {
-    if (block.kind === 'heading') {
-      lines.push(`${'#'.repeat(Math.min(block.level ?? 1, 6))} ${runsToMarkdown(block.runs)}`, '');
-      continue;
-    }
-    if (block.kind === 'quote') {
-      lines.push(`> ${runsToMarkdown(block.runs)}`, '');
-      continue;
-    }
-    if (block.kind === 'code') {
-      lines.push('```', runsText(block.runs), '```', '');
-      continue;
-    }
-    if (block.kind === 'list') {
-      block.items.forEach((item, index) => {
-        const marker = block.listType === 'number' ? `${index + 1}.` : '-';
-        lines.push(`${'  '.repeat(item.level)}${marker} ${runsToMarkdown(item.runs)}`);
-      });
-      lines.push('');
-      continue;
-    }
-    if (block.kind === 'image') {
-      // Markdown references an image by path; the bytes live in the
-      // container, so an exported file on its own will not find them.
-      lost.add('images, which are referenced rather than embedded');
-      lines.push(`![](${block.resource ?? ''})`, '');
-      continue;
-    }
-
-    if (block.align && block.align !== 'left') lost.add('paragraph alignment');
-    lines.push(runsToMarkdown(block.runs), '');
-  }
-
-  lost.add('page size, margins and pagination');
-
-  return { text: `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`, lost: [...lost] };
+export function toMarkdown(model, images = new Map()) {
+  const { text, losses } = writeMarkdown(model.toJSON(), images, { shown: shownBy(model) });
+  return { text, lost: losses.lines() };
 }
 
 // HTML
 
 /** A self-contained page, images inlined. */
-export function toHtml(model, images = new Map()) {
-  const body = model.blocks.map((block) => blockHtml(block, model, images)).join('\n');
+export function toHtml(source, images = new Map()) {
+  const notes = [];
+  const model = readable(source, (object, fields, visit) => {
+    switch (object.type) {
+      case 'note': {
+        const label = String(fields.notes.get(object)?.label ?? notes.length + 1);
+        const note = { label, runs: object.runs ?? [] };
+        notes.push(note);
+        visit(note.runs);
+        const n = notes.indexOf(note) + 1;
+        return { text: label, html: `<a href="#note${n}" id="note${n}-ref">${escapeHtml(label)}</a>`, sup: true };
+      }
+      case 'ref': return { text: referenceText(object, fields) };
+      case 'seq': return { text: String(fields.seqs.get(object.id)?.number ?? '') };
+      case 'cite': return { text: `[${object.key}]` };
+      case 'merge': return { text: `«${object.name}»` };
+      case 'math': {
+        const mathml = object.mathml ?? (object.tex ? texToMathml(object.tex, !!object.display) : null);
+        return { text: object.tex ?? '', html: mathml ? mathmlWithTex({ ...object, mathml }) : escapeHtml(object.tex ?? '') };
+      }
+      default: return null;
+    }
+  });
+  const body = [
+    ...model.blocks.map((block) => blockHtml(block, model, images)),
+    ...(notes.length ? [`<section class="notes">\n${notes.map((note, i) => `<p id="note${i + 1}"><a href="#note${i + 1}-ref">${escapeHtml(note.label)}</a> ${runsHtml(note.runs)}</p>`).join('\n')}\n</section>`] : []),
+  ].join('\n');
   const box = model.pageBox();
 
   return `<!DOCTYPE html>
@@ -91,6 +106,9 @@ pre{white-space:pre-wrap;font-family:ui-monospace,monospace;font-size:.9em}
 figure{margin:1em 0;text-align:center}
 figure img{max-width:100%}
 figcaption{font-size:.85em;color:#555;margin-top:.4em}
+table{border-collapse:collapse;width:100%;table-layout:fixed;margin:.5em 0}
+td,th{padding:2px 6px;vertical-align:top;text-align:left}
+.notes{border-top:1px solid #bbb;margin-top:2em;font-size:.9em}
 </style>
 </head>
 <body>
@@ -109,7 +127,7 @@ function blockHtml(block, model, images) {
   if (block.kind === 'image') {
     const source = images.get(block.resource);
     const picture = source
-      ? `<img src="${source}" alt="" style="width:${block.w}px">`
+      ? `<img src="${source}" alt="${escapeHtml(block.alt ?? '')}" style="width:${block.w}px">`
       : '<div style="border:2px dashed #bbb;height:120px"></div>';
     const caption = runsText(block.caption) !== ''
       ? `<figcaption>${runsHtml(block.caption)}</figcaption>` : '';
@@ -128,23 +146,48 @@ function blockHtml(block, model, images) {
     const level = Math.min(block.level ?? 1, 6);
     return `<h${level}${align}>${runsHtml(block.runs)}</h${level}>`;
   }
+  if (block.kind === 'table') return tableHtml(block);
   if (block.kind === 'quote') return `<blockquote${align}>${runsHtml(block.runs)}</blockquote>`;
   if (block.kind === 'code') return `<pre>${escapeHtml(runsText(block.runs))}</pre>`;
 
   return `<p${align}>${runsHtml(block.runs)}</p>`;
 }
 
+/** A table with its columns in proportion, merged cells spanned, lines as the table has them, and the tables inside its cells. */
+function tableHtml(table) {
+  const total = table.widths.reduce((a, b) => a + b, 0) || 1;
+  const line = '1px solid #000';
+  const cols = table.widths.map((w) => `<col style="width:${((w / total) * 100).toFixed(2)}%">`).join('');
+  const rows = table.rows.map((row, r) => `<tr>${row.cells.map((cell) => {
+    if (cell.covered) return '';
+    const tag = row.header ? 'th' : 'td';
+    const style = [
+      table.borders === 'all' || (table.borders === 'rows' && r > 0) ? `border${table.borders === 'rows' ? '-top' : ''}:${line}` : '',
+      cell.bg ? `background:${escapeHtml(cell.bg)}` : '',
+      cell.align ? `text-align:${escapeHtml(cell.align)}` : '',
+      cell.valign ? `vertical-align:${escapeHtml(cell.valign)}` : '',
+    ].filter(Boolean).join(';');
+    const spans = `${cell.colspan > 1 ? ` colspan="${cell.colspan}"` : ''}${cell.rowspan > 1 ? ` rowspan="${cell.rowspan}"` : ''}`;
+    return `<${tag}${spans}${style ? ` style="${style}"` : ''}>${runsHtml(cell.runs)}</${tag}>`;
+  }).join('')}</tr>`).join('');
+  return `<table${table.borders === 'outer' ? ` style="border:${line}"` : ''}><colgroup>${cols}</colgroup>${rows}</table>`;
+}
+
 function runsHtml(runs) {
   return (runs ?? []).map((run) => {
-    let html = escapeHtml(run.text);
+    if (run.object?.type === 'table') return tableHtml(run.object);
+    // A line break inside a paragraph stays one.
+    let html = run.html ?? escapeHtml(run.text).replace(/\n/g, '<br>');
     if (run.bold) html = `<strong>${html}</strong>`;
     if (run.italic) html = `<em>${html}</em>`;
     if (run.underline) html = `<u>${html}</u>`;
     if (run.strike) html = `<s>${html}</s>`;
     if (run.sup) html = `<sup>${html}</sup>`;
     if (run.sub) html = `<sub>${html}</sub>`;
-    if (run.color || run.highlight) {
+    if (/^(https?:|mailto:|#)/i.test(run.link ?? '')) html = `<a href="${escapeHtml(run.link)}">${html}</a>`;
+    if (run.color || run.highlight || run.size) {
       const styles = [
+        run.size ? `font-size:${Number(run.size)}pt` : '',
         run.color ? `color:${escapeHtml(run.color)}` : '',
         run.highlight ? `background:${escapeHtml(run.highlight)}` : '',
       ].filter(Boolean).join(';');
@@ -156,8 +199,8 @@ function runsHtml(runs) {
 
 // Plain text
 
-export function toPlainText(model) {
-  return model.blocks.map((block) => {
+export function toPlainText(source) {
+  return readable(source).blocks.map((block) => {
     if (block.kind === 'list') {
       return block.items
         .map((item, i) => `${'  '.repeat(item.level)}`
@@ -165,6 +208,11 @@ export function toPlainText(model) {
         .join('\n');
     }
     if (block.kind === 'image') return '';
+    // A table a line a row, its cells apart by tabs, a table inside a cell as its text.
+    if (block.kind === 'table') {
+      const cell = (runs) => runs.map((run) => (run.object?.type === 'table' ? nestedTableText(run.object).replace(/\n/g, ' ') : run.text)).join('').replace(/[\t\n]/g, ' ');
+      return block.rows.map((row) => row.cells.filter((c) => !c.covered).map((c) => cell(c.runs)).join('\t')).join('\n');
+    }
     return runsText(block.runs);
   }).filter((line) => line !== '').join('\n\n') + '\n';
 }
@@ -192,11 +240,14 @@ export function toPrintPages(model, imageBytes = new Map()) {
   const pages = [];
   let primitives = [];
   let y = top;
+  // A title page shows the first page's header and footer; its text going on past it goes on a plain page.
+  let title = Boolean(model.blocks[0]?.titlePage);
 
   const newPage = () => {
-    pages.push({ width, height, primitives });
+    pages.push({ width, height, primitives, title });
     primitives = [];
     y = top;
+    title = false;
   };
 
   for (const block of model.blocks) {
@@ -205,7 +256,7 @@ export function toPrintPages(model, imageBytes = new Map()) {
     const leading = size_ * (style.lineHeight ?? 1.5);
     const indent = (style.indent ?? 0) + (block.kind === 'list' ? 12 : 0);
 
-    if (block.breakBefore && primitives.length > 0) newPage();
+    if (block.breakBefore === true && primitives.length > 0) { newPage(); title = Boolean(block.titlePage); }
     y += style.spaceBefore ?? 0;
 
     const paragraphs = block.kind === 'list'
@@ -278,7 +329,7 @@ export function toPrintPages(model, imageBytes = new Map()) {
     y += style.spaceAfter ?? 0;
   }
 
-  pages.push({ width, height, primitives });
+  pages.push({ width, height, primitives, title });
   addRunning(pages, model, left, contentWidth);
   return pages;
 }
@@ -290,7 +341,7 @@ function addRunning(pages, model, left, contentWidth) {
   const size = (model.styles.body?.size ?? 11) * 0.85;
   pages.forEach((page, index) => {
     for (const part of ['header', 'footer']) {
-      const slot = slotFor(running, part, index + 1, pages.length);
+      const slot = slotFor(running, part, index + 1, pages.length, index + 1, page.title);
       if (!slot) continue;
       const x = slot.align === 'center' ? left + contentWidth / 2
         : slot.align === 'right' ? left + contentWidth : left;

@@ -1,6 +1,6 @@
 //! Packages as blocks of bytes, and their atomic writing.
 
-use grt_app::package::{read_block, read_document, read_pdf, unpack, write_atomically, write_block, write_document, write_pdf, Outgoing, MAGIC, PASSWORD_NEEDED, PASSWORD_WRONG};
+use grt_app::package::{block_zip, zip_block, read_block, read_block_packed, read_document, read_pdf, unpack, write_atomically, write_block, write_document, write_pdf, Outgoing, MAGIC, PACK_FROM, PASSWORD_NEEDED, PASSWORD_WRONG};
 use grt_container::encryption::Protection;
 use grt_container::Entry;
 
@@ -64,6 +64,17 @@ fn written_and_read_back_in_the_same_order() {
     assert_eq!(names, ["mimetype", "content.xml", "Pictures/é.png"]);
     assert_eq!(back[2].data, b"\x89PNG");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_package_kept_inside_another_goes_to_a_zip_and_back_in_memory() {
+    let entries: [(&str, bool, &[u8]); 2] = [("mimetype", true, b"application/vnd.oasis.opendocument.spreadsheet"), ("content.xml", false, b"<x/>")];
+    let zip = block_zip(&block(&entries)).unwrap();
+    assert_eq!(&zip[..2], b"PK");
+    let back = unpack(&zip_block(&zip, None).unwrap()).unwrap();
+    assert_eq!(back.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["mimetype", "content.xml"]);
+    assert_eq!(back[1].data, b"<x/>");
+    assert!(zip_block(b"not a zip at all", None).is_err());
 }
 
 #[test]
@@ -140,5 +151,43 @@ fn a_pdf_written_with_a_password_reads_back_only_with_it() {
     assert_eq!(read_pdf(&path, None).unwrap_err(), format!("{PASSWORD_NEEDED}pdf"));
     assert_eq!(read_pdf(&path, Some("PW")).unwrap_err(), PASSWORD_WRONG);
     assert!(String::from_utf8_lossy(&read_pdf(&path, Some("pw")).unwrap()).contains("<736563726574206E6F7465>"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The header of a block and its entries' bytes, as the page reads them.
+fn parts_of(block: &[u8]) -> Vec<(serde_json::Value, Vec<u8>)> {
+    let header_len = u32::from_le_bytes(block[8..12].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&block[12..12 + header_len]).unwrap();
+    let mut at = 12 + header_len;
+    header["entries"].as_array().unwrap().iter().map(|entry| {
+        let size = entry["size"].as_u64().unwrap() as usize;
+        at += size;
+        (entry.clone(), block[at - size..at].to_vec())
+    }).collect()
+}
+
+#[test]
+fn a_large_part_crosses_still_deflated_only_when_asked() {
+    let dir = scratch("packed");
+    let path = dir.join("big.xlsx");
+    let sheet = b"<row r=\"1\"><c r=\"A1\"><v>1</v></c></row>".repeat(PACK_FROM / 30);
+    let entries: [(&str, bool, &[u8]); 2] = [("[Content_Types].xml", false, b"<Types/>"), ("xl/worksheets/sheet1.xml", false, &sheet)];
+    write_block(&path, &block(&entries), None).unwrap();
+
+    let plain = read_block(&path, None).unwrap();
+    assert_eq!(plain, read_block_packed(&path, None, false).unwrap());
+    assert!(parts_of(&plain).iter().all(|(entry, _)| entry.get("inflated").is_none()));
+
+    let packed = read_block_packed(&path, None, true).unwrap();
+    assert!(packed.len() * 10 < plain.len());
+    let parts = parts_of(&packed);
+    assert_eq!(parts[0].0.get("inflated"), None);
+    assert_eq!(parts[0].1, b"<Types/>");
+    assert_eq!(parts[1].0["inflated"].as_u64(), Some(sheet.len() as u64));
+    // The very deflated data the archive holds, which the container's reader checked and inflated to the sheet.
+    let file = std::fs::read(&path).unwrap();
+    let read = grt_container::read_archive_packed(&file).unwrap();
+    assert_eq!(read[1].entry.data, sheet);
+    assert_eq!(parts[1].1, file[read[1].deflated.clone().unwrap()]);
     std::fs::remove_dir_all(dir).unwrap();
 }

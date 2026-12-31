@@ -24,15 +24,19 @@ export function parseRange(text, count) {
   return out;
 }
 
+/** With every font table the viewer has, or letters of fonts that are not in the file, as Japanese ones, are missing. */
+export const open = (bytes) => pdfjs.getDocument({
+  data: bytes.slice(0), disableAutoFetch: true, disableStream: true, isEvalSupported: false, isOffscreenCanvasSupported: false,
+  wasmUrl: folderUrl('../vendor/wasm/'), enableXfa: false,
+  cMapUrl: folderUrl('../vendor/cmaps/'), cMapPacked: true, standardFontDataUrl: folderUrl('../vendor/standard_fonts/'),
+});
+
 /**
  * Draws pages once and keeps them while the preview is open.
  * @param {Uint8Array} bytes the document as it would be saved
  */
 export async function pageRenderer(bytes) {
-  const doc = await pdfjs.getDocument({
-    data: bytes.slice(0), disableAutoFetch: true, disableStream: true, isEvalSupported: false,
-    wasmUrl: folderUrl('../vendor/wasm/'), enableXfa: false,
-  }).promise;
+  const doc = await open(bytes).promise;
   const drawn = new Map();
   return {
     count: doc.numPages,
@@ -54,6 +58,9 @@ export async function pageRenderer(bytes) {
       context.fillRect(0, 0, canvas.width, canvas.height);
       await page.render({ canvasContext: context, viewport }).promise;
       const blob = await new Promise((resolve) => { canvas.toBlob(resolve, 'image/png'); });
+      canvas.width = 0;
+      canvas.height = 0;
+      page.cleanup();
       const url = URL.createObjectURL(blob);
       drawn.set(index, url);
       return url;
@@ -64,6 +71,47 @@ export async function pageRenderer(bytes) {
       doc.loadingTask.destroy();
     },
   };
+}
+
+/** pdf.js's view, [x1, y1, x2, y2], as a box. */
+export function boxOf(view) {
+  return { x: view[0], y: view[1], width: view[2] - view[0], height: view[3] - view[1] };
+}
+
+/**
+ * Every page drawn as a JPEG picture, for a copy made only of pictures.
+ * @param {Uint8Array} bytes the document as it would be saved
+ * @param {number} [dpi]
+ * @returns {Promise<{bytes: Uint8Array, width: number, height: number, box: Object, rotation: number}[]>} sizes in points, and the box and turn drawn
+ */
+export async function pagePictures(bytes, dpi = 150, onPage = () => {}) {
+  const doc = await open(bytes).promise;
+  try {
+    const out = [];
+    for (let n = 1; n <= doc.numPages; n += 1) {
+      onPage(n, doc.numPages);
+      const page = await doc.getPage(n);
+      const base = page.getViewport({ scale: 1 });
+      // A very large page is drawn smaller, within what the webview can hold.
+      const viewport = page.getViewport({ scale: Math.min(dpi / 72, 6000 / Math.max(base.width, base.height)) });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      const context = canvas.getContext('2d', { alpha: false });
+      context.fillStyle = '#ffffff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: context, viewport }).promise;
+      const blob = await new Promise((resolve) => { canvas.toBlob(resolve, 'image/jpeg', 0.85); });
+      canvas.width = 0;
+      canvas.height = 0;
+      page.cleanup();
+      if (!blob) throw new Error(`Page ${n} could not be drawn`);
+      out.push({ bytes: new Uint8Array(await blob.arrayBuffer()), width: base.width, height: base.height, box: boxOf(page.view), rotation: page.rotate });
+    }
+    return out;
+  } finally {
+    doc.loadingTask.destroy();
+  }
 }
 
 /** The paper: the first printed page's own size, or one named, turned as asked. */

@@ -77,6 +77,14 @@ export function treeLayout(model, options = {}) {
     }
   }
 
+  // Each row starts under the tallest node of the one before.
+  const rows = new Map();
+  for (const [id, p] of positions) { const row = Math.round(p.y / GAP_Y); rows.set(row, Math.max(rows.get(row) ?? 0, byId.get(id).h ?? 0)); }
+  const tops = new Map();
+  let next = 0;
+  for (const row of [...rows.keys()].sort((a, b) => a - b)) { tops.set(row, next); next += Math.max(GAP_Y, rows.get(row) + 30); }
+  for (const p of positions.values()) p.y = tops.get(Math.round(p.y / GAP_Y));
+
   if (options.horizontal) {
     for (const [id, point] of positions) {
       positions.set(id, { x: point.y, y: point.x });

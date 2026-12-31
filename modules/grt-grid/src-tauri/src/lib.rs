@@ -1,9 +1,7 @@
 //! Rust backend for GRT Grid.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use percent_encoding::percent_decode_str;
 use tauri::ipc::{InvokeBody, Request, Response};
@@ -18,13 +16,14 @@ fn is_ephemeral() -> bool {
 // Files.
 
 #[tauri::command(async)]
-fn read_file(path: String) -> Result<Response, String> {
-    let bytes = fs::read(&path).map_err(|e| format!("Cannot read {path}: {e}"))?;
+fn read_file(webview: tauri::Webview, path: String) -> Result<Response, String> {
+    let bytes = grt_app::disk::read_whole(&path)?;
+    grt_app::disk::opened(webview.label(), Path::new(&path));
     Ok(Response::new(bytes))
 }
 
 #[tauri::command(async)]
-fn write_file_atomic(request: Request<'_>) -> Result<(), String> {
+fn write_file_atomic(webview: tauri::Webview, request: Request<'_>) -> Result<(), String> {
     let encoded = request
         .headers()
         .get("x-grt-path")
@@ -46,7 +45,10 @@ fn write_file_atomic(request: Request<'_>) -> Result<(), String> {
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
     }
-    atomic_write(target, bytes)
+    grt_app::disk::before_write(webview.label(), target, grt_app::disk::overwrite_asked(&request))?;
+    atomic_write(target, bytes)?;
+    grt_app::disk::written(webview.label(), target);
+    Ok(())
 }
 
 #[tauri::command]
@@ -57,8 +59,9 @@ fn file_exists(path: String) -> bool {
 // Documents.
 
 #[tauri::command(async)]
-fn read_grt(path: String, password: Option<String>) -> Result<serde_json::Value, String> {
+fn read_grt(webview: tauri::Webview, path: String, password: Option<String>) -> Result<serde_json::Value, String> {
     let entries = grt_app::package::read_document(Path::new(&path), password.as_deref())?;
+    grt_app::disk::opened(webview.label(), Path::new(&path));
 
     let mut parts = serde_json::Map::new();
     let mut resources = Vec::new();
@@ -87,7 +90,7 @@ fn read_resource(path: String, name: String, password: Option<String>) -> Result
 }
 
 #[tauri::command(async)]
-fn write_grt(path: String, parts: serde_json::Value, password: Option<String>) -> Result<(), String> {
+fn write_grt(path: String, parts: serde_json::Value, password: Option<String>, overwrite: Option<bool>, webview: tauri::Webview) -> Result<(), String> {
     let map = parts
         .as_object()
         .ok_or_else(|| "Document parts must be an object".to_string())?;
@@ -113,17 +116,20 @@ fn write_grt(path: String, parts: serde_json::Value, password: Option<String>) -
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
     }
-    atomic_write(target, &bytes)
+    grt_app::disk::before_write(webview.label(), target, overwrite.unwrap_or(false))?;
+    atomic_write(target, &bytes)?;
+    grt_app::disk::written(webview.label(), target);
+    Ok(())
 }
 
 // Settings and startup.
 
 #[tauri::command]
-fn runtime_info() -> serde_json::Value {
+fn runtime_info(webview: tauri::Webview) -> serde_json::Value {
     serde_json::json!({
         "ephemeral": is_ephemeral(),
         "version": env!("CARGO_PKG_VERSION"),
-        "initialFile": initial_file(),
+        "initialFile": grt_app::commands::start_file(&webview, initial_file),
     })
 }
 
@@ -146,11 +152,7 @@ fn read_settings(app: AppHandle) -> serde_json::Value {
     if is_ephemeral() {
         return serde_json::json!({});
     }
-    settings_path(&app)
-        .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+    settings_path(&app).map(|path| grt_app::settings::read(&path)).unwrap_or_else(|_| serde_json::json!({}))
 }
 
 #[tauri::command]
@@ -158,14 +160,7 @@ fn write_settings(app: AppHandle, settings: serde_json::Value) -> Result<bool, S
     if is_ephemeral() {
         return Ok(false);
     }
-    let path = settings_path(&app)?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    }
-    let text = serde_json::to_string_pretty(&settings)
-        .map_err(|e| format!("Cannot serialise settings: {e}"))?;
-    atomic_write(&path, text.as_bytes())?;
-    Ok(true)
+    grt_app::settings::write(&settings_path(&app)?, settings)
 }
 
 /// Deletes the settings file, returning the program to its first-run state.
@@ -181,54 +176,9 @@ fn forget_settings(app: AppHandle) -> Result<(), String> {
 
 // Atomic writing.
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn temp_path_beside(target: &Path) -> PathBuf {
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = format!(".grt-write-{}-{}", std::process::id(), n);
-    match target.parent() {
-        Some(dir) => dir.join(name),
-        None => PathBuf::from(name),
-    }
-}
-
+/// Replaces a file whole or not at all, through the one writer every GRT program shares.
 fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let temp = temp_path_beside(target);
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("Cannot write {}: {e}", target.display()));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(target) {
-            let mode = meta.permissions().mode();
-            let _ = fs::set_permissions(&temp, fs::Permissions::from_mode(mode));
-        }
-    }
-
-    if let Err(e) = fs::rename(&temp, target) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("Cannot replace {}: {e}", target.display()));
-    }
-
-    #[cfg(unix)]
-    if let Some(dir) = target.parent() {
-        if let Ok(handle) = fs::File::open(dir) {
-            let _ = handle.sync_all();
-        }
-    }
-
-    Ok(())
+    grt_app::package::write_atomically(target, bytes).map_err(|e| format!("Cannot write {}: {e}", target.display()))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -242,12 +192,21 @@ pub fn run() {
         .manage(grt_app::everywhere::Everywhere::default())
         .manage(grt_app::spelling::Spelling::default())
         .invoke_handler(tauri::generate_handler![
+            grt_app::commands::close_stay,
+            grt_app::commands::tab_open,
+            grt_app::commands::tab_show,
+            grt_app::commands::tab_step,
+            grt_app::commands::tab_close,
+            grt_app::commands::tab_title,
+            grt_app::commands::tab_list,
             grt_app::spelling::spell_check,
             grt_app::spelling::spell_suggest,
             grt_app::spelling::spell_languages,
             grt_app::spelling::spell_added,
             grt_app::spelling::spell_add,
             grt_app::spelling::spell_remove,
+            grt_app::wordtools::thesaurus_lookup,
+            grt_app::wordtools::hanja_words,
             grt_app::everywhere::everywhere_folder,
             grt_app::everywhere::everywhere_search,
             grt_app::everywhere::everywhere_search_locked,
@@ -266,6 +225,9 @@ pub fn run() {
             grt_app::commands::list_templates,
             grt_app::commands::templates_folder,
             grt_app::commands::write_package,
+            grt_app::commands::unzip_block,
+            grt_app::commands::zip_block,
+            grt_app::clipboard::clipboard_write,
             read_file,
             write_file_atomic,
             file_exists,

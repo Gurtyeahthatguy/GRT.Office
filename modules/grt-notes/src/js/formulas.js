@@ -8,7 +8,7 @@ import { formulaDialog } from './core/formula-dialog.js';
 export async function insertFormula(editor) {
   editor.readSelection();
   const at = editor.selection;
-  const object = await formulaDialog();
+  const object = await formulaDialog({}, { formatting: false });
   if (!object || !at) return;
   editor.selection = at;
   editor.edit(() => insertObject(editor.model, editor.selection, object));
@@ -20,7 +20,7 @@ export async function editFormula(editor, holder) {
   const at = char ? fromDom(editor.surface, { rangeCount: 1, anchorNode: char, anchorOffset: 0, focusNode: char, focusOffset: 0 })?.anchor : null;
   const object = at ? objectAt(editor.model, at) : null;
   if (object?.type !== 'math') return;
-  const next = await formulaDialog(object);
+  const next = await formulaDialog(object, { formatting: false });
   if (!next) return;
   editor.edit(() => {
     object.tex = next.tex;

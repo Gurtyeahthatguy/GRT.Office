@@ -47,7 +47,7 @@ describe('an HSQLDB script', () => {
     expect(regions.rows).toEqual([[0, 'Nord'], [1, 'Sud']]);
     expect(items.rows[0]).toEqual([1, "Città 'vecchia'", 1.5, 1, '1990-04-05', 0, new Uint8Array([1, 0, 255, 7])]);
     expect(items.rows[1]).toEqual([2, null, -3.25, 0, null, 1, null]);
-    expect(items.foreignKeys).toEqual([{ name: 'fk', columns: ['region'], table: 'regions', toColumns: ['id'], onDelete: 'CASCADE' }]);
+    expect(items.foreignKeys).toEqual([{ name: 'fk', columns: ['region'], table: 'regions', toColumns: ['id'], onDelete: 'CASCADE', onUpdate: null }]);
     expect(items.indexes).toEqual([{ name: 'by_name', columns: ['name'], unique: true }]);
     expect(database.queries).toEqual([{ name: 'cheap', sql: 'SELECT * FROM "items" WHERE "price" < 2' }]);
   });
@@ -279,6 +279,22 @@ describe.skipIf(!uno)('LibreOffice Base as the oracle', () => {
       // LibreOffice runs the report: a group for each region, the labels, then the rows.
       expect(seen.reportOutputs['By region']).toMatch(/^1\t\nname\tprice\nAnn O'Neil\t12[.,]5\n2\t\nname\tprice\nBruno\t-3[.,]25\n/);
       expect(seen.formControls.Items).toEqual({ command: 'items', fields: ['id', 'name', 'price', 'ok', 'born', 'at', 'stamp', 'big', 'memo', 'region'] });
+    } finally {
+      cleanup(dir);
+    }
+  }, 240000);
+
+  it('opens the views and the data source settings GRT writes', () => {
+    const dir = scratch();
+    try {
+      const database = readFile(makeOdb(dir, 'firebird', SPEC('firebird')));
+      const views = [{ name: 'Città view', sql: 'SELECT "regions"."name" AS "where" FROM "regions" WHERE "regions"."name" <> \'Città\'' }];
+      const dataSource = { attributes: { 'append-table-alias-name': 'true' }, filter: ['%'], settings: [{ name: 'GenerateASBeforeCorrelationName', type: 'boolean', list: false, values: ['true'] }] };
+      const out = join(dir, 'views.odb');
+      writeBlock(encodeBlock(writeOdb({ tables: inKeyOrder(database.tables), queries: [], views }, { dataSource })), out);
+      const seen = dumpOdb(out);
+      expect(seen.tables['Città view'].rows).toEqual([['Nord']]);
+      expect(readFile(out).dataSource.settings).toEqual(dataSource.settings);
     } finally {
       cleanup(dir);
     }

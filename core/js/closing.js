@@ -1,6 +1,6 @@
 /** Closing a window whose work saves itself: the last save is finished first. */
 
-import { CLOSE_REQUESTED } from './keeper.js';
+import { CLOSE_REQUESTED, onlyMine } from './keeper.js';
 import { showChoice, isDialogOpen, escapeHtml } from './panel.js';
 
 const message = (err) => err?.message ?? String(err);
@@ -25,7 +25,7 @@ export class SaveBeforeClose {
   }
 
   async start() {
-    await this.bridge.event.listen(CLOSE_REQUESTED, () => this.closeRequested());
+    await onlyMine(this.bridge, CLOSE_REQUESTED, () => this.closeRequested());
     this.update();
   }
 
@@ -42,6 +42,7 @@ export class SaveBeforeClose {
     if (this.asking) return;
     if (isDialogOpen()) {
       this.toast('Close the open panel first');
+      this.invoke('close_stay').catch(() => {});
       return;
     }
     this.asking = true;
@@ -65,6 +66,7 @@ export class SaveBeforeClose {
         ],
       );
       if (choice === 'close') await this.invoke('close_window');
+      else this.invoke('close_stay').catch(() => {});
     } catch (err) {
       this.toast(`Could not close: ${message(err)}`, true);
     } finally {

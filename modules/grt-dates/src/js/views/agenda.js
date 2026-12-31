@@ -1,7 +1,7 @@
 /** A running list of what is coming. */
 
 import { addDays, today } from '../time.js';
-import { occurrencesBetween } from '../model.js';
+import { daysBetween } from '../model.js';
 
 /**
  * @param {Object} model
@@ -11,7 +11,7 @@ import { occurrencesBetween } from '../model.js';
  */
 export function agendaLayout(model, from, span = 30) {
   const to = addDays(from, span - 1);
-  const rows = occurrencesBetween(model, from, to);
+  const rows = daysBetween(model, from, to);
   const now = today();
 
   const byDate = new Map();

@@ -103,4 +103,17 @@ describe('DER that a signed file could hold', () => {
     long.set([0x13, 0x83, length >> 16, (length >> 8) & 0xff, length & 0xff]);
     expect(text(parseDer(long))).toHaveLength(length);
   });
+
+  it('reads values of unknown length as NSS writes them, and refuses them unended, primitive or too deep', async () => {
+    const { parseDer, octets } = await import('../src/js/core/signatures/asn1.js');
+    const split = parseDer(Uint8Array.from([0x24, 0x80, 0x04, 0x01, 0x61, 0x04, 0x02, 0x62, 0x63, 0x00, 0x00, 0xff]));
+    expect(new TextDecoder().decode(octets(split))).toBe('abc');
+    expect(split.end).toBe(11);
+    expect(() => parseDer(Uint8Array.from([0x30, 0x80, 0x02, 0x01, 0x01]))).toThrow(/damaged/);
+    expect(() => parseDer(Uint8Array.from([0x30, 0x80, 0x02, 0x01, 0x01, 0x00]))).toThrow(/damaged/);
+    expect(() => parseDer(Uint8Array.from([0x04, 0x80, 0x00, 0x00]))).toThrow(/length GRT does not read/);
+    const deep = new Uint8Array(4000);
+    for (let i = 0; i < 2000; i += 1) deep.set([0x30, 0x80], i * 2);
+    expect(() => parseDer(deep)).toThrow(/nested too deeply/);
+  });
 });

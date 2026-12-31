@@ -201,6 +201,11 @@ describe('pattern search', () => {
     expect(hits[0].snippet).toContain('<<imperative>>');
   });
 
+  it('marks nothing in the text when only the title matches', () => {
+    const { hits } = searchByPattern([{ path: 'a', title: 'Needle', body: 'Some other text' }], 'needle');
+    expect(hits.map((h) => h.snippet)).toEqual(['Some other text']);
+  });
+
   it('says a bad pattern is bad instead of throwing mid-keystroke', () => {
     const { hits, error } = searchByPattern(rows, '([');
     expect(hits).toEqual([]);

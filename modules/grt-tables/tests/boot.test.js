@@ -76,6 +76,13 @@ function fakeBackend({ readOnly = false } = {}) {
         rows.set(rowid, { ...payload.values });
         return rowid;
       }
+      case 'import_rows':
+        hasTable = true;
+        for (const row of payload.rows) {
+          rows.set(nextRowid, Object.fromEntries(payload.columns.map((c, i) => [c.toLowerCase(), row[i]])));
+          nextRowid += 1;
+        }
+        return payload.rows.length;
       case 'update_row':
         if (locked) throw new Error('read only');
         Object.assign(rows.get(payload.rowid) ?? {}, payload.values);
@@ -376,10 +383,9 @@ describe('spreadsheets and printing', () => {
     expect(document.getElementById('panel-title').textContent).toContain('People');
     expect(document.querySelector('[data-field="type_1"]').value).toBe('DATE');
     document.getElementById('panel-confirm').click();
-    await until(() => backend.calls.filter((c) => c.command === 'insert_row').length === 2);
-    expect(backend.calls.find((c) => c.command === 'run_schema').payload.sql).toContain('CREATE TABLE "People"');
-    expect(backend.calls.filter((c) => c.command === 'insert_row').map((c) => c.payload.values))
-      .toEqual([{ Name: 'Ada', Born: '2026-10-17' }, { Name: 'Grace', Born: '2026-10-18' }]);
+    await until(() => backend.calls.some((c) => c.command === 'import_rows'));
+    expect(backend.calls.find((c) => c.command === 'import_rows').payload.create).toContain('CREATE TABLE "People"');
+    expect(backend.calls.find((c) => c.command === 'import_rows').payload.rows).toEqual([['Ada', '2026-10-17'], ['Grace', '2026-10-18']]);
     await until(() => !dialogOpen() || document.getElementById('panel-title').textContent === 'Imported');
     if (dialogOpen()) document.getElementById('panel-confirm').click();
     await until(() => !dialogOpen());

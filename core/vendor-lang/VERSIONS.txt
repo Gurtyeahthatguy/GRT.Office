@@ -1,1 +1,3 @@
-opencc-js 1.4.2, dist/esm/full.js, from registry.npmjs.org (sha512 integrity checked), MIT; its dictionary data Apache-2.0.
+Copied by scripts/sync-core.mjs into the modules with Chinese Conversion: Paper and Grid.
+
+opencc-js  1.4.2  (MIT AND Apache-2.0), dist/esm/full.js, from registry.npmjs.org, sha512 checked; its dictionary data is Apache-2.0

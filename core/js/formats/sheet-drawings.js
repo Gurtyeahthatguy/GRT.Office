@@ -7,6 +7,7 @@ import { readOdfDrawing, writeOdfDrawing, graphicProperties, lookFromProperties,
 import { readDrawingMl, writePptxDrawing } from './draw-ooxml.js';
 import { colorOf, groupTransform } from './drawingml.js';
 import { pointOf, anchorOf } from './chart-place.js';
+import { readOdfForms, writeOdfForms } from './odf-forms.js';
 import { toBase64, fromBase64, MEDIA_TYPES, extensionOf, DRAWABLE } from './odf.js';
 
 const PX_PER_MM = 96 / 25.4;
@@ -77,10 +78,22 @@ export function readOdsDrawings(table, sheetIndex, ctx) {
     const lines = kids(n, NS.text, 'p').map((p) => p.textContent);
     return lines.join('').trim() ? { text: lines.join('\n').slice(0, 20000) } : {};
   };
-  const reading = { box: (n) => odfBox(n, px), toPx: px, id: ctx.id, losses: ctx.losses, picture: ctx.picture, look, text };
+  const reading = { box: (n) => odfBox(n, px), toPx: px, id: ctx.id, losses: ctx.losses, picture: ctx.picture, media: ctx.media, look, text };
   const out = [];
+  // Form controls: their forms are read first, so each draw:control finds the control it places.
+  const forms = readOdfForms(table, ctx.sheetName ?? attr(table, NS.table, 'name') ?? '', { losses: ctx.losses, picture: ctx.picture });
+  if (forms.forms.length && forms.controls.size) ctx.forms?.(sheetIndex, forms.forms);
   const take = (node, anchor) => {
-    if (!isDrawing(node) || out.length >= SHEET_DRAWING_LIMIT) return;
+    if (out.length >= SHEET_DRAWING_LIMIT) return;
+    if (node?.namespaceURI === NS.draw && node.localName === 'control') {
+      const control = forms.controls.get(attr(node, NS.draw, 'control') ?? '');
+      if (!control) { ctx.losses?.add?.('Form controls whose control is missing, left out'); return; }
+      const box = odfBox(node, px);
+      const z = Number(attr(node, NS.draw, 'z-index'));
+      out.push({ id: ctx.id(), kind: 'control', ...box, control, ...(Number.isFinite(z) ? { z } : {}), sheet: sheetIndex, anchor: { ...anchor, ...(attr(node, NS.table, 'end-cell-address') ? { resize: true } : {}) } });
+      return;
+    }
+    if (!isDrawing(node)) return;
     const o = readOdfDrawing(node, reading);
     if (!o) { ctx.losses?.add?.('Drawings that could not be read, left out'); return; }
     if (attr(node, NS.table, 'table-background') === 'true') o.background = true;
@@ -121,6 +134,7 @@ export function readOdsDrawings(table, sheetIndex, ctx) {
 export function writeOdsDrawings(sheet, drawings, ctx) {
   const page = [];
   const cells = new Map();
+  const controls = [];
   for (const o of [...drawings].sort((a, b) => (a.z ?? 0) - (b.z ?? 0))) {
     const placement = (x) => {
       const w = Math.max(0, x.w);
@@ -133,11 +147,14 @@ export function writeOdsDrawings(sheet, drawings, ctx) {
       const ty = cy - (Math.sin(angle) * (w / 2) + Math.cos(angle) * (h / 2));
       return { 'svg:width': mm(w), 'svg:height': mm(h), 'draw:transform': `rotate (${Number((-angle).toFixed(12))}) translate (${mm(tx)} ${mm(ty)})` };
     };
-    const element = writeOdfDrawing({ ...o, textLook: o.text ? { anchor: o.textLook?.valign ?? 'middle' } : undefined }, {
+    const controlId = o.kind === 'control' ? `control${controls.length + 1 + (ctx.controlBase?.() ?? 0)}` : null;
+    if (controlId) controls.push({ id: controlId, control: o.control });
+    const element = controlId ? tag('draw:control', { ...placement(o), 'draw:control': controlId }) : writeOdfDrawing({ ...o, textLook: o.text ? { anchor: o.textLook?.valign ?? 'middle' } : undefined }, {
       style: (x) => ctx.style(graphicProperties(x, { len: mm, named: ctx.named }, TEXT_DRAWING_DEFAULTS)),
       placement,
       len: mm,
       picture: ctx.picture,
+      media: ctx.media,
       text: (x) => (x.text ? String(x.text).split('\n').map((line) => tag('text:p', {}, line)) : null),
       odfId: ctx.odfId,
     });
@@ -158,7 +175,8 @@ export function writeOdsDrawings(sheet, drawings, ctx) {
       cells.get(key).push(element);
     } else page.push(element);
   }
-  return { page, cells };
+  ctx.controlsWritten?.(controls.length);
+  return { page, cells, forms: writeOdfForms(sheet.forms ?? [], controls, ctx.sheetName ?? sheet.name ?? 'Sheet1', { picture: ctx.picture, design: ctx.design, autoFocus: ctx.autoFocus }) };
 }
 
 const quoted = (name) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `'${String(name).replace(/'/g, "''")}'`);

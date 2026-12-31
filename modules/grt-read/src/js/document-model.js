@@ -16,8 +16,8 @@ export class DocumentModel {
       sourceId: 0,
       originalIndex: i,
       rotation: 0,      // degrees: 0, 90, 180, 270.
-      crop: null,       // {left, bottom, right, top} as fractions of the page.
-      marks: [],        // highlights and redactions, in fractions of the page.
+      crop: null,       // {left, bottom, right, top} as fractions of the page as seen.
+      marks: [],        // highlights and redactions, in fractions of the page as seen.
       deleted: false,
     }));
     this.dirty = false;
@@ -108,7 +108,16 @@ export class DocumentModel {
     const page = this.visiblePages[viewIndex];
     if (!page) throw new RangeError(`Page ${viewIndex} does not exist`);
     // Normalise into [0, 360) while handling negatives correctly.
-    page.rotation = (((page.rotation + degrees) % 360) + 360) % 360;
+    const turn = ((degrees % 360) + 360) % 360;
+    page.rotation = (page.rotation + turn) % 360;
+    // Marks and crops are places on the page as seen, so they turn with it.
+    for (let done = 0; done < turn; done += 90) {
+      for (const mark of page.marks) {
+        const { x, y, width, height } = mark.rect;
+        mark.rect = { x: Math.max(0, 1 - y - height), y: x, width: height, height: width };
+      }
+      if (page.crop) page.crop = { top: page.crop.left, right: page.crop.top, bottom: page.crop.right, left: page.crop.bottom };
+    }
     this.dirty = true;
   }
 
@@ -132,7 +141,14 @@ export class DocumentModel {
     if (Array.isArray(extra.words)) {
       const unit = (v) => Number.isFinite(v) && v >= 0 && v <= 1;
       carried.words = extra.words.slice(0, 20000).filter((w) => typeof w?.text === 'string' && [w.x, w.y, w.w, w.h].every(unit))
-        .map((w) => ({ text: w.text.slice(0, 200), x: w.x, y: w.y, w: w.w, h: w.h }));
+        .map((w) => {
+          const word = { text: w.text.slice(0, 200), x: w.x, y: w.y, w: w.w, h: w.h };
+          // The line a word belongs to, that line's baseline and height, when the recognition gave them.
+          if (Number.isInteger(w.l) && w.l > 0) word.l = w.l;
+          if (Array.isArray(w.b) && w.b.length === 4 && w.b.every((v) => Number.isFinite(v) && v >= -1 && v <= 2)) word.b = [...w.b];
+          if (unit(w.lh)) word.lh = w.lh;
+          return word;
+        });
     }
     page.marks.push({
       type,
@@ -253,6 +269,8 @@ export class DocumentModel {
         marks: p.marks.map((m) => ({ ...m, rect: { ...m.rect } })),
       })),
       sourceCount: this.sources.length,
+      // The PDFs themselves are shared, not copied: an append undone must find its own again when redone.
+      sources: [...this.sources],
       forms: structuredClone(this.forms ?? {}),
       dirty: this.dirty,
     };
@@ -263,9 +281,9 @@ export class DocumentModel {
       ...p,
       marks: (p.marks ?? []).map((m) => ({ ...m, rect: { ...m.rect } })),
     }));
-    // Sources added after the snapshot are dropped; sources are only ever
-    // appended, so truncating is enough to undo an append.
-    this.sources.length = snapshot.sourceCount ?? this.sources.length;
+    // Sources added after the snapshot are dropped, and those it had come back.
+    if (snapshot.sources) this.sources = [...snapshot.sources];
+    else this.sources.length = Math.min(this.sources.length, snapshot.sourceCount ?? this.sources.length);
     this.forms = structuredClone(snapshot.forms ?? {});
     this.dirty = snapshot.dirty;
   }

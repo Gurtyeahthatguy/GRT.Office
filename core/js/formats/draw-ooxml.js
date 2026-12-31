@@ -3,7 +3,7 @@
 import { kid, kids, tag } from '../xml.js';
 import { PRESETS } from '../draw/presets.js';
 import { presetDefinition, shapeGeometry, ooxmlPreset, ownForOoxml } from '../draw/geometry.js';
-import { cleanLine, cleanFill, cleanSubpaths, gluePoints } from '../draw/objects.js';
+import { cleanLine, cleanFill, cleanSubpaths, gluePoints, ungroup, unionBox } from '../draw/objects.js';
 import { sceneAsGroup } from '../draw/three.js';
 import { readXfrm, isTransparent, customGeometry } from './drawingml.js';
 import { subpathsFromSvg } from './draw-odf.js';
@@ -330,7 +330,10 @@ export function writePptxDrawing(o, ctx) {
   ctx.ids.set(o.id, id);
   const cNvPr = (fallback) => tag('p:cNvPr', { id: String(id), name: o.name ?? `${fallback} ${id}`, descr: o.description ?? null, title: o.title ?? null });
   if (o.kind === 'group') {
-    const kids = (o.children ?? []).map((c) => writePptxDrawing(c, ctx)).filter(Boolean);
+    // A turned or mirrored group is written as its members where they stand, which every reader shows alike.
+    const members = ungroup(o);
+    if (o.rotation || o.flipH || o.flipV) o = { ...o, ...unionBox(members) };
+    const kids = members.map((c) => ctx.member?.(c) ?? writePptxDrawing(c, ctx)).filter(Boolean);
     return tag('p:grpSp', {}, tag('p:nvGrpSpPr', {}, cNvPr('Group'), tag('p:cNvGrpSpPr'), tag('p:nvPr')),
       tag('p:grpSpPr', {}, tag('a:xfrm', {}, tag('a:off', { x: String(Math.round(ctx.emu(o.x))), y: String(Math.round(ctx.emu(o.y))) }), tag('a:ext', { cx: String(Math.round(ctx.emu(o.w))), cy: String(Math.round(ctx.emu(o.h))) }),
         tag('a:chOff', { x: String(Math.round(ctx.emu(o.x))), y: String(Math.round(ctx.emu(o.y))) }), tag('a:chExt', { cx: String(Math.round(ctx.emu(o.w))), cy: String(Math.round(ctx.emu(o.h))) }))), kids);

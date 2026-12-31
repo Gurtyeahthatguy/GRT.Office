@@ -45,10 +45,16 @@ export class Interaction extends DrawLayer {
       grid: () => ({ step: SNAP, snap: this.snapEnabled }),
       helplines: () => this.helplines !== false,
       snapLines: () => this.model?.slide(this.slideId)?.guides ?? [],
+      snapLinesShown: () => this.snapLinesShown !== false,
+      snapTo: () => this.snapTargets ?? null,
+      // Within eight pixels of the screen, whatever the zoom.
+      snapReach: () => 8 / (renderer.scale || 1),
       // Shift on a cell of the one table chosen stretches the choice of cells instead.
       keepsOnShift: (event) => event.shiftKey && event.target?.closest?.('td[data-row]') && this.selection.size === 1,
       create: (tool, box) => (tool.kind === 'text' ? { kind: 'text', ...box, content: [{ text: '' }] } : null),
       doubleClick: (hit, point) => this.doubleClickAt(hit, point),
+      // Out of design mode a press on a form control is the control's own.
+      claims: (event) => !event.target?.closest?.('.control-holder.in-use'),
     });
   }
 

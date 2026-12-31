@@ -15,7 +15,7 @@ export const passwordWrong = (err) => textOf(err) === WRONG;
 
 /** How each format is sealed when it has a password. */
 export const PROTECTION = {
-  grt: 'grt', odt: 'odf', ods: 'odf', odp: 'odf', odg: 'odf', docx: 'office', xlsx: 'office', pptx: 'office',
+  grt: 'grt', odt: 'odf', ods: 'odf', odp: 'odf', odg: 'odf', docx: 'office', docm: 'office', xlsx: 'office', xlsm: 'office', pptx: 'office', pptm: 'office',
   ott: 'odf', ots: 'odf', otp: 'odf', otg: 'odf', dotx: 'office', xltx: 'office', potx: 'office',
 };
 
@@ -75,7 +75,7 @@ export function wirePasswordFields(formatField = '[data-field="format"]') {
   const update = () => {
     const allowed = !select || canProtect(select.value);
     for (const input of box.querySelectorAll('input')) input.disabled = !allowed;
-    box.style.opacity = allowed ? '' : '0.5';
+    box.style.opacity = allowed ? '' : '0.8';
   };
   select?.addEventListener('change', update);
   update();

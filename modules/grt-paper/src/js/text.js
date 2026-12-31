@@ -3,8 +3,8 @@
 import { applyFormat, transformCase, resizeText, insertText, blocksInRange } from './core/editor/commands.js';
 import { MARKS } from './core/editor/model.js';
 import { withPara, MM } from './core/editor/render.js';
-import { isCollapsed } from './core/editor/selection.js';
-import { FORMATTING_MARKS } from './core/text-case.js';
+import { isCollapsed, point } from './core/editor/selection.js';
+import { FORMATTING_MARKS, stepSize } from './core/text-case.js';
 import { specialCharacter } from './core/special-chars.js';
 import { showPanel, readFields, escapeHtml, tabbed } from './core/panel.js';
 
@@ -25,8 +25,16 @@ export function textTools(app) {
     app.invalidate();
   }
 
+  const atCaret = () => !!editor.selection && isCollapsed(editor.selection);
+
   function resize(direction) {
     readSelection();
+    if (atCaret()) {
+      const { run, base } = lookAtStart();
+      editor.hold('size', stepSize(run.size ?? base.size ?? 11, direction));
+      app.refresh();
+      return;
+    }
     edit(() => resizeText(model(), editor.selection, direction, sizeOf));
     app.invalidate();
   }
@@ -51,7 +59,8 @@ export function textTools(app) {
     const block = start ? model().block(start.blockId) : null;
     const runs = block ? model().runsOf(block.id, start.itemIndex ?? null) : [];
     let seen = 0;
-    const run = runs.find((r) => {
+    // At the caret the look is the one the next character typed takes.
+    const run = atCaret() ? editor.activeMarks() : runs.find((r) => {
       seen += r.text.length;
       return seen > (start?.offset ?? 0);
     }) ?? runs[runs.length - 1] ?? {};
@@ -89,17 +98,22 @@ export function textTools(app) {
     if (!confirmed) return;
     const f = readFields();
     editor.selection = selection;
-    edit(() => {
+    // With nothing selected the look waits for what is typed next.
+    const waits = isCollapsed(selection);
+    const set = (m, field, value) => (waits ? editor.hold(field, value) : applyFormat(m, selection, field, value));
+    const choose = () => {
       const m = model();
       const on = { bold: f.bold, italic: f.italic, overline: f.overline, strike: f.strike, shadow: f.shadow, outline: f.outline, smallcaps: f.smallcaps,
         underline: f.underline === 'single', double: f.underline === 'double', sup: f.position === 'sup', sub: f.position === 'sub' };
-      for (const mark of MARKS) if (mark in on) applyFormat(m, selection, mark, !!on[mark]);
+      for (const mark of MARKS) if (mark in on) set(m, mark, !!on[mark]);
       const size = Number(f.size);
-      if (size > 0) applyFormat(m, selection, 'size', size);
-      applyFormat(m, selection, 'color', f.noColor ? '' : f.color);
-      applyFormat(m, selection, 'highlight', f.noHighlight ? '' : f.highlight);
+      if (size > 0) set(m, 'size', size);
+      set(m, 'color', f.noColor ? '' : f.color);
+      set(m, 'highlight', f.noHighlight ? '' : f.highlight);
       return selection;
-    }, { read: false });
+    };
+    if (waits) choose();
+    else edit(choose, { read: false });
     app.invalidate();
   }
 
@@ -191,10 +205,25 @@ export function textTools(app) {
 
   /** One look set over the selection from the Formatting bar: a size, a font colour or a highlighting; empty takes it away. */
   function setLook(field, value) {
+    // Adding and Block selection's parts each take the look.
+    const parts = app.parts?.();
+    if (parts) {
+      edit(() => {
+        for (const p of parts) applyFormat(model(), { anchor: point(p.blockId, p.from, p.itemIndex), focus: point(p.blockId, p.to, p.itemIndex) }, field, value);
+        return editor.selection;
+      }, { read: false });
+      app.invalidate();
+      return;
+    }
     // A box of the bar may have taken the page's own selection: the words last chosen are still the ones meant.
     const kept = editor.selection;
     readSelection();
     if (kept && !isCollapsed(kept) && (!editor.selection || isCollapsed(editor.selection))) editor.selection = kept;
+    if (atCaret()) {
+      editor.hold(field, value);
+      app.refresh();
+      return;
+    }
     const selection = editor.selection;
     edit(() => {
       applyFormat(model(), selection, field, value);

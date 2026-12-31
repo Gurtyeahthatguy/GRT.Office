@@ -46,7 +46,7 @@ const want = [
 
 describe('a paragraph own spacing', () => {
   it('is kept within bounds and taken away with null', () => {
-    expect(normalisePara({ lineHeight: 99, spaceBefore: -4, indent: 'x' })).toEqual({ lineHeight: 4, spaceBefore: 0 });
+    expect(normalisePara({ lineHeight: 99, spaceBefore: -4, indent: 'x' })).toEqual({ lineHeight: 10, spaceBefore: 0 });
     expect(normalisePara({})).toBe(null);
     const model = spaced();
     model.setPara(model.blocks[2].id, { indent: null });

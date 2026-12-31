@@ -85,6 +85,12 @@ function fakeBackend() {
       return rowid;
     },
 
+    importRows: async (create, table, columns, rows) => {
+      await backend.runSchema(create);
+      rows.forEach((row, i) => tables.get(table).rows.set(i + 1, Object.fromEntries(columns.map((c, k) => [c, row[k]]))));
+      return rows.length;
+    },
+
     updateRow: async (table, rowid, values) => {
       if (readOnly) throw new Error('read only');
       const held = tables.get(table);

@@ -4,7 +4,7 @@ The suite is **eight separate programs**, not one package. Each builds,
 installs and uninstalls on its own, and none of them needs any of the others.
 Install the ones that are wanted and ignore the rest.
 
-All eight are at version **0.5.0**.
+All eight are at version **1.0.0**.
 
 | Program | Binary | What it is | Opens |
 |---|---|---|---|
@@ -33,34 +33,69 @@ the WebKitGTK 4.1 the system has, which any desktop with a browser component
 carries; where it is missing, the AppImage says which package to install:
 
 ```bash
-chmod +x grt-read-0.5.0-linux-x86_64.AppImage
-./grt-read-0.5.0-linux-x86_64.AppImage
+chmod +x grt-read-1.0.0-linux-x86_64.AppImage
+./grt-read-1.0.0-linux-x86_64.AppImage
 ```
 
 The `.deb` and `.rpm` beside it are for installing through the package manager
 instead, which puts the program in the application menu:
 
 ```bash
-sudo apt install ./grt-read-0.5.0-linux-x86_64.deb     # Debian, Ubuntu
-sudo dnf install ./grt-read-0.5.0-linux-x86_64.rpm     # Fedora
+sudo apt install ./grt-read-1.0.0-linux-x86_64.deb     # Debian, Ubuntu
+sudo dnf install ./grt-read-1.0.0-linux-x86_64.rpm     # Fedora
 ```
 
 The AppImage weighs between 5 and 20 MB: the program with its dictionaries and
 fonts, and nothing of WebKitGTK, which it takes from the system as the packages do.
 
-**Windows.** Take `grt-read-0.5.0-windows-x86_64-setup.exe` and run it. The
-plain `grt-read-0.5.0-windows-x86_64.exe` beside it is the same program with no
+**Windows.** Take `grt-read-1.0.0-windows-x86_64-setup.exe` and run it. The
+plain `grt-read-1.0.0-windows-x86_64.exe` beside it is the same program with no
 installer, for a portable copy.
 
-**Checking the download.** Every release includes `SHA256SUMS`:
+**Checking the download.** Every release includes `SHA256SUMS`, which covers
+every file. `SHA256SUMS.sig`, its signature, is made by hand and may be
+attached later. In the folder of the downloaded files, with
+[release-key.pem](release-key.pem) from this repository:
 
 ```bash
-sha256sum -c SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+openssl pkeyutl -verify -pubin -inkey release-key.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+```
+
+The first says the files are the ones the release lists; the second that the
+list was signed with the suite's key. That key is on the maintainer's machine
+and never on GitHub, so somebody who took over the repository could change the
+files but not sign them. The signature is attached by `scripts/sign-release.sh`;
+until it is there, only the first command can be run, and it says no more than
+that the download is whole.
+
+The SHA-256 of the public key, to compare with the one you have:
+
+```bash
+openssl pkey -pubin -in release-key.pem -outform DER | sha256sum
+```
+
+```
+983bee55ff4ddc230638338cede135f6b2ebdef020a2196d1c340aae6c383497
+```
+
+Each program also has a `.cdx.json` for each system: what it is made of, in
+CycloneDX, every crate, library and dictionary with its licence and hash.
+
+**Building the same file.** Two builds of the same commit in the same folder,
+with the same tools, give the same binary, byte for byte, which the build
+workflow checks for every program. In a folder of another name the compiler lays
+the same code out differently.
+
+```bash
+./scripts/check-reproducible.sh grt-read
 ```
 
 Every Linux binary in a release passed `scripts/check-build.sh` before it was
-uploaded. See *Checking what was installed* below for running that, and the
-socket trace, yourself.
+uploaded. The `.deb` packages are built on the maintainer's machine, where they
+are installed and tried before the release; the release workflow builds
+everything else. See *Checking what was installed* below for running that, and
+the socket trace, yourself.
 
 The rest of this file is for building from source.
 
@@ -144,10 +179,10 @@ opens a file stays the user's choice.
 
 ```bash
 npm run build -- --bundles deb
-sudo apt install "./src-tauri/target/release/bundle/deb/GRT Read_0.5.0_amd64.deb"
+sudo apt install "./src-tauri/target/release/bundle/deb/GRT Read_1.0.0_amd64.deb"
 
 npm run build -- --bundles rpm
-sudo dnf install "./src-tauri/target/release/bundle/rpm/GRT Read-0.5.0-1.x86_64.rpm"
+sudo dnf install "./src-tauri/target/release/bundle/rpm/GRT Read-1.0.0-1.x86_64.rpm"
 ```
 
 The packages are between 1 MB and 3 MB. They depend on the WebKitGTK runtime
@@ -158,7 +193,7 @@ component, and the package manager will pull it in if not.
 
 ```bash
 npm run build -- --bundles appimage
-chmod +x "src-tauri/target/release/bundle/appimage/GRT Read_0.5.0_amd64.AppImage"
+chmod +x "src-tauri/target/release/bundle/appimage/GRT Read_1.0.0_amd64.AppImage"
 ```
 
 It runs from anywhere, including a USB stick and a machine that is not yours,
@@ -171,7 +206,7 @@ Two things worth knowing about the AppImage. The bundler downloads its own
 tooling (`linuxdeploy` and friends) into `~/.cache/tauri/` the first time it
 runs, so **that one build step uses the network** even though nothing in the
 finished program ever does. And running an AppImage needs FUSE; on systems
-without it, `./GRT\ Read_0.5.0_amd64.AppImage --appimage-extract-and-run`
+without it, `./GRT\ Read_1.0.0_amd64.AppImage --appimage-extract-and-run`
 works instead.
 
 Running `npm run build` with no arguments produces all three together.
@@ -182,7 +217,7 @@ Running `npm run build` with no arguments produces all three together.
 ./scripts/install-local.sh --remove     # the home-directory install
 sudo apt remove grt-read                # the .deb
 sudo dnf remove grt-read                # the .rpm
-rm grt-read-0.5.0-linux-x86_64.AppImage # the AppImage
+rm grt-read-1.0.0-linux-x86_64.AppImage # the AppImage
 ```
 
 None of those touch the settings. To remove those as well, see
@@ -222,7 +257,7 @@ npm run build
 
 The build produces an installer under
 `src-tauri\target\release\bundle\nsis\`, named something like
-`GRT Read_0.5.0_x64-setup.exe`. Run it and the program installs for the current
+`GRT Read_1.0.0_x64-setup.exe`. Run it and the program installs for the current
 user, with a Start menu entry.
 
 The plain executable at `src-tauri\target\release\grt-read.exe` also runs on

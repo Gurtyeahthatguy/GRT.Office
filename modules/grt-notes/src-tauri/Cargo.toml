@@ -1,10 +1,11 @@
 [package]
 name = "grt-notes"
-version = "0.5.0"
+version = "1.0.0"
 description = "Local notebooks and notes, searchable across the whole archive"
 authors = ["GRT Project"]
 license = "MIT"
 edition = "2021"
+publish = false
 
 [lib]
 name = "grt_notes_lib"
@@ -25,7 +26,7 @@ grt-container = { path = "../../../core/grt-container" }
 grt-app = { path = "../../../core/grt-app", features = ["everywhere", "spelling"] }
 
 # The search index (of GRT_NOTES_DATES.md).
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [profile.release]
 opt-level = "z"

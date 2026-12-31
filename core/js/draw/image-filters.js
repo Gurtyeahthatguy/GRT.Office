@@ -136,6 +136,32 @@ export const FILTERS = {
 };
 
 /** The filters in Format, Image, Filter, by LibreOffice's names. */
+const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+const HEX = /^#[0-9a-f]{6}$/i;
+
+/**
+ * Tools › Color Replacer: each colour near a source colour, within its tolerance on every channel, made another colour or transparent;
+ * what is transparent may be given a colour too.
+ * @param {{from: string, to: string, tolerance?: number}[]} rules to is a colour or 'transparent'; tolerance a percentage
+ */
+export function replaceColours(img, rules = [], transparency = null) {
+  const out = copy(img);
+  const used = rules.filter((r) => HEX.test(r?.from ?? '') && (r.to === 'transparent' || HEX.test(r?.to ?? ''))).slice(0, 4)
+    .map((r) => ({ from: rgb(r.from), to: r.to === 'transparent' ? null : rgb(r.to), within: Math.max(0, Math.min(100, Number(r.tolerance) || 0)) * 2.55 }));
+  const fill = HEX.test(transparency ?? '') ? rgb(transparency) : null;
+  const d = out.data;
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] === 0) {
+      if (fill) { [d[i], d[i + 1], d[i + 2]] = fill; d[i + 3] = 255; }
+      continue;
+    }
+    const rule = used.find((r) => Math.abs(d[i] - r.from[0]) <= r.within && Math.abs(d[i + 1] - r.from[1]) <= r.within && Math.abs(d[i + 2] - r.from[2]) <= r.within);
+    if (!rule) continue;
+    if (rule.to) [d[i], d[i + 1], d[i + 2]] = rule.to; else d[i + 3] = 0;
+  }
+  return out;
+}
+
 export const FILTER_MENU = [
   ['Aging', 'aging'], ['Charcoal Sketch', 'charcoal'], ['Invert', 'invert'], ['Mosaic', 'mosaic'], ['Pop Art', 'popArt'],
   ['Posterize', 'posterize'], ['Relief', 'relief'], ['Remove Noise', 'removeNoise'], ['Sharpen', 'sharpen'], ['Smooth', 'smooth'], ['Solarization', 'solarize'],
@@ -175,10 +201,17 @@ export async function rasterizeSvg(svg, width, height, scale = 2) {
   const w = Math.max(1, Math.ceil(width * scale));
   const h = Math.max(1, Math.ceil(height * scale));
   if (w * h > MAX_PIXELS) throw new Error('The drawing is too large to make a picture of');
-  const blob = new Blob([svg], { type: 'image/svg+xml' });
-  const bitmap = await createImageBitmap(blob, { resizeWidth: w, resizeHeight: h });
-  const canvas = new OffscreenCanvas(w, h);
-  canvas.getContext('2d').drawImage(bitmap, 0, 0);
-  const png = await canvas.convertToBlob({ type: 'image/png' });
-  return new Uint8Array(await png.arrayBuffer());
+  // WebKitGTK decodes no SVG in createImageBitmap, so it is drawn as a picture, where it runs nothing and fetches nothing.
+  const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+  try {
+    const picture = new Image();
+    picture.src = url;
+    await picture.decode();
+    const canvas = new OffscreenCanvas(w, h);
+    canvas.getContext('2d').drawImage(picture, 0, 0, w, h);
+    const png = await canvas.convertToBlob({ type: 'image/png' });
+    return new Uint8Array(await png.arrayBuffer());
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }

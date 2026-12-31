@@ -13,6 +13,9 @@ impl Default for Index {
     }
 }
 
+/// What the index holds of each note; raised when that changes. 2: the text of tables.
+const CONTENT: i64 = 2;
+
 /// Opens the index, creating the schema if this is the first run.
 pub fn open(path: Option<&Path>) -> Result<Connection, String> {
     let connection = match path {
@@ -27,10 +30,20 @@ pub fn open(path: Option<&Path>) -> Result<Connection, String> {
             .map_err(|e| format!("Cannot open an index in memory: {e}"))?,
     };
 
+    // An index made before a change in what is indexed is thrown away, and made again from the notes.
+    let made: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap_or(0);
+    if made != CONTENT {
+        connection
+            .execute_batch(&format!("DROP TABLE IF EXISTS notes; PRAGMA user_version = {CONTENT};"))
+            .map_err(|e| format!("Cannot renew the index: {e}"))?;
+    }
+
     // `path` and `modified` are UNINDEXED.
+    // Compacting would otherwise copy the notes' words through a file in /var/tmp, which the AppArmor profile refuses.
     connection
         .execute_batch(
             "PRAGMA secure_delete = ON;
+             PRAGMA temp_store = MEMORY;
              CREATE VIRTUAL TABLE IF NOT EXISTS notes USING fts5(
                  path UNINDEXED,
                  title,
@@ -110,7 +123,8 @@ pub fn to_match_query(input: &str) -> Option<String> {
     let words: Vec<String> = input
         .split_whitespace()
         .map(|word| word.replace('"', ""))
-        .filter(|word| !word.is_empty())
+        // A word of signs alone, such as &, has no letter the index keeps and would match nothing.
+        .filter(|word| word.chars().any(char::is_alphanumeric))
         .collect();
 
     if words.is_empty() {

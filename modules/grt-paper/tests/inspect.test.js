@@ -28,7 +28,7 @@ function loaded() {
 describe('the inspector', () => {
   it('lists what the document carries', () => {
     const found = Object.fromEntries(textFindings(loaded().toJSON()).map((f) => [f.id, f.count]));
-    expect(found).toEqual({ comments: 1, changes: 2, redact: 1, links: 1, paths: 0, protect: 1 });
+    expect(found).toEqual({ comments: 1, changes: 2, redact: 1, links: 1, paths: 0, protect: 1, versions: 0 });
   });
 
   it('leaves none of it in the clean copy, in .odt or .docx', () => {
@@ -39,5 +39,13 @@ describe('the inspector', () => {
       expect(all.includes(gone), gone).toBe(false);
     }
     expect(all.includes('Draft')).toBe(true);
+  });
+
+  it('lists the earlier versions a file carries, and leaves them out', () => {
+    const model = loaded();
+    model.versions = [{ comment: '', data: new Uint8Array([80, 75, 3, 4, 0]) }];
+    expect(textFindings(model.toJSON()).find((f) => f.id === 'versions').count).toBe(1);
+    expect(cleanTextCopy(model.toJSON(), ['versions']).versions).toBeUndefined();
+    expect(cleanTextCopy(model.toJSON(), ['comments']).versions).toHaveLength(1);
   });
 });

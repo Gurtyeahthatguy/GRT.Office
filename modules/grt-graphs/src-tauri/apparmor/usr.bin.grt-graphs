@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # AppArmor profile for grt-graphs.
-abi <abi/3.0>,
+abi <abi/4.0>,
 
 include <tunables/global>
 
@@ -26,19 +26,45 @@ profile grt-graphs /usr/bin/grt-graphs {
   /usr/share/icons/{,**} r,
   /usr/share/mime/{,**} r,
   /usr/share/glib-2.0/schemas/{,*} r,
+  # GTK's own settings, the desktop's icons and the list of image loaders:
+  # without the loaders GTK cannot draw an icon and stops at the start.
+  /etc/gtk-3.0/settings.ini r,
+  /var/lib/snapd/desktop/icons/{,**} r,
+  /usr/share/glycin-loaders/{,**} r,
+  # The desktop's settings, large text and high contrast among them, read-only.
+  owner @{HOME}/.config/dconf/user r,
+  / r,
 
   /usr/libexec/webkit2gtk-4.1/* ix,
   /usr/lib/@{multiarch}/webkit2gtk-4.1/** mr,
   /usr/lib/@{multiarch}/webkit2gtk-4.1/WebKit*Process ix,
 
   /usr/share/glvnd/egl_vendor.d/{,*} r,
+  /usr/share/egl/egl_external_platform.d/{,*} r,
+  /usr/share/nvidia/{,**} r,
   /etc/glvnd/egl_vendor.d/{,*} r,
   @{PROC}/zoneinfo r,
   @{PROC}/sys/vm/mmap_min_addr r,
   owner @{HOME}/.cache/mesa_shader_cache{,_db}/{,**} rwk,
   /sys/devices/virtual/dmi/id/chassis_type r,
   /sys/firmware/acpi/pm_profile r,
-  /usr/bin/bwrap ix,
+  # Glycin decodes every image, icons included, in a bwrap sandbox of its own.
+  /usr/bin/bwrap Cx -> bwrap,
+  unix (send, receive) type=stream peer=(label=grt-graphs//bwrap),
+  signal (send) set=(kill, term) peer=grt-graphs//bwrap,
+
+  # Screen readers reach the program through the accessibility bus.
+  include <abstractions/dbus-accessibility-strict>
+  dbus send bus=session path=/org/a11y/bus
+       interface=org.a11y.Bus member=GetAddress
+       peer=(name=org.a11y.Bus),
+  dbus (send, receive) bus=accessibility,
+  dbus bind bus=accessibility name=org.webkit.*,
+  dbus send bus=session path=/org/gtk/Settings
+       interface=org.freedesktop.DBus.Properties member=GetAll,
+  # GVFS metadata and the shell's menu queries: not needed, refused quietly.
+  deny dbus send bus=session path=/org/gtk/vfs/**,
+  deny dbus receive bus=session path=/org/gtk/Application/**,
 
   owner @{HOME}/.local/ w,
   owner @{HOME}/.local/share/ w,
@@ -78,6 +104,8 @@ profile grt-graphs /usr/bin/grt-graphs {
   include <abstractions/cups-client>
   /usr/lib/@{multiarch}/gtk-3.0/3.0.0/printbackends/{,*.so} mr,
   /etc/papersize r,
+  # GTK's CUPS backend asks the system bus about printers; cupsd already lists them.
+  deny @{run}/dbus/system_bus_socket rw,
 
   /dev/dri/* rw,
   /sys/devices/**/drm/** r,
@@ -85,10 +113,71 @@ profile grt-graphs /usr/bin/grt-graphs {
   /sys/devices/system/cpu/{,**} r,
   /sys/fs/cgroup/** r,
 
-  @{PROC}/@{pid}/{cmdline,stat,statm,status,maps,mountinfo,cgroup} r,
+  @{PROC}/@{pid}/{cmdline,comm,stat,statm,status,maps,mountinfo,cgroup} r,
   @{PROC}/sys/kernel/random/boot_id r,
   @{PROC}/sys/vm/overcommit_memory r,
   owner /run/user/@{uid}/{,**} rw,
   owner /tmp/{,**} rw,
   owner /dev/shm/** rw,
+
+  # The desktop's GTK theme, read-only. Without it the program is drawn in
+  # GTK's default and the theme file is a denial at every start: found on the
+  # GRT OS images, in a real session, 26 November 2026.
+  /usr/share/themes/{,**} r,
+  # GTK asks for udmabuf to share buffers with the GPU and does without it.
+  # Refused, and not logged: a denial nobody acts on hides the ones that matter.
+  deny /dev/udmabuf rw,
+  # GTK's event sounds: the theme is read, the cache in the home is refused quietly.
+  /usr/share/sounds/{,**} r,
+  deny owner @{HOME}/.cache/event-sound-cache.tdb.* rwk,
+  # The file dialog opens in the home folder: it lists the names there and
+  # reads none of the files, so Documents and Downloads are a click away.
+  owner @{HOME}/ r,
+  # GIO reads the mount table to show disks in the dialog; it is world-readable.
+  /etc/fstab r,
+  # The dialog also reaches for its recent files, GTK's settings and a place
+  # for bookmarks. None of it is needed: refused, and not logged.
+  deny @{HOME}/.config/gtk-3.0/{,**} rw,
+  deny @{HOME}/.config/dconf/{,**} w,
+  deny @{HOME}/.local/share/ r,
+  deny @{HOME}/.local/share/recently-used.xbel* rw,
+  # Listing the home folder, GTK opens each file at its top to guess its type:
+  # refused, and not logged. Folders end in "/" and do not match. Not every
+  # dotfile: ~/.Xauthority is how the program reaches the screen.
+  deny @{HOME}/[^.]* r,
+  deny @{HOME}/.{bash_history,bash_logout,bashrc,profile,su-to-rootrc,selected_editor,sudo_as_admin_successful,lesshst,wget-hsts,viminfo,face,dmrc} r,
+  deny @{HOME}/.xsession-errors* r,
+
+  # The sandbox only: a namespace of its own, mounts inside it, netlink for
+  # its own loopback. The internet stays refused.
+  profile bwrap flags=(attach_disconnected) {
+    include <abstractions/base>
+    userns,
+    capability sys_admin,
+    capability sys_ptrace,
+    capability setpcap,
+    capability net_admin,
+    network netlink raw,
+    deny network inet,
+    deny network inet6,
+    mount,
+    remount,
+    umount,
+    pivot_root,
+    unix,
+    /usr/bin/bwrap mr,
+    /usr/{,**} r,
+    /usr/libexec/glycin-loaders/*/glycin-* ix,
+    /usr/bin/{,gnu}true ix,
+    signal (receive) set=(kill, term) peer=grt-graphs,
+    / r,
+    /etc/ld.so.cache r,
+    @{PROC}/sys/kernel/overflow{u,g}id r,
+    @{PROC}/sys/user/max_user_namespaces r,
+    @{PROC}/sys/kernel/seccomp/actions_avail r,
+    owner @{PROC}/@{pid}/{uid_map,gid_map,setgroups} rw,
+    owner @{PROC}/@{pid}/{fd/,cgroup,mountinfo} r,
+    owner /newroot/{,**} w,
+    owner /tmp/{new,old}root/ w,
+  }
 }

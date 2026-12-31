@@ -308,6 +308,8 @@ const numeric = (count, use) => (args) => {
 };
 
 const finite = (value) => (Number.isFinite(value) ? value : ERROR.num);
+/** LibreOffice's floor of a number rounded to fifteen digits. */
+const approxFloor = (x) => Math.floor(Number(x.toPrecision(15)));
 
 // Distributions with Calc's arguments
 
@@ -341,12 +343,13 @@ function weibull(x, alpha, beta, cumulative) {
 }
 
 function hypgeom(x, n, m, total, cumulative) {
-  if ([x, n, m, total].some((v) => v < 0) || n > total || m > total) return ERROR.num;
-  const k = Math.trunc(x);
-  const draws = Math.trunc(n);
-  const good = Math.trunc(m);
-  const all = Math.trunc(total);
-  if (k < Math.max(0, draws - (all - good)) || k > Math.min(draws, good)) return cumulative ? (k < Math.max(0, draws - (all - good)) ? 0 : 1) : 0;
+  const k = approxFloor(x);
+  const draws = approxFloor(n);
+  const good = approxFloor(m);
+  const all = approxFloor(total);
+  // More drawn than there are, or more successes than drawn, is an illegal argument in LibreOffice.
+  if (k < 0 || draws < k || good < k || all < draws || all < good) return ERROR.num;
+  if (k < Math.max(0, draws - (all - good))) return 0;
   const pmf = (i) => Math.exp(lnChoose(good, i) + lnChoose(all - good, draws - i) - lnChoose(all, draws));
   if (!cumulative) return pmf(k);
   let total2 = 0;
@@ -451,7 +454,8 @@ const betaInverse = (p, alpha, beta, low = 0, high = 1) => {
 function chiTest(observed, expected) {
   const o = observed?.matrix ?? new Matrix([[observed?.value]]);
   const e = expected?.matrix ?? new Matrix([[expected?.value]]);
-  if (o.rows !== e.rows || o.cols !== e.cols) return ERROR.na;
+  // LibreOffice calls ranges of different shapes an illegal argument, and a single cell one with no value.
+  if (o.rows !== e.rows || o.cols !== e.cols) return ERROR.num;
   let chi = 0;
   for (let r = 0; r < o.rows; r += 1) {
     for (let c = 0; c < o.cols; c += 1) {
@@ -465,7 +469,7 @@ function chiTest(observed, expected) {
     }
   }
   const df = o.rows > 1 && o.cols > 1 ? (o.rows - 1) * (o.cols - 1) : Math.max(o.rows, o.cols) - 1;
-  if (df < 1) return ERROR.na;
+  if (df < 1) return ERROR.value;
   return gammaQ(df / 2, chi / 2);
 }
 
@@ -474,10 +478,11 @@ function fTest(a, b) {
   const y = numbers([b]);
   const error = firstError(x, y);
   if (error) return error;
-  if (x.length < 2 || y.length < 2) return ERROR.div0;
+  // Too few values, or none that vary, leave no value to give, which LibreOffice says with #VALUE!.
+  if (x.length < 2 || y.length < 2) return ERROR.value;
   const vx = variance(x, true);
   const vy = variance(y, true);
-  if (vx === 0 || vy === 0) return ERROR.div0;
+  if (vx === 0 || vy === 0) return ERROR.value;
   const f = vx / vy;
   const d1 = x.length - 1;
   const d2 = y.length - 1;
@@ -492,6 +497,8 @@ function tTest(a, b, tails, type) {
   let t;
   let df;
   if (kind === 1) {
+    // Paired samples of different sizes are an illegal argument in LibreOffice.
+    if (cells(a).length !== cells(b).length) return ERROR.num;
     const p = pairs(a, b);
     if (isError(p)) return p;
     if (p.x.length < 2) return ERROR.div0;
@@ -528,7 +535,8 @@ function tTest(a, b, tails, type) {
 function zTest(data, mu, sigma) {
   const x = numbers([data]);
   if (isError(x)) return x;
-  if (x.length < (sigma === null ? 2 : 1)) return ERROR.div0;
+  if (sigma !== null && sigma <= 0) return ERROR.num;
+  if (x.length < 2) return ERROR.div0;
   const s = sigma ?? Math.sqrt(variance(x, true));
   if (s <= 0) return ERROR.div0;
   return 1 - normal((mean(x) - mu) / (s / Math.sqrt(x.length)));
@@ -830,3 +838,105 @@ export const DISTRIBUTIONS = {
   POISSON: (args) => { const v = [0, 1].map((i) => num(args[i])); const c = bool(args[2], true); return firstError(...v, c) ?? poisson(...v, c); },
   'POISSON.DIST': (args) => { const v = [0, 1].map((i) => num(args[i])); const c = bool(args[2], true); return firstError(...v, c) ?? poisson(...v, c); },
 };
+
+// The older names, with LibreOffice's optional arguments and its own answers at the edges
+
+const LEGACY = {
+  BETADIST: (args) => {
+    const [x, a, b] = [0, 1, 2].map((i) => num(args[i]));
+    const low = num(args[3]) ?? 0;
+    const high = num(args[4]) ?? 1;
+    const c = bool(args[5], true);
+    return firstError(x, a, b, low, high, c) ?? betaDist(x, a, b, c, low, high);
+  },
+  BETAINV: (args) => DISTRIBUTIONS['BETA.INV'](args),
+  BINOMDIST: (args) => DISTRIBUTIONS['BINOM.DIST'](args),
+  CHIDIST: (args) => DISTRIBUTIONS['CHISQ.DIST.RT'](args),
+  CHIINV: (args) => DISTRIBUTIONS['CHISQ.INV.RT'](args),
+  CHISQDIST: (args) => {
+    const x = num(args[0]);
+    const df = num(args[1]);
+    const c = bool(args[2], true);
+    const e = firstError(x, df, c);
+    if (e) return e;
+    const d = Math.trunc(df);
+    if (d < 1) return ERROR.num;
+    if (c) return x <= 0 ? 0 : chiCdf(x, d);
+    return x <= 0 ? 0 : gammaDensity(x, d / 2, 2);
+  },
+  CHISQINV: (args) => DISTRIBUTIONS['CHISQ.INV'](args),
+  CHITEST: (args) => DISTRIBUTIONS['CHISQ.TEST'](args),
+  EXPONDIST: (args) => DISTRIBUTIONS['EXPON.DIST'](args),
+  FDIST: (args) => DISTRIBUTIONS['F.DIST.RT'](args),
+  FINV: (args) => DISTRIBUTIONS['F.INV.RT'](args),
+  FISHERINV: numeric(1, (y) => Math.tanh(y)),
+  FTEST: (args) => DISTRIBUTIONS['F.TEST'](args),
+  GAMMADIST: (args) => {
+    const [x, a, b] = [0, 1, 2].map((i) => num(args[i]));
+    const c = bool(args[3], true);
+    const e = firstError(x, a, b, c);
+    if (e) return e;
+    if (a <= 0 || b <= 0) return ERROR.num;
+    // Unlike GAMMA.DIST, a negative x is simply outside the distribution.
+    return c ? (x <= 0 ? 0 : gammaCdf(x, a, b)) : finite(gammaDensity(x, a, b));
+  },
+  GAMMAINV: (args) => DISTRIBUTIONS['GAMMA.INV'](args),
+  HYPGEOMDIST: (args) => {
+    const v = [0, 1, 2, 3].map((i) => num(args[i]));
+    const c = bool(args[4], false);
+    return firstError(...v, c) ?? hypgeom(...v, c);
+  },
+  LOGINV: (args) => {
+    const p = num(args[0]);
+    const m = num(args[1]) ?? 0;
+    const s = num(args[2]) ?? 1;
+    const e = firstError(p, m, s);
+    if (e) return e;
+    if (s <= 0 || p <= 0 || p >= 1) return ERROR.num;
+    return Math.exp(m + s * normalInverse(p));
+  },
+  LOGNORMDIST: (args) => {
+    const x = num(args[0]);
+    const m = num(args[1]) ?? 0;
+    const s = num(args[2]) ?? 1;
+    const c = bool(args[3], true);
+    return firstError(x, m, s, c) ?? lognormDist(x, m, s, c);
+  },
+  NEGBINOMDIST: (args) => {
+    const [x0, r0, p] = [0, 1, 2].map((i) => num(args[i]));
+    const e = firstError(x0, r0, p);
+    if (e) return e;
+    const x = approxFloor(x0);
+    const r = approxFloor(r0);
+    if (x + r <= 1 || p < 0 || p > 1) return ERROR.num;
+    // LibreOffice's product, term by term, so the last digits agree.
+    const q = 1 - p;
+    let out = p ** r;
+    for (let i = 0; i < x; i += 1) out *= ((i + r) / (i + 1)) * q;
+    return finite(out);
+  },
+  NORMDIST: (args) => {
+    const v = [0, 1, 2].map((i) => num(args[i]));
+    const c = bool(args[3], true);
+    return firstError(...v, c) ?? normDist(...v, c);
+  },
+  NORMINV: numeric(3, (p, m, s) => {
+    if (s <= 0 || p < 0 || p > 1) return ERROR.num;
+    // At exactly 0 or 1 there is no value, which LibreOffice says with #VALUE!.
+    if (p === 0 || p === 1) return ERROR.value;
+    return m + s * normalInverse(p);
+  }),
+  NORMSDIST: numeric(1, (z) => normal(z)),
+  NORMSINV: numeric(1, (p) => (p < 0 || p > 1 ? ERROR.num : p === 0 || p === 1 ? ERROR.value : normalInverse(p))),
+  TDIST: numeric(3, (t, df, mode) => {
+    const tails = approxFloor(mode);
+    const d = approxFloor(df);
+    if (d < 1 || t < 0 || (tails !== 1 && tails !== 2)) return ERROR.num;
+    const two = betaI(d / (d + t * t), d / 2, 0.5);
+    return tails === 1 ? two / 2 : two;
+  }),
+  TINV: (args) => DISTRIBUTIONS['T.INV.2T'](args),
+  TTEST: (args) => DISTRIBUTIONS['T.TEST'](args),
+  ZTEST: (args) => DISTRIBUTIONS['Z.TEST'](args),
+};
+Object.assign(DISTRIBUTIONS, LEGACY);

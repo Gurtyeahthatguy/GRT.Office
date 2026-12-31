@@ -39,6 +39,17 @@ function orientationOf(segment) {
   return 1;
 }
 
+/** How a JPEG is to be turned to stand as it was seen, from 1 (as stored) to 8. */
+export function orientationOfPicture(bytes) {
+  for (let at = 2; at + 4 <= bytes.length && bytes[at] === 0xFF && bytes[at + 1] !== 0xDA;) {
+    const length = bytes[at + 2] * 256 + bytes[at + 3];
+    if (length < 2) break;
+    if (bytes[at + 1] === 0xE1 && ascii(bytes, at + 4, 4) === 'Exif') return orientationOf(bytes.subarray(at, at + 2 + length));
+    at += 2 + length;
+  }
+  return 1;
+}
+
 /** An EXIF block that says only how the picture is turned. */
 function orientationOnly(orientation) {
   return new Uint8Array([

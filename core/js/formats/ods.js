@@ -1,11 +1,17 @@
 /** OpenDocument spreadsheets to and from Grid's document. */
 
+import { paneStart } from './sheet-view.js';
+import { cleanMedia, MEDIA_LIMIT, MEDIA_TYPES } from '../draw/media.js';
 import { NS, kids, kid, attr, is, tag, xmlDocument, parseXml } from '../xml.js';
 import { parseLength, formatLength, toMm } from '../units.js';
 import { Losses } from '../losses.js';
 import {
   odfDocuments, OdfStyles, textLook, MIMETYPES, ODF_VERSION, ROOT_NAMESPACES, odfPackage, odfText,
 } from './odf.js';
+import { writeOdsChanges, readOdsChanges } from './ods-changes.js';
+import { versionFiles, readVersions } from './odf-versions.js';
+import { themeElement, readThemeElement } from './odf-theme.js';
+import { FORMX } from './odf-forms.js';
 import { fromOpenFormula, toOpenFormula, parseCell } from './formulas.js';
 import {
   SHEET_PRINT_DEFAULTS, sheetPrint, paperOf, paperFields, parseSheetRange, splitOutsideQuotes, odfArea, odfBandParts, odfBandText,
@@ -13,6 +19,7 @@ import {
 import { declareExternal } from './external.js';
 import { clearSpilled } from './spills.js';
 import { readOdsConditions, writeOdsConditions, readOdsValidations, writeOdsValidations } from './ods-rules.js';
+import { readOdsSparklines, writeOdsSparklines } from './ods-sparklines.js';
 import { readOdsPivots, writeOdsPivots } from './ods-pivots.js';
 import { readOdsCharts, writeOdsCharts } from './ods-charts.js';
 import { readOdsDrawings, writeOdsDrawings, packagePicture, fromDataUrl } from './sheet-drawings.js';
@@ -59,8 +66,15 @@ export function readOds(source) {
 
 
   const frozen = readFrozen(typeof source === 'string' ? docs.content : source);
-  const tables = kids(body, NS.table, 'table');
+  const every = kids(body, NS.table, 'table');
+  // A scenario's table belongs to the sheet before it, and is not a sheet itself.
+  const tables = every.filter((table) => !kid(table, NS.table, 'scenario'));
   const sheets = tables.map((table) => readTable(table, reader, frozen));
+  let owner = null;
+  for (const table of every) {
+    if (!kid(table, NS.table, 'scenario')) { owner = sheets[tables.indexOf(table)]; continue; }
+    if (owner) (owner.scenarios ??= []).push(readScenario(table, reader, frozen));
+  }
   if (sheets.length === 0) throw new Error('This spreadsheet has no sheets');
   const charts = readOdsCharts(tables, sheets, typeof source === 'string' ? null : source, losses);
   // Shapes, pictures and text boxes on each sheet, by cell or on the page; pictures kept inside the document.
@@ -68,23 +82,57 @@ export function readOds(source) {
   let drawingCount = 0;
   const drawings = tables.flatMap((table, i) => readOdsDrawings(table, i, {
     styles, fills, losses,
+    forms: (at, list) => { sheets[at].forms = list; },
     id: () => { drawingCount += 1; return `d${drawingCount}`; },
     picture: (href) => {
       const found = typeof source === 'string' ? null : packagePicture(source, internalHref(href));
       if (!found) losses.add('Pictures in sheets that could not be read, left out');
       return found;
     },
+    media: (href, mime) => {
+      // A file outside the document stays a link, which GRT neither opens nor plays.
+      if (/^(\.\.\/|\/|[a-z][a-z0-9+.-]*:)/i.test(href)) return { link: href };
+      const path = typeof source === 'string' ? null : internalHref(href);
+      const bytes = path && source.has(path) ? source.bytes(path) : null;
+      if (!bytes || bytes.length > MEDIA_LIMIT) { losses.add('Sounds and films that could not be read, or larger than 50 MB, left out'); return null; }
+      return { resource: `data:${mime};base64,${toBase64(bytes)}` };
+    },
   }));
-  readOdsPivots(body, sheets, losses);
+  // Forms › Open in Design Mode and Automatic Control Focus, kept on each sheet's forms; the first says.
+  const formsOf = tables.map((table) => kid(table, NS.office, 'forms')).find(Boolean);
+  const formOptions = formsOf ? { openInDesign: attr(formsOf, NS.form, 'apply-design-mode') !== 'false', autoFocus: attr(formsOf, NS.form, 'automatic-focus') === 'true' } : null;
+  readOdsPivots(body, sheets, losses, (name) => reader.gridStyles.get(name)?.format ?? null);
   readFilters(body, sheets, losses);
   const names = readNames(body, losses);
 
   const gridStyles = {};
   for (const [name, style] of reader.gridStyles) gridStyles[name] = style;
+  const structure = attr(body, NS.table, 'structure-protected') === 'true' ? odfLock(body) : null;
+  const language = defaultLanguage((docs.styles ?? docs.content)?.documentElement);
+  const changes = readOdsChanges(body, odfLock, losses);
+  const theme = readThemeElement((docs.styles ?? docs.content)?.documentElement);
+  const versions = readVersions(source, losses);
   return {
-    document: { version: 1, type: 'grid', sheets, styles: gridStyles, charts, ...(drawings.length ? { drawings } : {}), ...(Object.keys(names).length ? { names } : {}) },
+    document: {
+      version: 1, type: 'grid', sheets, styles: gridStyles, charts, ...(drawings.length ? { drawings } : {}), ...(Object.keys(names).length ? { names } : {}),
+      ...(structure ? { structure } : {}), ...(language ? { language } : {}), ...(changes ? { changes } : {}), ...(theme ? { theme } : {}), ...(formOptions ? { formOptions } : {}), ...(versions.length ? { versions } : {}),
+    },
     losses,
   };
+}
+
+/** Tools › Language › For All Text: the language of the cells' default style, as `it-IT`. */
+function defaultLanguage(root) {
+  const holder = kid(root, NS.office, 'styles');
+  for (const style of kids(holder, NS.style, 'default-style')) {
+    if (attr(style, NS.style, 'family') !== 'table-cell') continue;
+    const text = kid(style, NS.style, 'text-properties');
+    const lang = attr(text, NS.fo, 'language');
+    if (!lang || !/^[a-z]{2,3}$/i.test(lang)) continue;
+    const country = attr(text, NS.fo, 'country');
+    return lang === 'zxx' ? 'zxx' : /^[A-Z]{2}$/i.test(country ?? '') ? `${lang.toLowerCase()}-${country.toUpperCase()}` : lang.toLowerCase();
+  }
+  return null;
 }
 
 function readTable(table, reader, frozen) {
@@ -161,13 +209,52 @@ function readTable(table, reader, frozen) {
     return withoutDefaults(lookOfChain(name, reader), reader.baseLook);
   };
   const conditions = readOdsConditions(table, lookOf, readAddress, losses);
-  const sheetFrozen = frozen.get(name) ?? null;
+  const sheetView = frozen.get(name) ?? null;
   const print = readPrint(table, reader);
   Object.assign(print, { rowBreaks, colBreaks, repeatRows: headerRows });
+  const protection = readProtection(table);
+  const groups = { rows: readGroups(table, 'row'), cols: readGroups(table, 'column') };
+  const sparklines = readOdsSparklines(table, name, readAddress);
   return {
-    name, cells, cols, rows, frozen: sheetFrozen, print, ...(merges.length ? { merges } : {}),
-    ...(tableStyle.display === 'false' ? { hidden: true } : {}), ...(tab ? { tab } : {}),
+    ...(groups.rows.length || groups.cols.length ? { groups } : {}), ...(sparklines.length ? { sparklines } : {}),
+    name, cells, cols, rows, frozen: sheetView?.frozen ?? null, ...(sheetView?.split ? { split: sheetView.split } : {}), ...(sheetView?.slicers ? { slicers: sheetView.slicers } : {}), ...(sheetView?.sheetViews ? { sheetViews: sheetView.sheetViews } : {}),
+    print, ...(merges.length ? { merges } : {}), ...(protection ? { protection } : {}),
+    ...(tableStyle.display === 'false' ? { hidden: true } : {}), ...(tab ? { tab } : {}), ...(tableStyle['writing-mode'] === 'rl-tb' ? { rightToLeft: true } : {}),
     ...(validations.length ? { validations } : {}), ...(conditions.length ? { conditions } : {}),
+  };
+}
+
+/** The hash of a password as ODF keeps it on a sheet or on the spreadsheet; an empty lock when there is no password. */
+function odfLock(element) {
+  const key = attr(element, NS.table, 'protection-key');
+  if (!key) return {};
+  return { odf: { key, algorithm: attr(element, NS.table, 'protection-key-digest-algorithm') ?? '' } };
+}
+
+// LibreOffice's extension, and ODF 1.3's own element, say what a protected sheet still lets anyone do.
+const ODF_ALLOWS = {
+  selectLocked: 'select-protected-cells', selectUnlocked: 'select-unprotected-cells', insertColumns: 'insert-columns',
+  insertRows: 'insert-rows', deleteColumns: 'delete-columns', deleteRows: 'delete-rows',
+};
+
+function readProtection(table) {
+  if (attr(table, NS.table, 'protected') !== 'true') return null;
+  const settings = kid(table, NS.loext, 'table-protection') ?? kid(table, NS.table, 'table-protection');
+  const allow = {};
+  for (const [name, local] of Object.entries(ODF_ALLOWS)) {
+    const value = settings ? attr(settings, NS.loext, local) ?? attr(settings, NS.table, local) : null;
+    allow[name] = value === null ? name.startsWith('select') : value === 'true';
+  }
+  return { lock: odfLock(table), allow };
+}
+
+/** The attributes that protect a sheet or the spreadsheet, with the password's hash when there is one. */
+export function odfProtectionAttributes(lock, flag) {
+  if (!lock) return {};
+  return {
+    [flag]: 'true',
+    'table:protection-key': lock.odf?.key ?? null,
+    'table:protection-key-digest-algorithm': lock.odf?.key ? lock.odf.algorithm || 'http://www.w3.org/2000/09/xmldsig#sha256' : null,
   };
 }
 
@@ -203,10 +290,24 @@ const FILTER_OPS = { '=': '=', '!=': '<>', '<': '<', '<=': '<=', '>': '>', '>=':
 /** The autofilters: each anonymous database range with filter buttons, its conditions by column. */
 function readFilters(body, sheets, losses) {
   for (const range of body.getElementsByTagNameNS(NS.table, 'database-range')) {
-    if (attr(range, NS.table, 'display-filter-buttons') !== 'true') continue;
     const target = readAddress(attr(range, NS.table, 'target-range-address') ?? '');
     const sheet = target && sheets.find((each) => each.name === target.sheet);
     if (!sheet) continue;
+    const name = attr(range, NS.table, 'name') ?? '';
+    if (name && !name.startsWith('__Anonymous_Sheet_DB__') && /^[A-Za-z_][A-Za-z0-9_.]{0,254}$/.test(name)) {
+      sheet.databases = [...(sheet.databases ?? []), { name, area: target.area, header: attr(range, NS.table, 'contains-header') !== 'false' }];
+    }
+    const filterNode = kid(range, NS.table, 'filter');
+    const source = filterNode && readAddress(attr(filterNode, NS.table, 'condition-source-range-address') ?? '');
+    if (source) {
+      sheet.filter = { area: target.area, columns: {}, advanced: {
+        criteria: source.area, ...(source.sheet !== sheet.name ? { sheet: source.sheet } : {}),
+        ...(attr(filterNode, NS.table, 'case-sensitive') === 'true' ? { caseSensitive: true } : {}),
+        ...(attr(filterNode, NS.table, 'display-duplicates') === 'false' ? { unique: true } : {}),
+      } };
+      continue;
+    }
+    if (attr(range, NS.table, 'display-filter-buttons') !== 'true') continue;
     const columns = {};
     const or = range.getElementsByTagNameNS(NS.table, 'filter-or').length > 0;
     for (const condition of range.getElementsByTagNameNS(NS.table, 'filter-condition')) {
@@ -353,6 +454,11 @@ function readRow(rowElement, reader, columnDefaults, rowDefault, row = 0, merges
     if (read?.f && (matrixRows > 1 || matrixCols > 1)) read = { ...read, a: [matrixRows, matrixCols] };
     // LibreOffice gives a formula that is not an array formula the value on its own row, so it never spills.
     else if (read?.f && !attr(cell, NS.table, 'number-matrix-rows-spanned')) read = { ...read, i: 1 };
+    // An empty cell keeps a style of its own, such as one left unprotected for input; a run of them across the sheet is formatting to its edge.
+    if (!read && repeat <= 64 && rowsRepeated <= 64 && attr(cell, NS.table, 'style-name')) {
+      const style = gridStyle(attr(cell, NS.table, 'style-name'), reader);
+      if (style) read = { s: style };
+    }
     if (read && repeat > 1024) reader.losses.add('A cell repeated across more than a thousand columns, kept a thousand times');
     if (read) {
       const times = Math.min(repeat, COLUMN_LIMIT - col);
@@ -494,6 +600,12 @@ function lookOfChain(name, reader) {
   if (cell['text-align-source'] === 'value-type') look.align = null;
   look.valign = { top: 'top', middle: 'middle', bottom: 'bottom' }[cell['vertical-align']] ?? null;
   look.wrap = cell['wrap-option'] === 'wrap';
+  // Tools › Language › Hyphenation: the cell's words broken at the end of a line.
+  if (styles.resolve('table-cell', name, 'text').hyphenate === 'true') look.hyphenate = true;
+  // Protection is "protected" unless the style says otherwise, and counts only on a protected sheet.
+  const protect = String(cell['cell-protect'] ?? 'protected').split(/\s+/);
+  if (protect.includes('none') || (!protect.includes('protected') && !protect.includes('hidden-and-protected'))) look.unlocked = true;
+  if (protect.includes('formula-hidden') || protect.includes('hidden-and-protected')) look.hideFormula = true;
   const margin = paragraph['margin-left'] ? parseLength(paragraph['margin-left']) : null;
   if (margin) look.indent = Math.max(0, Math.round(margin / (10 * 25.4 / 72)));
   const angle = Number(cell['rotation-angle'] ?? 0);
@@ -548,24 +660,34 @@ function patternOf(styles, name, reader, depth = 0) {
   if (reader.patterns.has(name)) return reader.patterns.get(name);
   const element = styles.dataStyles.get(name);
   if (!element || depth > 4) return null;
-  let pattern = sectionOf(element, reader);
-  // LibreOffice keeps the positive case in a style it maps to, and the negative in this one.
-  const positive = kids(element, NS.style, 'map').find((map) => /value\(\)\s*>=?\s*0/.test(attr(map, NS.style, 'condition') ?? ''));
-  if (positive) {
-    const first = patternOf(styles, attr(positive, NS.style, 'apply-style-name'), reader, depth + 1);
-    if (first && pattern) pattern = `${first};${pattern}`;
-  }
+  const own = sectionOf(element, reader);
+  // The other sections are styles this one maps to, each with the numbers it takes; this one takes the rest.
+  const maps = kids(element, NS.style, 'map').map((map) => ({
+    when: /value\(\)\s*(<=|>=|!=|<|>|=)\s*(-?[\d.]+)/.exec(attr(map, NS.style, 'condition') ?? ''),
+    text: patternOf(styles, attr(map, NS.style, 'apply-style-name'), reader, depth + 1),
+  })).filter((map) => map.when);
+  // Positive, negative and zero need no condition written out.
+  const usual = ['>=0', '>0', '>0|<0', '>0|<0|=0'].includes(maps.map(({ when }) => `${when[1]}${Number(when[2])}`).join('|'));
+  const pattern = maps.length === 0 ? own || (depth > 0 ? own : null)
+    : [...maps.map(({ when, text }) => `${usual ? '' : `[${when[1].replace('!=', '<>')}${when[2]}]`}${text ?? 'General'}`), own ?? 'General'].join(';');
   reader.patterns.set(name, pattern);
   return pattern;
 }
 
 function sectionOf(element, reader) {
   const kind = element.localName;
-  if (kind === 'boolean-style' || kind === 'text-style') return null;
+  if (kind === 'boolean-style') return null;
+  const clock = kind === 'date-style' || kind === 'time-style';
   let out = '';
   const quote = (text) => {
     if (!text) return '';
-    return /^[\s/\-:()$€£¥+]+$/.test(text) ? text : `"${text.replace(/"/g, '')}"`;
+    return /^[\s/\-:()$€£¥+]+$/.test(text) || (clock && /^[\s/\-:.,]+$/.test(text)) ? text : `"${text.replace(/"/g, '')}"`;
+  };
+  let overflow = kind === 'time-style' && element.getAttributeNS(NS.number, 'truncate-on-overflow') === 'false';
+  const elapsed = (code) => {
+    const out = overflow ? `[${code}]` : code;
+    overflow = false;
+    return out;
   };
   for (const part of kids(element)) {
     if (part.namespaceURI !== NS.number) continue;
@@ -579,9 +701,23 @@ function sectionOf(element, reader) {
         const digits = '0'.repeat(integers).padStart(4, '#');
         const whole = grouping ? `${digits.slice(0, -3)},${digits.slice(-3)}` : '0'.repeat(integers);
         const fraction = decimals > 0 ? `.${'0'.repeat(minDecimals)}${'#'.repeat(decimals - minDecimals)}` : '';
-        out += `${whole}${fraction}`;
+        const scale = Math.round(Math.log(Number(attr(part, NS.number, 'display-factor') ?? 1)) / Math.log(1000));
+        // Text between the digits, as in 000-00-0000, by how many digits come after it.
+        const inside = kids(part, NS.number, 'embedded-text').map((e) => ({ at: Number(attr(e, NS.number, 'position') ?? 0), text: e.textContent }));
+        if (inside.length) {
+          const places = Math.max(integers, ...inside.map((e) => e.at + 1));
+          let shown = '';
+          for (let left = places; left > 0; left -= 1) {
+            shown += left > Number(attr(part, NS.number, 'min-integer-digits') ?? 1) ? '#' : '0';
+            for (const e of inside) if (e.at === left - 1 && left > 1) shown += quote(e.text);
+          }
+          out += shown;
+          break;
+        }
+        out += `${whole}${fraction}${scale > 0 ? ','.repeat(scale) : ''}`;
         break;
       }
+      case 'text-content': out += '@'; break;
       case 'scientific-number': {
         const decimals = Number(attr(part, NS.number, 'decimal-places') ?? 2);
         const digits = Number(attr(part, NS.number, 'min-exponent-digits') ?? 2);
@@ -589,10 +725,13 @@ function sectionOf(element, reader) {
         break;
       }
       case 'fraction':
-        reader.losses.add('Numbers shown as fractions, shown as decimals');
-        out += '0.00';
+        {
+          const count = (name) => Number(attr(part, NS.number, name) ?? 0);
+          const integers = attr(part, NS.number, 'min-integer-digits');
+          out += `${integers === null ? '' : `${'0'.repeat(Number(integers)) || '#'} `}${'?'.repeat(Math.max(1, count('min-numerator-digits')))}/${attr(part, NS.number, 'denominator-value') ?? '?'.repeat(Math.max(1, count('min-denominator-digits')))}`;
+        }
         break;
-      case 'currency-symbol': out += quote(part.textContent); break;
+      case 'currency-symbol': out += part.textContent ? `[$${part.textContent.replace(/[\]"-]/g, '')}]` : ''; break;
       case 'text': out += kind === 'percentage-style' && part.textContent === '%' ? '%' : quote(part.textContent); break;
       case 'day': out += long ? 'dd' : 'd'; break;
       case 'month':
@@ -601,23 +740,23 @@ function sectionOf(element, reader) {
         break;
       case 'year': out += long ? 'yyyy' : 'yy'; break;
       case 'day-of-week': out += long ? 'dddd' : 'ddd'; break;
-      case 'hours':
-        if (element.getAttributeNS(NS.number, 'truncate-on-overflow') === 'false') reader.losses.add('Times counted past 24 hours, shown within a day');
-        out += long ? 'hh' : 'h';
+      // A time that runs past its day, as a duration does, keeps counting its first part.
+      case 'hours': out += elapsed(long ? 'hh' : 'h'); break;
+      case 'minutes': out += elapsed(long ? 'mm' : 'm'); break;
+      case 'seconds': {
+        const tenths = Number(attr(part, NS.number, 'decimal-places') ?? 0);
+        out += `${elapsed(long ? 'ss' : 's')}${tenths > 0 ? `.${'0'.repeat(tenths)}` : ''}`;
         break;
-      case 'minutes': out += long ? 'mm' : 'm'; break;
-      case 'seconds': out += long ? 'ss' : 's'; break;
-      case 'am-pm':
-        reader.losses.add('Times with AM and PM, shown on 24 hours');
-        break;
+      }
+      case 'am-pm': out += 'AM/PM'; break;
       default: break;
     }
   }
   if (kind === 'percentage-style' && !out.includes('%')) out += '%';
-  return out || null;
+  return out;
 }
 
-/** Frozen rows and columns, from the view settings LibreOffice keeps per sheet. */
+/** Frozen rows and columns and split windows, from the view settings LibreOffice keeps per sheet. */
 function readFrozen(source) {
   const frozen = new Map();
   let doc = null;
@@ -639,7 +778,29 @@ function readFrozen(source) {
       const items = new Map(kids(entry, configNS, 'config-item').map((item) => [item.getAttributeNS(configNS, 'name'), item.textContent]));
       const cols = items.get('HorizontalSplitMode') === '2' ? Number(items.get('HorizontalSplitPosition') ?? 0) : 0;
       const rows = items.get('VerticalSplitMode') === '2' ? Number(items.get('VerticalSplitPosition') ?? 0) : 0;
-      if (cols > 0 || rows > 0) frozen.set(entry.getAttributeNS(configNS, 'name'), { rows, cols });
+      // A split keeps its place in pixels, and in twips where LibreOffice wrote those too.
+      const size = (axis) => {
+        if (items.get(`${axis}SplitMode`) !== '1') return 0;
+        const twips = Number(items.get(`${axis}SplitPositionTwips`));
+        return Math.round(Number.isFinite(twips) && twips > 0 ? twips / 15 : Number(items.get(`${axis}SplitPosition`) ?? 0)) || 0;
+      };
+      const index = (name) => Math.max(0, Math.round(Number(items.get(name) ?? 0)) || 0);
+      const split = { x: size('Horizontal'), y: size('Vertical'), top: index('PositionTop'), left: index('PositionLeft') };
+      const view = {};
+      if (cols > 0 || rows > 0) view.frozen = { rows, cols };
+      if (split.x > 0 || split.y > 0) view.split = split;
+      // Grid's own slicers and named sheet views; a broken list is left out, as a file from elsewhere could hold anything.
+      for (const [name, field] of [['GrtSlicers', 'slicers'], ['GrtSheetViews', 'sheetViews']]) {
+        const text = items.get(name);
+        if (!text || text.length >= 1_000_000) continue;
+        try {
+          const list = JSON.parse(text);
+          if (Array.isArray(list)) view[field] = list;
+        } catch {
+          // Left out.
+        }
+      }
+      if (view.frozen || view.split || view.slicers || view.sheetViews) frozen.set(entry.getAttributeNS(configNS, 'name'), view);
     }
   }
   return frozen;
@@ -656,8 +817,11 @@ export function writeOds(document, { flat = false } = {}) {
   const losses = new Losses();
   if ((document.sheets ?? []).some((sheet) => Object.values(sheet.cells ?? {}).some((cell) => cell?.rd))) losses.add('Cells marked to be covered, written in full: File, Export As, Redacted Export makes a copy without them');
   const writer = {
-    cellStyles: new Map(), dataStyles: new Map(), columnStyles: new Map(), rowStyles: new Map(), pages: new Map(),
+    losses, cellStyles: new Map(), dataStyles: new Map(), columnStyles: new Map(), rowStyles: new Map(), pages: new Map(),
   };
+  if (document.structure && !document.structure.odf?.key && (document.structure.office?.hash || document.structure.legacy)) {
+    losses.add('A structure password from an Excel file, which an ODS file cannot keep: the structure stays protected without it');
+  }
   const gridStyles = document.styles ?? {};
 
   writer.namedStyles = new Map();
@@ -673,9 +837,15 @@ export function writeOds(document, { flat = false } = {}) {
   const drawNamed = new Map();
   const drawIds = new Map();
   const pictures = new Map();
+  const media = new Map();
+  let controlCount = 0;
   const drawCtx = (sheet) => ({
     sheetName: sheet.name ?? 'Sheet1',
     losses,
+    controlBase: () => controlCount,
+    controlsWritten: (n) => { controlCount += n; },
+    design: document.formOptions?.openInDesign === true,
+    autoFocus: document.formOptions?.autoFocus === true,
     style: (props) => {
       const key = JSON.stringify(props);
       if (!drawStyles.has(key)) drawStyles.set(key, tag('style:style', { 'style:name': `gr${drawStyles.size + 1}`, 'style:family': 'graphic' }, tag('style:graphic-properties', props)));
@@ -683,6 +853,15 @@ export function writeOds(document, { flat = false } = {}) {
     },
     named: (kind, name, xml) => drawNamed.set(`${kind}:${name}`, xml),
     odfId: (id) => { if (!drawIds.has(id)) drawIds.set(id, `shape${drawIds.size + 1}`); return drawIds.get(id); },
+    media: (o) => {
+      const m = cleanMedia(o.media);
+      if (m.link) return m.link;
+      const data = fromDataUrl(m.resource);
+      if (!data) { losses.add('Sounds and films whose file was missing'); return null; }
+      if (flat) { losses.add('Sounds and films, which a flat file cannot hold'); return null; }
+      if (!media.has(m.resource)) media.set(m.resource, { name: `Media/media${media.size + 1}.${Object.entries(MEDIA_TYPES).find(([, t]) => t === m.mime)?.[0] ?? 'bin'}`, bytes: data.bytes, type: m.mime });
+      return media.get(m.resource).name;
+    },
     picture: (resource) => {
       const data = fromDataUrl(resource);
       if (!data) { losses.add('Pictures whose file was missing'); return null; }
@@ -690,15 +869,15 @@ export function writeOds(document, { flat = false } = {}) {
       return pictures.get(resource).name;
     },
   });
-  const tables = sheetList.map((sheet, i) => {
+  const tables = sheetList.flatMap((sheet, i) => {
     const own = (document.charts ?? []).filter((chart) => chartSheetIndex(chart, sheetList) === i);
     const { shapes, files } = writeOdsCharts(sheet, own, objectNumber, { flat });
     objectNumber += own.length;
     chartFiles.push(...files);
     const drawn = (document.drawings ?? []).filter((o) => chartSheetIndex(o, sheetList) === i);
-    const { page, cells } = drawn.length ? writeOdsDrawings(sheet, drawn, drawCtx(sheet)) : { page: [], cells: new Map() };
+    const { page, cells, forms } = drawn.length ? writeOdsDrawings(sheet, drawn, drawCtx(sheet)) : { page: [], cells: new Map(), forms: null };
     const allShapes = shapes || page.length ? tag('table:shapes', {}, ...(shapes?.children ?? []), ...page) : null;
-    return writeTable(sheet, gridStyles, writer, validations.names[i], allShapes, cells);
+    return [writeTable(sheet, gridStyles, writer, validations.names[i], [forms, allShapes], cells), ...scenarioTables(sheet, sheetList, gridStyles, writer)];
   });
   if (flat && pictures.size) {
     // A flat file carries its pictures inside the elements that show them.
@@ -713,7 +892,7 @@ export function writeOds(document, { flat = false } = {}) {
     for (const table of tables) inline(table);
   }
   const named = namedExpressions(document.names ?? {});
-  const pivots = writeOdsPivots(sheetList, losses);
+  const pivots = writeOdsPivots(sheetList, losses, (s) => gridStyles[s]?.format ?? null);
   const ranges = databaseRanges(document.sheets ?? []);
   const pages = [...writer.pages.values()];
   const automatic = [
@@ -728,6 +907,9 @@ export function writeOds(document, { flat = false } = {}) {
   const masters = pages.length > 0 ? tag('office:master-styles', {}, pages.map((page) => page.master)) : null;
   const settings = settingsXml(document.sheets ?? []);
   // Wildcards, not regular expressions, in conditions such as COUNTIF(A1:A9;"ap*"), as Grid reads them.
+  const ids = (document.sheets ?? []).map((sheet) => sheet.id);
+  const tracked = writeOdsChanges(document.changes, (id) => ids.indexOf(id), (lock) => odfProtectionAttributes(lock, 'table:protected'));
+  const dc = tracked ? { 'xmlns:dc': 'http://purl.org/dc/elements/1.1/' } : {};
   const calculation = tag('table:calculation-settings', {
     'table:automatic-find-labels': 'false', 'table:use-regular-expressions': 'false', 'table:use-wildcards': 'true',
   });
@@ -743,30 +925,37 @@ export function writeOds(document, { flat = false } = {}) {
   };
   if (!flat) for (const entry of writer.commonStyles.values()) addData(entry.data);
   const named_styles = [...[...commonData].reverse(), ...[...writer.commonStyles.values(), ...writer.namedStyles.values()].map((entry) => entry.element), ...drawNamed.values()];
-  const commonStyles = named_styles.length
-    ? tag('office:styles', {}, tag('style:style', { 'style:name': 'Default', 'style:family': 'table-cell' }), named_styles) : null;
+  const [lang, country] = String(document.language ?? '').split('-');
+  const defaultStyle = /^[a-z]{2,3}$/.test(lang ?? '') ? tag('style:default-style', { 'style:family': 'table-cell' },
+    tag('style:text-properties', { 'fo:language': lang, 'fo:country': /^[A-Z]{2}$/.test(country ?? '') ? country : 'none' })) : null;
+  const theme = themeElement(document.theme);
+  const commonStyles = named_styles.length || defaultStyle || theme
+    ? tag('office:styles', {}, defaultStyle, tag('style:style', { 'style:name': 'Default', 'style:family': 'table-cell' }), named_styles, theme) : null;
 
   if (flat) {
+    if (document.versions?.length) losses.add('Versions, which a flat file cannot hold');
     const root = tag('office:document', {
-      ...ROOT_NAMESPACES, 'xmlns:calcext': NS.calcext, 'xmlns:tableooo': TABLEOOO, 'xmlns:config': CONFIG, 'office:version': ODF_VERSION, 'office:mimetype': MIMETYPES.spreadsheet,
+      ...ROOT_NAMESPACES, ...dc, 'xmlns:calcext': NS.calcext, 'xmlns:loext': NS.loext, 'xmlns:tableooo': TABLEOOO, 'xmlns:form': NS.form, 'xmlns:formx': FORMX, 'xmlns:ooo': 'http://openoffice.org/2004/office', 'xmlns:config': CONFIG, 'office:version': ODF_VERSION, 'office:mimetype': MIMETYPES.spreadsheet,
     },
     settings ? tag('office:settings', {}, settings) : null,
     commonStyles,
     tag('office:automatic-styles', {}, automatic, layouts),
     masters,
-    tag('office:body', {}, tag('office:spreadsheet', {}, calculation, validations.element, ...[tables].flat(), named, ranges, pivots)));
+    tag('office:body', {}, tag('office:spreadsheet', odfProtectionAttributes(document.structure, 'table:structure-protected'), tracked, calculation, validations.element, ...[tables].flat(), named, ranges, pivots)));
     return { text: xmlDocument(root), losses };
   }
 
-  const content = tag('office:document-content', { ...ROOT_NAMESPACES, 'xmlns:calcext': NS.calcext, 'xmlns:tableooo': TABLEOOO, 'office:version': ODF_VERSION },
+  const content = tag('office:document-content', { ...ROOT_NAMESPACES, ...dc, 'xmlns:calcext': NS.calcext, 'xmlns:loext': NS.loext, 'xmlns:tableooo': TABLEOOO, 'xmlns:form': NS.form, 'xmlns:formx': FORMX, 'xmlns:ooo': 'http://openoffice.org/2004/office', 'office:version': ODF_VERSION },
     tag('office:automatic-styles', {}, automatic),
-    tag('office:body', {}, tag('office:spreadsheet', {}, calculation, validations.element, ...[tables].flat(), named, ranges, pivots)));
+    tag('office:body', {}, tag('office:spreadsheet', odfProtectionAttributes(document.structure, 'table:structure-protected'), tracked, calculation, validations.element, ...[tables].flat(), named, ranges, pivots)));
   const files = [{ name: 'content.xml', data: xmlDocument(content), mediaType: 'text/xml' }, ...chartFiles,
-    ...[...pictures.values()].map((p) => ({ name: p.name, data: p.bytes, mediaType: p.type }))];
-  if (masters || named_styles.length) {
+    ...[...pictures.values()].map((p) => ({ name: p.name, data: p.bytes, mediaType: p.type })),
+    // Sounds and films are compressed already, so they are stored as they are.
+    ...[...media.values()].map((p) => ({ name: p.name, data: p.bytes, mediaType: p.type, store: true }))];
+  if (masters || commonStyles) {
     files.push({
       name: 'styles.xml',
-      data: xmlDocument(tag('office:document-styles', { ...ROOT_NAMESPACES, 'office:version': ODF_VERSION },
+      data: xmlDocument(tag('office:document-styles', { ...ROOT_NAMESPACES, 'xmlns:loext': NS.loext, 'office:version': ODF_VERSION },
         commonStyles,
         tag('office:automatic-styles', {}, layouts), masters)),
       mediaType: 'text/xml',
@@ -775,11 +964,15 @@ export function writeOds(document, { flat = false } = {}) {
   if (settings) {
     files.push({
       name: 'settings.xml',
-      data: xmlDocument(tag('office:document-settings', { 'xmlns:office': NS.office, 'xmlns:config': CONFIG, 'office:version': ODF_VERSION },
+      // LibreOffice reads the set's name as a prefixed name, so without the ooo namespace it skips the whole view.
+      data: xmlDocument(tag('office:document-settings', {
+        'xmlns:office': NS.office, 'xmlns:config': CONFIG, 'xmlns:ooo': 'http://openoffice.org/2004/office', 'office:version': ODF_VERSION,
+      },
         tag('office:settings', {}, settings))),
       mediaType: 'text/xml',
     });
   }
+  files.push(...versionFiles(document.versions));
   return { entries: odfPackage(MIMETYPES.spreadsheet, files), losses };
 }
 
@@ -816,6 +1009,13 @@ function writeTable(sheet, gridStyles, writer, validations = [], shapes = null, 
   for (const c of colBreaks) maxCol = Math.max(maxCol, c);
   const header = print.repeatRows;
   if (header) maxRow = Math.max(maxRow, header.bottom);
+  // Groups of the outline start and end on lines of their own, so no repeated line crosses their edge.
+  const rowGroups = sheet.groups?.rows ?? [];
+  const colGroups = sheet.groups?.cols ?? [];
+  const rowEdges = new Set(rowGroups.flatMap((g) => [g.start, g.end + 1]));
+  const colEdges = new Set(colGroups.flatMap((g) => [g.start, g.end + 1]));
+  for (const g of rowGroups) maxRow = Math.max(maxRow, g.end);
+  for (const g of colGroups) maxCol = Math.max(maxCol, Math.min(g.end, 1023));
 
   const hiddenCols = new Set(Object.entries(sheet.cols ?? {}).filter(([, v]) => v?.hidden).map(([c]) => Number(c)));
   const hiddenRows = new Set(Object.entries(sheet.rows ?? {}).filter(([, v]) => v?.hidden).map(([r]) => Number(r)));
@@ -850,12 +1050,12 @@ function writeTable(sheet, gridStyles, writer, validations = [], shapes = null, 
   for (let c = 0; c <= Math.max(maxCol, 0);) {
     const width = widthOf(c);
     let run = 1;
-    while (c + run <= maxCol && widthOf(c + run) === width && !colBreaks.has(c + run) && hiddenCols.has(c + run) === hiddenCols.has(c)) run += 1;
-    columns.push(tag('table:table-column', {
+    while (c + run <= maxCol && widthOf(c + run) === width && !colBreaks.has(c + run) && !colEdges.has(c + run) && hiddenCols.has(c + run) === hiddenCols.has(c)) run += 1;
+    columns.push({ at: c, element: tag('table:table-column', {
       'table:style-name': columnStyle(width, colBreaks.has(c), writer),
       'table:number-columns-repeated': run > 1 ? String(run) : null,
       'table:visibility': hiddenCols.has(c) ? 'collapse' : null,
-    }));
+    }) });
     c += run;
   }
 
@@ -868,7 +1068,7 @@ function writeTable(sheet, gridStyles, writer, validations = [], shapes = null, 
     byRow.get(row)[col] = cell;
   }
   const marked = (r) => heights.has(r) || rowBreaks.has(r) || (header && (r === header.top || r === header.bottom + 1))
-    || rowVisibility(r) !== null || inMerge(r) || byRow.has(r) || anchoredRows.has(r);
+    || rowVisibility(r) !== null || inMerge(r) || byRow.has(r) || anchoredRows.has(r) || rowEdges.has(r);
   const childrenOf = (r, rowCells) => {
     const children = [];
     for (let c = 0; c <= maxCol;) {
@@ -923,19 +1123,122 @@ function writeTable(sheet, gridStyles, writer, validations = [], shapes = null, 
   if (rows.length === 0) rows.push({ at: 0, element: tag('table:table-row', {}, tag('table:table-cell', {})) });
 
   const inHeader = (row) => header && row.at >= header.top && row.at <= header.bottom;
+  // A group that crosses the rows repeated on each page is left out, as ODF cannot hold both.
+  const within = (low, high) => rowGroups.filter((g) => g.start >= low && g.end <= high);
   const body = header
     ? [
-      ...rows.filter((row) => row.at < header.top).map((row) => row.element),
+      ...nestLines(rows.filter((row) => row.at < header.top), within(0, header.top - 1), 'table:table-row-group'),
       tag('table:table-header-rows', {}, rows.filter(inHeader).map((row) => row.element)),
-      ...rows.filter((row) => row.at > header.bottom).map((row) => row.element),
+      ...nestLines(rows.filter((row) => row.at > header.bottom), within(header.bottom + 1, Infinity), 'table:table-row-group'),
     ]
-    : rows.map((row) => row.element);
+    : nestLines(rows, rowGroups, 'table:table-row-group');
+  if (header && within(0, header.top - 1).length + within(header.bottom + 1, Infinity).length < rowGroups.length) {
+    writer.losses.add('Groups of rows that cross the rows repeated on each page, left out');
+  }
 
+  const protection = sheet.protection ? odfProtection(sheet.protection, writer) : null;
   return tag('table:table', {
     'table:name': sheet.name ?? 'Sheet1',
-    'table:style-name': sheet.print || sheet.hidden || sheet.tab ? tableStyle(print, writer, sheet) : null,
+    'table:style-name': sheet.print || sheet.hidden || sheet.tab || sheet.rightToLeft ? tableStyle(print, writer, sheet) : null,
+    ...odfProtectionAttributes(sheet.protection?.lock, 'table:protected'),
     'table:print-ranges': print.area ? odfArea(sheet.name ?? 'Sheet1', print.area) : null,
-  }, shapes, columns, body, writeOdsConditions(sheet.name ?? 'Sheet1', sheet.conditions, (look) => namedStyle(look, writer)));
+  }, protection, shapes, nestLines(columns, colGroups, 'table:table-column-group'), body, writeOdsConditions(sheet.name ?? 'Sheet1', sheet.conditions, (look) => namedStyle(look, writer)),
+  writeOdsSparklines(sheet.name ?? 'Sheet1', sheet.sparklines));
+}
+
+/** Tools › Scenarios as LibreOffice keeps them: a table after its sheet for each, holding the scenario's cells. */
+function scenarioTables(sheet, sheetList, gridStyles, writer) {
+  const taken = new Set(sheetList.map((x) => String(x.name ?? '').toLowerCase()));
+  return (sheet.scenarios ?? []).map((scenario) => {
+    let name = scenario.name;
+    for (let n = 2; taken.has(name.toLowerCase()); n += 1) name = `${scenario.name}_${n}`;
+    taken.add(name.toLowerCase());
+    const table = writeTable({ name, cells: scenario.cells, cols: {}, rows: {} }, gridStyles, writer);
+    table.children.unshift(tag('table:scenario', {
+      'table:display-border': scenario.border ? 'true' : 'false',
+      'table:border-color': scenario.color,
+      'table:copy-back': scenario.copyBack ? 'true' : 'false',
+      'table:copy-styles': 'false',
+      'table:protected': scenario.protect ? 'true' : 'false',
+      'table:is-active': scenario.active ? 'true' : 'false',
+      'table:scenario-ranges': scenario.areas.map((a) => odfArea(name, a)).join(' '),
+      'table:comment': scenario.comment || null,
+    }));
+    return table;
+  });
+}
+
+/** A scenario table read back onto the sheet before it. */
+function readScenario(table, reader, frozen) {
+  const info = kid(table, NS.table, 'scenario');
+  const read = readTable(table, reader, frozen);
+  const areas = splitOutsideQuotes(attr(info, NS.table, 'scenario-ranges') ?? '', ' ').map(readAddress).filter(Boolean).map((x) => x.area);
+  const cells = {};
+  for (const [at, cell] of Object.entries(read.cells)) cells[at] = cell.f !== undefined ? { f: cell.f, v: cell.v } : { v: cell.v };
+  return {
+    name: read.name, areas, cells,
+    comment: attr(info, NS.table, 'comment') ?? '',
+    color: attr(info, NS.table, 'border-color') ?? '#c0c0c0',
+    border: attr(info, NS.table, 'display-border') !== 'false',
+    copyBack: attr(info, NS.table, 'copy-back') !== 'false',
+    protect: attr(info, NS.table, 'protected') !== 'false',
+    active: attr(info, NS.table, 'is-active') === 'true',
+  };
+}
+
+/**
+ * Lines wrapped in the groups of the outline, the outer groups holding the inner ones.
+ * @param {{at: number, element: object}[]} items lines in order, each starting at a line
+ * @param {{start: number, end: number, hidden?: boolean}[]} groups
+ */
+function nestLines(items, groups, name) {
+  const outer = groups.filter((g) => !groups.some((o) => o !== g && o.start <= g.start && o.end >= g.end && (o.start < g.start || o.end > g.end || groups.indexOf(o) < groups.indexOf(g))));
+  const out = [];
+  for (let i = 0; i < items.length;) {
+    const group = outer.find((g) => items[i].at >= g.start && items[i].at <= g.end);
+    if (!group) {
+      out.push(items[i].element);
+      i += 1;
+      continue;
+    }
+    const inside = [];
+    while (i < items.length && items[i].at <= group.end) inside.push(items[i++]);
+    const inner = groups.filter((g) => g !== group && g.start >= group.start && g.end <= group.end);
+    out.push(tag(name, { 'table:display': group.hidden ? 'false' : null }, nestLines(inside, inner, name)));
+  }
+  return out;
+}
+
+/** The groups of the outline, from the row or column groups that hold the lines. */
+function readGroups(table, kind) {
+  const groups = [];
+  let at = 0;
+  const limit = kind === 'row' ? ROW_LIMIT : COLUMN_LIMIT;
+  const walk = (element, depth) => {
+    for (const child of kids(element)) {
+      if (child.namespaceURI !== NS.table) continue;
+      if (child.localName === `table-${kind}`) at += Number(attr(child, NS.table, `number-${kind}s-repeated`) ?? 1);
+      else if (child.localName === `table-${kind}-group`) {
+        const start = at;
+        walk(child, depth + 1);
+        if (at > start && start < limit && depth < 7 && groups.length < 10_000) {
+          groups.push({ start, end: Math.min(at, limit) - 1, ...(attr(child, NS.table, 'display') === 'false' ? { hidden: true } : {}) });
+        }
+      } else if ([`table-${kind}s`, `table-header-${kind}s`].includes(child.localName)) walk(child, depth);
+    }
+  };
+  walk(table, 0);
+  return groups.sort((a, b) => a.start - b.start || b.end - a.end);
+}
+
+/** What a protected sheet still allows, in LibreOffice's element; a password only Excel's hash can check is lost. */
+function odfProtection(protection, writer) {
+  if (protection.lock && !protection.lock.odf?.key && (protection.lock.office?.hash || protection.lock.legacy)) {
+    writer.losses.add('A sheet password from an Excel file, which an ODS file cannot keep: the sheet stays protected without it');
+  }
+  const settings = {};
+  for (const [name, local] of Object.entries(ODF_ALLOWS)) settings[`loext:${local}`] = String(Boolean(protection.allow?.[name]));
+  return tag('loext:table-protection', settings);
 }
 
 /** A named cell style for a conditional format's look, as LibreOffice applies them by name. */
@@ -988,18 +1291,30 @@ function databaseRanges(sheets) {
       }
     }
     const ors = Object.values(filter.columns ?? {}).some((rule) => rule.join === 'or');
+    const advanced = filter.advanced;
+    // An advanced filter names the range its criteria are read from, as Calc writes it.
+    const filterAttributes = advanced ? {
+      'table:condition-source-range-address': odfArea(advanced.sheet ?? sheet.name ?? 'Sheet1', advanced.criteria),
+      'table:case-sensitive': advanced.caseSensitive ? 'true' : null, 'table:display-duplicates': advanced.unique ? 'false' : null,
+    } : {};
     return tag('table:database-range', {
       'table:name': `__Anonymous_Sheet_DB__${i}`, 'table:target-range-address': odfArea(sheet.name ?? 'Sheet1', filter.area),
-      'table:display-filter-buttons': 'true',
-    }, conditions.length ? tag('table:filter', {}, conditions.length > 1 ? tag(ors ? 'table:filter-or' : 'table:filter-and', {}, conditions) : conditions) : null);
+      'table:display-filter-buttons': advanced ? null : 'true',
+    }, conditions.length || advanced ? tag('table:filter', filterAttributes, conditions.length > 1 ? tag(ors ? 'table:filter-or' : 'table:filter-and', {}, conditions) : conditions) : null);
   }).filter(Boolean);
+  // Data, Define Range: the named ones, with whether the first row holds the labels.
+  for (const sheet of sheets) {
+    for (const d of sheet.databases ?? []) {
+      ranges.push(tag('table:database-range', { 'table:name': d.name, 'table:target-range-address': odfArea(sheet.name ?? 'Sheet1', d.area), 'table:contains-header': d.header === false ? 'false' : null }));
+    }
+  }
   return ranges.length ? tag('table:database-ranges', {}, ranges) : null;
 }
 
 /** A sheet's page, as a table style pointing at a master page of its own kind. */
 function tableStyle(print, writer, sheet) {
   const tab = /^#[0-9a-f]{6}$/i.test(sheet.tab ?? '') ? sheet.tab : null;
-  const key = JSON.stringify([print.size, print.width, print.height, print.orientation, print.margin, print.fitWidth, print.gridlines, print.labels, print.header, print.footer, Boolean(sheet.hidden), tab]);
+  const key = JSON.stringify([print.size, print.width, print.height, print.orientation, print.margin, print.fitWidth, print.gridlines, print.labels, print.header, print.footer, Boolean(sheet.hidden), tab, Boolean(sheet.rightToLeft)]);
   if (!writer.pages.has(key)) {
     const n = writer.pages.size + 1;
     const paper = paperOf(print);
@@ -1026,7 +1341,7 @@ function tableStyle(print, writer, sheet) {
         tag('style:footer', {}, centred(...odfBandParts(print.footer ?? 'Page &P of &N', tag))),
       ] : null);
     const style = tag('style:style', { 'style:name': `ta${n}`, 'style:family': 'table', 'style:master-page-name': `GRT_Page_${n}` },
-      tag('style:table-properties', { 'table:display': sheet.hidden ? 'false' : 'true', 'style:writing-mode': 'lr-tb', 'tableooo:tab-color': tab }));
+      tag('style:table-properties', { 'table:display': sheet.hidden ? 'false' : 'true', 'style:writing-mode': sheet.rightToLeft ? 'rl-tb' : 'lr-tb', 'tableooo:tab-color': tab }));
     writer.pages.set(key, { style, layout, master });
   }
   return writer.pages.get(key).style.attrs['style:name'];
@@ -1150,10 +1465,12 @@ function lookProperties(look, writer) {
   if (look.color) text['fo:color'] = look.color;
   if (look.font) text['fo:font-family'] = /\s/.test(look.font) ? `'${look.font}'` : look.font;
   if (look.size) text['fo:font-size'] = `${look.size}pt`;
+  if (look.hyphenate) text['fo:hyphenate'] = 'true';
   const cell = {};
   if (look.bg) cell['fo:background-color'] = look.bg;
   if (look.valign) cell['style:vertical-align'] = look.valign;
   if (look.wrap) cell['fo:wrap-option'] = 'wrap';
+  if (look.unlocked || look.hideFormula) cell['style:cell-protect'] = `${look.unlocked ? '' : 'protected '}${look.hideFormula ? 'formula-hidden' : ''}`.trim() || 'none';
   if (look.rotate) cell['style:rotation-angle'] = String((look.rotate + 360) % 360);
   for (const side of SIDES) {
     const border = borderToOdf(look.borders?.[side]);
@@ -1200,28 +1517,39 @@ function cellStyle(name, style, writer, gridStyles) {
   return styleName;
 }
 
-/** A pattern as an ODF data style; sections become mapped styles, as LibreOffice writes them. */
+/** A pattern as an ODF data style; its sections become mapped styles, as LibreOffice writes them. */
 function dataStyle(pattern, writer) {
   if (writer.dataStyles.has(pattern)) return writer.dataStyles.get(pattern).name;
   const sections = splitSections(pattern);
   const name = `N${writer.dataStyles.size + 1}`;
-  writer.dataStyles.set(pattern, { name, element: null });
-  if (sections.length > 1) {
-    const positive = dataStyle(sections[0], writer);
-    const main = sectionElement(sections[1], name);
-    main.children.push(tag('style:map', { 'style:condition': 'value()>=0', 'style:apply-style-name': positive }));
-    writer.dataStyles.get(pattern).element = main;
-  } else {
-    writer.dataStyles.get(pattern).element = sectionElement(sections[0], name);
-  }
+  const entry = { name, element: null };
+  writer.dataStyles.set(pattern, entry);
+  const usual = { 2: ['>=0'], 3: ['>0', '<0'], 4: ['>0', '<0', '=0'] }[sections.length];
+  const maps = sections.slice(0, -1).map((text, i) => {
+    const own = SECTION_CONDITION.exec(text);
+    return tag('style:map', {
+      'style:condition': `value()${own ? `${own[2].replace('<>', '!=')}${own[3]}` : usual[i]}`,
+      'style:apply-style-name': dataStyle(text.replace(SECTION_CONDITION, '$1'), writer),
+    });
+  });
+  entry.element = sectionElement(sections[sections.length - 1].replace(SECTION_CONDITION, '$1'), name, sections.length === 4);
+  entry.element.children.push(...maps);
   return name;
 }
+
+const SECTION_CONDITION = /^((?:\[[^\]]*\])*?)\[(<=|>=|<>|=|<|>)\s*(-?[\d.]+)\]/;
 
 function splitSections(pattern) {
   const out = [];
   let current = '';
   let quoted = false;
-  for (const c of pattern) {
+  for (let i = 0; i < pattern.length; i += 1) {
+    const c = pattern[i];
+    if (c === '\\' && !quoted) {
+      current += c + (pattern[i + 1] ?? '');
+      i += 1;
+      continue;
+    }
     if (c === '"') quoted = !quoted;
     if (c === ';' && !quoted) {
       out.push(current);
@@ -1229,11 +1557,18 @@ function splitSections(pattern) {
     } else current += c;
   }
   out.push(current);
-  return out.slice(0, 2);
+  return out.slice(0, 4);
 }
 
-function sectionElement(section, name) {
-  const pieces = [];
+/** What a section is made of besides text: the digits of a number, or the parts of a date. A letter of one means nothing in the other. */
+const NUMBER_CODE = /^((?:[#0?]+ +)?[#0?]+\/(?:[#0?]+|\d+)|[#0?][#0?,.]*(?:E[+-]0+)?|\.[#0?]+|%)/i;
+const DATE_CODE = /^(AM\/PM|A\/P|yyyy|yy|mmmm|mmm|mm|m|dddd|ddd|dd|d|hh|h|ss?(?:\.0+)?)/i;
+
+function sectionElement(section, name, forText = false) {
+  const bare = section.replace(/"[^"]*"?|\\.|\[[^\]]*\]|[_*]./g, '');
+  const numeric = /[#0?]/.test(bare.replace(/s\.0+/gi, ''));
+  const run0 = numeric ? NUMBER_CODE : DATE_CODE;
+  let pieces = [];
   let i = 0;
   const literal = (text) => {
     const last = pieces[pieces.length - 1];
@@ -1251,13 +1586,19 @@ function sectionElement(section, name) {
       i += 2;
     } else if (c === '[') {
       const end = section.indexOf(']', i);
+      const elapsed = /^\[(h+|m+|s+)\]/i.exec(section.slice(i));
+      if (elapsed) pieces.push({ code: elapsed[1], elapsed: true });
       const currency = /^\[\$([^-\]]*)/.exec(section.slice(i));
-      if (currency && currency[1]) literal(currency[1]);
+      // A currency stays a currency symbol, so LibreOffice treats the cells as money.
+      if (currency && currency[1]) pieces.push({ currency: currency[1] });
       i = end === -1 ? section.length : end + 1;
     } else if (c === '_' || c === '*') {
       i += 2;
+    } else if (c === '@') {
+      pieces.push({ text: true });
+      i += 1;
     } else {
-      const run = /^(yyyy|yy|mmmm|mmm|mm|m|dddd|ddd|dd|d|hh|h|ss|s|[#0?,.]+(?:E[+-]0+)?|%)/i.exec(section.slice(i));
+      const run = run0.exec(section.slice(i));
       if (run) {
         pieces.push({ code: run[0] });
         i += run[0].length;
@@ -1267,9 +1608,13 @@ function sectionElement(section, name) {
       }
     }
   }
+  if (forText || pieces.some((p) => p.text)) {
+    return tag('number:text-style', { 'style:name': name }, pieces.map((p) => (p.text ? tag('number:text-content') : tag('number:text', {}, p.literal ?? p.currency ?? p.code))));
+  }
+  pieces = withMask(pieces);
 
   const codes = pieces.filter((p) => p.code).map((p) => p.code).join('');
-  const date = /[ymdhs]/i.test(codes) && !/[#0?]/.test(codes);
+  const date = !numeric && /[ymdhs]/i.test(codes);
   const percent = codes.includes('%');
   const children = [];
   pieces.forEach((piece, index) => {
@@ -1277,11 +1622,19 @@ function sectionElement(section, name) {
       children.push(tag('number:text', {}, piece.literal));
       return;
     }
+    if (piece.currency !== undefined) {
+      children.push(tag(date || percent ? 'number:text' : 'number:currency-symbol', {}, piece.currency));
+      return;
+    }
     const code = piece.code;
     if (date) {
       const lower = code.toLowerCase();
+      if (lower.includes('/')) {
+        children.push(tag('number:am-pm'));
+        return;
+      }
       const long = lower.length > 1;
-      const minutes = (lower === 'm' || lower === 'mm') && isMinute(pieces, index);
+      const minutes = (lower === 'm' || lower === 'mm') && (piece.elapsed || isMinute(pieces, index));
       if (lower[0] === 'y') children.push(tag('number:year', { 'number:style': lower.length > 2 ? 'long' : null }));
       else if (lower[0] === 'm' && !minutes) {
         children.push(tag('number:month', {
@@ -1292,16 +1645,29 @@ function sectionElement(section, name) {
       else if (lower[0] === 'd' && lower.length > 2) children.push(tag('number:day-of-week', { 'number:style': lower.length > 3 ? 'long' : null }));
       else if (lower[0] === 'd') children.push(tag('number:day', { 'number:style': long ? 'long' : null }));
       else if (lower[0] === 'h') children.push(tag('number:hours', { 'number:style': long ? 'long' : null }));
-      else if (lower[0] === 's') children.push(tag('number:seconds', { 'number:style': long ? 'long' : null }));
+      else if (lower[0] === 's') {
+        children.push(tag('number:seconds', { 'number:style': /^ss/.test(lower) ? 'long' : null, 'number:decimal-places': lower.includes('.') ? String(lower.split('.')[1].length) : null }));
+      }
       return;
     }
     if (code === '%') {
       children.push(tag('number:text', {}, '%'));
       return;
     }
+    if (code.includes('/')) {
+      const [, whole, above, below] = /^(?:([#0?]+) +)?([#0?]+)\/(.+)$/.exec(code);
+      children.push(tag('number:fraction', {
+        'number:min-integer-digits': whole === undefined ? null : String((whole.match(/0/g) ?? []).length),
+        'number:min-numerator-digits': String(above.length),
+        'number:min-denominator-digits': /[1-9]/.test(below) ? null : String(below.length),
+        'number:denominator-value': /[1-9]/.test(below) ? below : null,
+      }));
+      return;
+    }
     const scientific = /E[+-](0+)$/i.exec(code);
     const mantissa = scientific ? code.slice(0, scientific.index) : code;
-    const [whole, fraction = ''] = mantissa.split('.');
+    const thousands = (/,+$/.exec(mantissa)?.[0].length ?? 0) + (mantissa.includes('.') ? /,+(?=\.)/.exec(mantissa)?.[0].length ?? 0 : 0);
+    const [whole, fraction = ''] = mantissa.replace(/,+$|,+(?=\.)/g, '').split('.');
     const decimals = fraction.replace(/[^0#?]/g, '').length;
     const minDecimals = fraction.replace(/[^0]/g, '').length;
     const integers = Math.max(1, (whole.match(/0/g) ?? []).length);
@@ -1315,12 +1681,32 @@ function sectionElement(section, name) {
         'number:min-decimal-places': minDecimals !== decimals ? String(minDecimals) : null,
         'number:min-integer-digits': String(integers),
         'number:grouping': whole.includes(',') ? 'true' : null,
-      }));
+        'number:display-factor': thousands ? String(1000 ** thousands) : null,
+      }, (piece.inside ?? []).map((e) => tag('number:embedded-text', { 'number:position': String(e.at) }, e.text))));
     }
   });
 
-  const kind = date ? 'date-style' : percent ? 'percentage-style' : 'number-style';
-  return tag(`number:${kind}`, { 'style:name': name }, children);
+  const money = !date && !percent && pieces.some((p) => p.currency !== undefined);
+  // A time of day or a duration is a time style, which alone can count past its day.
+  const time = date && !pieces.some((p, index) => (p.code && /^[yd]/i.test(p.code)) || (/^m+$/i.test(p.code ?? '') && !p.elapsed && !isMinute(pieces, index)));
+  const kind = time ? 'time-style' : date ? 'date-style' : percent ? 'percentage-style' : money ? 'currency-style' : 'number-style';
+  return tag(`number:${kind}`, { 'style:name': name, 'number:truncate-on-overflow': pieces.some((p) => p.elapsed) ? 'false' : null }, children);
+}
+
+/** Digits with text between them, as in (000) 000-0000, as one number that holds the text. */
+function withMask(pieces) {
+  const digits = (p) => /^[#0?]+$/.test(p.code ?? '');
+  const first = pieces.findIndex(digits);
+  const last = pieces.findLastIndex(digits);
+  const run = pieces.slice(first, last + 1);
+  if (first === last || run.some((p) => p.literal === undefined && !digits(p)) || pieces.some((p) => /[.,%]/.test(p.code ?? ''))) return pieces;
+  const inside = [];
+  let code = '';
+  for (const p of run.reverse()) {
+    if (p.code) code = p.code + code;
+    else inside.push({ at: code.length, text: p.literal });
+  }
+  return [...pieces.slice(0, first), { code, inside: inside.reverse() }, ...pieces.slice(last + 1)];
 }
 
 function isMinute(pieces, index) {
@@ -1330,15 +1716,36 @@ function isMinute(pieces, index) {
 }
 
 function settingsXml(sheets) {
-  const frozen = sheets.filter((sheet) => sheet.frozen && (sheet.frozen.rows > 0 || sheet.frozen.cols > 0));
+  const isFrozen = (sheet) => sheet.frozen && (sheet.frozen.rows > 0 || sheet.frozen.cols > 0);
+  const isSplit = (sheet) => sheet.split && (sheet.split.x > 0 || sheet.split.y > 0);
+  const hasSlicers = (sheet) => sheet.slicers?.length > 0;
+  const hasViews = (sheet) => sheet.sheetViews?.length > 0;
+  const frozen = sheets.filter((sheet) => isFrozen(sheet) || isSplit(sheet) || hasSlicers(sheet) || hasViews(sheet));
   if (frozen.length === 0) return null;
   const item = (name, type, value) => tag('config:config-item', { 'config:name': name, 'config:type': type }, String(value));
+  // Grid's slicers and timelines, which LibreOffice has not got and leaves aside; the filters they set are kept as LibreOffice's own.
+  const slicerItem = (sheet) => [
+    hasSlicers(sheet) ? item('GrtSlicers', 'string', JSON.stringify(sheet.slicers)) : null,
+    hasViews(sheet) ? item('GrtSheetViews', 'string', JSON.stringify(sheet.sheetViews)) : null,
+  ];
+  // A split window, as LibreOffice keeps one: its place in pixels and the first line of each pane.
+  const splitItems = (sheet, { split } = sheet) => [
+    item('HorizontalSplitMode', 'short', split.x > 0 ? 1 : 0),
+    item('VerticalSplitMode', 'short', split.y > 0 ? 1 : 0),
+    item('HorizontalSplitPosition', 'int', split.x),
+    item('VerticalSplitPosition', 'int', split.y),
+    item('ActiveSplitRange', 'short', split.x > 0 && split.y > 0 ? 3 : split.y > 0 ? 2 : 1),
+    item('PositionLeft', 'int', split.left),
+    item('PositionRight', 'int', split.x > 0 ? paneStart(sheet, 'cols') : split.left),
+    item('PositionTop', 'int', split.top),
+    item('PositionBottom', 'int', split.y > 0 ? paneStart(sheet, 'rows') : split.top),
+  ];
   return tag('config:config-item-set', { 'config:name': 'ooo:view-settings' },
     tag('config:config-item-map-indexed', { 'config:name': 'Views' },
       tag('config:config-item-map-entry', {},
         item('ViewId', 'string', 'view1'),
         tag('config:config-item-map-named', { 'config:name': 'Tables' },
-          frozen.map((sheet) => tag('config:config-item-map-entry', { 'config:name': sheet.name },
+          frozen.map((sheet) => tag('config:config-item-map-entry', { 'config:name': sheet.name }, slicerItem(sheet), !isFrozen(sheet) && !isSplit(sheet) ? [] : isSplit(sheet) && !isFrozen(sheet) ? splitItems(sheet) : [
             item('HorizontalSplitMode', 'short', sheet.frozen.cols > 0 ? 2 : 0),
             item('VerticalSplitMode', 'short', sheet.frozen.rows > 0 ? 2 : 0),
             item('HorizontalSplitPosition', 'int', sheet.frozen.cols),
@@ -1347,5 +1754,5 @@ function settingsXml(sheets) {
             item('PositionLeft', 'int', 0),
             item('PositionRight', 'int', sheet.frozen.cols),
             item('PositionTop', 'int', 0),
-            item('PositionBottom', 'int', sheet.frozen.rows)))))));
+            item('PositionBottom', 'int', sheet.frozen.rows)]))))));
 }

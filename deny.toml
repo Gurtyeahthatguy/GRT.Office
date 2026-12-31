@@ -1,0 +1,35 @@
+# What cargo-deny accepts in the Rust dependencies of every GRT program; CI runs it on each crate.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
+[advisories]
+# Every known vulnerability fails; an unmaintained crate is named and fails too.
+version = 2
+yanked = "deny"
+ignore = [
+  # glib 0.18's VariantStrIter is unsound; the fix is in glib 0.20, which the GTK 3 bindings
+  # Tauri builds on cannot take. GRT never calls it: Dates builds one Variant for a notification.
+  { id = "RUSTSEC-2024-0429", reason = "VariantStrIter is never called; glib 0.20 needs GTK 4" },
+]
+
+[licenses]
+version = 2
+# Licences that let GRT stay MIT; MPL-2.0 is file by file, as THIRD-PARTY.md says.
+allow = [
+  "MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-3-Clause", "0BSD",
+  "CC0-1.0", "Unlicense", "Zlib", "Unicode-3.0", "MPL-2.0",
+]
+confidence-threshold = 0.9
+# libFuzzer's LLVM licence, in the fuzzers only, which no program ships.
+exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Crates come from crates.io only, never from a git repository.
+unknown-registry = "deny"
+unknown-git = "deny"

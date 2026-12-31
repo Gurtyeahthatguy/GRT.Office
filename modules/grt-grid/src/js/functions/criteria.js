@@ -70,7 +70,28 @@ export function wildcardFind(text, units) {
   return -1;
 }
 
+/** A date written as year-month-day, with a time or without, as the serial a cell holds; null when it is none. */
+function dateText(text) {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(text.trim());
+  if (!m) return null;
+  const at = Date.UTC(+m[1], m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0));
+  const back = new Date(at);
+  if (back.getUTCMonth() !== m[2] - 1 || back.getUTCDate() !== +m[3]) return null;
+  return (at - Date.UTC(1899, 11, 30)) / 86400000;
+}
+
 const hasWildcard = (text) => /[*?~]/.test(text);
+
+const against = (result, operator) => {
+  switch (operator) {
+    case '<': return result < 0;
+    case '<=': return result <= 0;
+    case '>': return result > 0;
+    case '>=': return result >= 0;
+    case '<>': return result !== 0;
+    default: return result === 0;
+  }
+};
 
 /** A test for one value, or an error when the condition itself is one. */
 export function criterion(raw) {
@@ -82,6 +103,7 @@ export function criterion(raw) {
     const text = match[2];
     const numeric = text.trim() !== '' && Number.isFinite(Number(text));
     const wanted = text === '' ? null : numeric ? Number(text) : text;
+    const date = numeric || text === '' ? null : dateText(text);
 
     if (!numeric && text !== '' && (operator === '=' || operator === '<>') && hasWildcard(text)) {
       const pattern = wildcard(text);
@@ -97,6 +119,8 @@ export function criterion(raw) {
         const empty = value === null || value === undefined || value === '';
         return operator === '<>' ? !empty : operator === '=' ? empty : false;
       }
+      // A date in the condition meets the dates in cells, which are numbers; text cells still meet the text.
+      if (date !== null && typeof value === 'number') return against(value - date, operator);
       if (typeof wanted === 'number' && typeof value !== 'number') {
         const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
         if (!Number.isFinite(parsed)) return operator === '<>';
@@ -104,15 +128,8 @@ export function criterion(raw) {
       }
       if (typeof wanted === 'string' && typeof value === 'number' && operator !== '=' && operator !== '<>') return false;
       const result = compare(value, wanted);
-      if (isError(result)) return false;
-      switch (operator) {
-        case '<': return result < 0;
-        case '<=': return result <= 0;
-        case '>': return result > 0;
-        case '>=': return result >= 0;
-        case '<>': return result !== 0;
-        default: return result === 0;
-      }
+      if (isError(result)) return operator === '<>';
+      return against(result, operator);
     };
   }
 

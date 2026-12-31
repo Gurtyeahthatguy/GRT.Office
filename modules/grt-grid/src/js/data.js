@@ -62,7 +62,8 @@ export function sortPermutation(sheet, area, plan) {
   const last = byColumns ? area.right : area.bottom;
   const lines = [];
   for (let i = first; i <= last; i += 1) lines.push(i);
-  const value = (line, at) => (byColumns ? sheet.valueAt(at, line) : sheet.valueAt(line, at));
+  // A key's index counts from the block's first column, or first row when sorting columns.
+  const value = (line, at) => (byColumns ? sheet.valueAt(area.top + at, line) : sheet.valueAt(line, area.left + at));
   return lines.slice().sort((a, b) => {
     for (const k of plan.keys) {
       const result = sortOrder(value(a, k.index), value(b, k.index), k.order, plan.caseSensitive);
@@ -73,13 +74,14 @@ export function sortPermutation(sheet, area, plan) {
 }
 
 /** What each column of a filter lets through, and whether a row passes all of them. */
-export function filterTest(sheet, filter) {
+export function filterTest(sheet, filter, styles = null) {
   const tests = [];
   for (const [offset, rule] of Object.entries(filter.columns ?? {})) {
     const col = filter.area.left + Number(offset);
     if (rule.values) {
       const allowed = new Set(rule.values);
-      tests.push((row) => allowed.has(shownText(sheet, row, col)));
+      // The values are as the cells show, formatted, as the filter's list offers them.
+      tests.push((row) => allowed.has(shownText(sheet, row, col, styles)));
     }
     if (rule.conditions?.length) {
       const checks = rule.conditions.map((c) => conditionTest(c));
@@ -132,13 +134,71 @@ export function conditionTest({ op, value }) {
   }
 }
 
-/** The rows a filter hides. */
-export function filteredRows(sheet, filter) {
+/** The rows a filter hides; an advanced filter reads its criteria from a range, on another sheet when it names one. */
+export function filteredRows(sheet, filter, sheetNamed = () => null, styles = null) {
   const hidden = new Set();
   if (!filter) return hidden;
-  const passes = filterTest(sheet, filter);
-  for (let row = filter.area.top + 1; row <= filter.area.bottom; row += 1) if (!passes(row)) hidden.add(row);
+  let passes = filterTest(sheet, filter, styles);
+  if (filter.advanced) {
+    const source = filter.advanced.sheet ? sheetNamed(filter.advanced.sheet) : sheet;
+    try {
+      const own = passes;
+      const advanced = source ? criteriaTest(sheet, filter.area, source, filter.advanced.criteria, filter.advanced) : () => true;
+      passes = (row) => own(row) && advanced(row);
+    } catch {
+      // Criteria that no longer name the data's columns hide nothing.
+    }
+  }
+  const seen = new Set();
+  for (let row = filter.area.top + 1; row <= filter.area.bottom; row += 1) {
+    if (!passes(row)) { hidden.add(row); continue; }
+    if (!filter.advanced?.unique) continue;
+    const line = rowKey(sheet, row, filter.area);
+    if (seen.has(line)) hidden.add(row); else seen.add(line);
+  }
   return hidden;
+}
+
+const rowKey = (sheet, row, area) => {
+  const values = [];
+  for (let col = area.left; col <= area.right; col += 1) values.push(JSON.stringify(sheet.valueAt(row, col)));
+  return values.join('\u0000');
+};
+
+/**
+ * Data › More Filters › Advanced Filter's test: the criteria's labels name the data's columns,
+ * the conditions on one row of criteria all hold, and any row of them may.
+ */
+export function criteriaTest(sheet, area, source, criteria, { caseSensitive = false } = {}) {
+  const label = (s, r, c) => String(s.valueAt(r, c) ?? '').trim().toLowerCase();
+  const columns = new Map();
+  for (let col = area.left; col <= area.right; col += 1) if (!columns.has(label(sheet, area.top, col))) columns.set(label(sheet, area.top, col), col);
+  const named = [];
+  for (let col = criteria.left; col <= criteria.right; col += 1) {
+    const name = label(source, criteria.top, col);
+    if (name && !columns.has(name)) throw new Error(`No column of the data is called ${source.valueAt(criteria.top, col)}`);
+    named.push(name ? columns.get(name) : null);
+  }
+  const rows = [];
+  for (let row = criteria.top + 1; row <= criteria.bottom; row += 1) {
+    const conditions = [];
+    named.forEach((col, i) => {
+      if (col === null) return;
+      const raw = source.valueAt(row, criteria.left + i);
+      if (isBlank(raw)) return;
+      const text = typeof raw === 'number' || typeof raw === 'boolean' ? `=${raw}` : String(raw);
+      const plain = /^=?([^<>=*?~][^*?~]*)$/.exec(text);
+      if (caseSensitive && plain && !Number.isFinite(Number(plain[1]))) {
+        conditions.push([col, (v) => typeof v === 'string' && v === plain[1]]);
+        return;
+      }
+      const test = criterion(text);
+      if (!isError(test)) conditions.push([col, test]);
+    });
+    if (conditions.length) rows.push(conditions);
+  }
+  if (!rows.length) return () => true;
+  return (row) => rows.some((conditions) => conditions.every(([col, test]) => test(sheet.valueAt(row, col))));
 }
 
 /** The rows of a block that repeat an earlier one in the chosen columns. */
@@ -179,25 +239,31 @@ export function splitText(text, { separators = [','], merge = false, quote = '"'
 /** The values a series fills in, from a start and a step: linear, growth, or dates by day, month or year. */
 export function seriesValues(start, count, { type = 'linear', step = 1, unit = 'day', stop = null } = {}) {
   const out = [];
-  let value = start;
+  const slack = Math.abs(step) * 1e-9;
   for (let i = 0; i < count; i += 1) {
-    if (stop !== null && (step >= 0 ? value > stop : value < stop)) break;
+    // Each value is worked out from the first, so a short month or a rounding does not carry on to the next ones.
+    const value = i === 0 ? start
+      : type === 'growth' ? start * step ** i
+        : type === 'date' && unit !== 'day' ? addDateStep(start, unit, step * i)
+          : Number((start + step * i).toPrecision(15));
+    if (stop !== null && (step >= 0 ? value > stop + slack : value < stop - slack)) break;
     out.push(value);
-    if (type === 'growth') value *= step;
-    else if (type === 'date' && unit !== 'day') value = addDateStep(value, unit, step);
-    else value += step;
   }
   return out;
 }
 
 function addDateStep(serial, unit, step) {
   const date = new Date(Date.UTC(1899, 11, 30) + Math.round(serial) * 86400000);
-  if (unit === 'month') date.setUTCMonth(date.getUTCMonth() + step);
-  else if (unit === 'year') date.setUTCFullYear(date.getUTCFullYear() + step);
-  else if (unit === 'weekday') {
-    let left = step;
+  if (unit === 'month' || unit === 'year') {
+    // The 31st of a month without one is its last day.
+    const day = date.getUTCDate();
+    date.setUTCDate(1);
+    date.setUTCMonth(date.getUTCMonth() + Math.trunc(step) * (unit === 'year' ? 12 : 1));
+    date.setUTCDate(Math.min(day, new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate()));
+  } else if (unit === 'weekday') {
+    let left = Math.abs(Math.trunc(step));
     while (left > 0) {
-      date.setUTCDate(date.getUTCDate() + 1);
+      date.setUTCDate(date.getUTCDate() + Math.sign(step));
       if (date.getUTCDay() !== 0 && date.getUTCDay() !== 6) left -= 1;
     }
   }

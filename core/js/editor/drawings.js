@@ -1,7 +1,11 @@
 /** Drawing objects in a text document: where each is anchored, how the text runs round it, and the floats that make it do so. */
 
+import { cleanMedia, mediaHtml } from '../draw/media.js';
+import { cleanImageMap } from '../draw/image-map.js';
 import { cleanDrawing, corners, outerBox, DRAW_KINDS } from '../draw/objects.js';
 import { drawingSvg } from '../draw/render.js';
+import { cleanControl, controlHtml } from '../draw/controls.js';
+import { cleanFormulaFormat } from '../formula-format.js';
 
 /** Writer's anchors: to the page, to a paragraph, to a character, and as a character in the line. */
 export const ANCHORS = ['page', 'paragraph', 'char', 'as-char'];
@@ -16,6 +20,9 @@ export const WRAP_LABELS = {
 /** The most drawings a document keeps, and the most text a shape holds. */
 export const DRAWING_LIMIT = 2000;
 const TEXT_LIMIT = 20000;
+// A picture kept inside the drawing, as Grid keeps them: whole, up to the 20 MB a file's picture may have.
+const PICTURE_URL = /^data:image\/(png|jpeg|gif|webp|bmp|svg\+xml);base64,[A-Za-z0-9+/]*={0,2}$/;
+const PICTURE_URL_LIMIT = 28 * 1024 * 1024;
 
 /** Writer's look for a new shape: its blue fill and darker outline. */
 export const TEXT_DRAWING_DEFAULTS = { line: { color: '#3465a4', width: 1.33 }, fill: { type: 'solid', color: '#729fcf' } };
@@ -39,7 +46,9 @@ function cleanObject(o, depth = 0) {
     w: clamp(o.w, 0.01, 20000, 100), h: clamp(o.h, 0.01, 20000, 100),
     rotation: clamp(o.rotation, -360, 360, 0),
   };
-  if (o.kind === 'image' && typeof o.resource === 'string') out.resource = o.resource.slice(0, 2000);
+  if (o.kind === 'image' && typeof o.resource === 'string') {
+    out.resource = o.resource.length <= PICTURE_URL_LIMIT && PICTURE_URL.test(o.resource) ? o.resource : o.resource.slice(0, 2000);
+  }
   if (o.kind === 'group') out.children = (o.children ?? []).slice(0, 500).map((c) => cleanObject(c, depth + 1)).filter(Boolean);
   if (typeof o.text === 'string' && o.text !== '') out.text = o.text.slice(0, TEXT_LIMIT);
   if (o.textLook && typeof o.textLook === 'object') {
@@ -50,9 +59,18 @@ function cleanObject(o, depth = 0) {
     if (/^#[0-9a-f]{6}$/i.test(o.textLook.color ?? '')) look.color = o.textLook.color.toLowerCase();
     if (Object.keys(look).length) out.textLook = look;
   }
+  if (o.kind === 'control') out.control = cleanControl(o.control);
+  if (o.kind === 'media') out.media = cleanMedia(o.media);
+  if (o.kind === 'image' && Array.isArray(o.imageMap)) { const map = cleanImageMap(o.imageMap); if (map.length) out.imageMap = map; }
   if (o.frame) out.frame = true;
+  // Format › Frame and Object › Link Frames: the frame its text runs on into.
+  if (o.frame && typeof o.chain === 'string' && o.chain && o.chain !== out.id) out.chain = o.chain.slice(0, 200);
   // A formula drawn as a picture keeps what it was typed as, to be changed again.
-  if (o.kind === 'image' && typeof o.tex === 'string' && o.tex.trim()) out.tex = o.tex.slice(0, 5000);
+  if (o.kind === 'image' && typeof o.tex === 'string' && o.tex.trim()) {
+    out.tex = o.tex.slice(0, 5000);
+    const format = cleanFormulaFormat(o.format);
+    if (format) out.format = format;
+  }
   return out;
 }
 
@@ -94,7 +112,87 @@ export function cleanTextDrawings(list, blocks) {
     if (o.anchor.type !== 'page' && !o.anchor.block) o.anchor.block = first;
     out.push(o);
   }
+  // A link keeps only to an empty frame that nothing else runs into, and never round in a loop.
+  const byId = new Map(out.map((o) => [o.id, o]));
+  const into = new Set();
+  for (const o of out) {
+    if (!o.chain) continue;
+    const next = byId.get(o.chain);
+    if (!next?.frame || into.has(next.id) || next.text) { delete o.chain; continue; }
+    into.add(next.id);
+  }
+  for (const o of out) {
+    const visited = new Set();
+    for (let at = o; at?.chain; at = byId.get(at.chain)) {
+      if (visited.has(at.id)) { delete at.chain; break; }
+      visited.add(at.id);
+    }
+  }
   return out;
+}
+
+/** The frames a chain runs through, from the first, which holds the text. */
+export function frameChain(list, start) {
+  const byId = new Map((list ?? []).map((o) => [o.id, o]));
+  const out = [];
+  for (let at = byId.get(start); at && out.length < 50 && !out.includes(at); at = at.chain ? byId.get(at.chain) : null) out.push(at);
+  return out;
+}
+
+/** The first frame of the chain a frame is in. */
+export function chainHead(list, id) {
+  const from = new Map((list ?? []).filter((o) => o.chain).map((o) => [o.chain, o.id]));
+  let head = id;
+  for (let i = 0; i < 50 && from.has(head); i += 1) head = from.get(head);
+  return head;
+}
+
+/** Linked frames' text, laid out: each frame shows what fits and passes the rest on to the next. */
+export function flowChains(scope, list) {
+  const linked = (list ?? []).filter((o) => o.chain);
+  if (!linked.length) return;
+  const targets = new Set(linked.map((o) => o.chain));
+  for (const head of linked.filter((o) => !targets.has(o.id))) {
+    const frames = frameChain(list, head.id);
+    let rest = head.text ?? '';
+    for (const [i, o] of frames.entries()) {
+      const holder = scope.querySelector(`.text-drawing[data-id="${CSS.escape(o.id)}"]`);
+      if (!holder) continue;
+      let box = holder.querySelector('.drawing-text');
+      if (!box) {
+        holder.insertAdjacentHTML('beforeend', textMarkup({ ...head, ...o, text: ' ', textLook: head.textLook }));
+        box = holder.querySelector('.drawing-text');
+      }
+      const last = i === frames.length - 1;
+      const fits = last ? rest.length : fittingLength(box, rest);
+      setBoxText(box, rest.slice(0, fits));
+      rest = rest.slice(fits).replace(/^[ \n]/, '');
+    }
+  }
+}
+
+function setBoxText(box, text) {
+  box.replaceChildren(...text.split('\n').map((line) => {
+    const div = box.ownerDocument.createElement('div');
+    if (line) div.textContent = line; else div.append(box.ownerDocument.createElement('br'));
+    return div;
+  }));
+}
+
+/** How much of the text fits the box's height, cut after a word; all of it where the page cannot be measured. */
+function fittingLength(box, text) {
+  setBoxText(box, text);
+  const height = box.clientHeight;
+  if (!box.scrollHeight || box.scrollHeight <= height + 0.5) return text.length;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    setBoxText(box, text.slice(0, mid));
+    if (box.scrollHeight <= height + 0.5) low = mid; else high = mid - 1;
+  }
+  const space = Math.max(text.lastIndexOf(' ', low), text.lastIndexOf('\n', low));
+  return space > 0 && text.length > low ? space : low;
 }
 
 /** Every image resource the drawings use, groups opened. */
@@ -122,7 +220,7 @@ function textMarkup(o) {
  */
 export function drawingHolder(o, options = {}, doc = document) {
   const holder = doc.createElement('span');
-  holder.className = `text-drawing wrap-${o.wrap ?? 'through'}`;
+  holder.className = `text-drawing wrap-${o.wrap ?? 'through'}${o.kind === 'control' ? ' control' : ''}`;
   holder.contentEditable = 'false';
   holder.dataset.id = o.id;
   holder.dataset.drawing = o.id;
@@ -136,6 +234,18 @@ export function fillHolder(holder, o, options = {}) {
     width: `${o.w}px`, height: `${o.h}px`,
     transform: o.rotation ? `rotate(${o.rotation}deg)` : '',
   });
+  if (o.kind === 'media') {
+    const html = mediaHtml(o);
+    if (holder.controlHtml !== html) { holder.innerHTML = html; holder.controlHtml = html; }
+    return;
+  }
+  if (o.kind === 'control') {
+    // A form control is live HTML, made by the program for the state the document is in.
+    const html = options.control ? options.control(o) : controlHtml(o, { design: true });
+    // Drawn again only when it changed, so a control being typed in keeps its focus.
+    if (holder.controlHtml !== html) { holder.innerHTML = html; holder.controlHtml = html; }
+    return;
+  }
   const label = [o.name, o.description].filter(Boolean).join(': ');
   if (label) { holder.setAttribute('role', 'img'); holder.setAttribute('aria-label', label); }
   holder.innerHTML = drawingSvg(o, { objects: options.objects ?? [], image: options.image ?? (() => null), defaults: TEXT_DRAWING_DEFAULTS, idPrefix: 'td', text: o.textPath ? (o.text ?? '').replace(/\n/g, ' ') : undefined }) + textMarkup(o);

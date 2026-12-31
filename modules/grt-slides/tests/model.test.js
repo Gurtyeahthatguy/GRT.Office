@@ -254,3 +254,34 @@ describe('a file whose numbers and colours are not', () => {
     expect(model.slides[0].background).toBeNull();
   });
 });
+
+describe('A slide copied whole', () => {
+  it('keeps its animations and its connectors, on the objects of the copy', () => {
+    const model = new SlidesModel();
+    const slide = model.slides[0];
+    const a = model.addElement(slide.id, { kind: 'shape', x: 0, y: 0, w: 100, h: 100 });
+    const b = model.addElement(slide.id, { kind: 'shape', x: 500, y: 0, w: 100, h: 100 });
+    model.addDrawing(slide.id, { kind: 'connector', routing: 'line', x: 0, y: 0, w: 1, h: 1, from: { id: a.id, glue: 1 }, to: { id: b.id, glue: 3 } });
+    slide.animations = [{ element: b.id, type: 'entrance', effect: 'fade', start: 'click', duration: 0.5, delay: 0 }];
+    const copy = model.duplicateSlide(slide.id);
+    const [a2, b2, line] = copy.elements;
+    expect(copy.animations[0].element).toBe(b2.id);
+    expect([line.from.id, line.to.id]).toEqual([a2.id, b2.id]);
+    expect(new SlidesModel(model.toJSON()).slides[1].animations).toHaveLength(1);
+  });
+});
+
+describe('Send to back and bring to front', () => {
+  it('keep the objects moved in the order they were in', () => {
+    const model = new SlidesModel();
+    const slide = model.slides[0];
+    const [a, b, c] = [1, 2, 3].map((z) => model.addElement(slide.id, { kind: 'shape', x: z * 10, y: 0, z }));
+    const order = () => [...slide.elements].sort((p, q) => p.z - q.z).map((e) => [a, b, c].indexOf(e));
+    model.reorder(slide.id, [b.id, c.id], 'back');
+    expect(order()).toEqual([1, 2, 0]);
+    // Now c is under b, though it stands after it in the list.
+    model.reorder(slide.id, [c.id], 'back');
+    model.reorder(slide.id, [b.id, c.id], 'front');
+    expect(order()).toEqual([0, 2, 1]);
+  });
+});

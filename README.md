@@ -8,9 +8,11 @@ A personal productivity suite that runs entirely on the local machine.
   it produces.
 - **Open.** A privacy tool nobody can inspect does not deserve trust.
 
-By 1.0 it does everything LibreOffice does, except what would need the network
-or run code that comes inside a file; each version adds a share of it. The
-measure of each module is whether it gets used instead of the alternative.
+It is made to replace LibreOffice for daily work: almost every command of
+LibreOffice's menus is here, except what would need the network or run code
+that comes inside a file. What is still missing is under
+[Known limits](#known-limits). The measure of each module is whether it gets
+used instead of the alternative.
 
 Ready-made programs for Linux and Windows are attached to each release.
 Building and installing: [INSTALL.md](INSTALL.md).
@@ -28,6 +30,25 @@ Each module carries its own design document beside its source.
 | [GRT Notes](modules/grt-notes) | Notes and notebooks | **working** |
 | [GRT Grid](modules/grt-grid) | Spreadsheets | **working** |
 | [GRT Tables](modules/grt-tables) | Databases | **working** |
+
+## Known limits
+
+- **Layout.** Documents from Microsoft Office and LibreOffice open with their
+  content, but not always with the same line and page breaks. Files with many
+  floating objects, or fonts this computer does not have, differ most. What a
+  file holds that a program cannot keep is listed when it opens or saves.
+- **Formats for later versions.** `.pptm`, `.ppsx`, Keynote and Visio files, and
+  the old formats of Lotus 1-2-3, Quattro Pro, Works spreadsheets, Microsoft
+  Write, Word for DOS, WinWord 1 and 2, Palm, Sun Raster and Photo CD.
+- **RTF** is read, not written.
+- **Slides and Graphs** have spelling but no thesaurus, and no Chinese or
+  Hangul/Hanja conversion. Paper and Grid have all of them.
+- **Large files.** No file over 1 GB is opened. A sheet of 100,000 rows takes
+  two to three seconds to open in Grid.
+- **Windows** builds come from the same source and pass the same tests, made by
+  the release workflow; nobody has used them for daily work yet.
+- **Screen readers** have been tried little; every command can be reached from
+  the keyboard and from `Ctrl+K`.
 
 ## Checking the claims
 
@@ -66,6 +87,17 @@ before and after the program touched it. The last runs the test suite, whose
 central case is that content removed from a document cannot be recovered from
 the bytes that get written.
 
+```bash
+./scripts/check-reproducible.sh grt-read
+```
+
+Builds a program twice from the same source folder and compares the results byte
+for byte.
+Each release also has the list of what every program is built from, in
+CycloneDX form, and its checksums, whose signature is made away from GitHub and
+may be attached later: [INSTALL.md](INSTALL.md#checking-the-download) explains
+how to check them.
+
 ## Looking at it
 
 ```bash
@@ -81,6 +113,15 @@ checked. It has already found four faults that passing test suites had missed.
 
 Requires Node, Rust and the WebKitGTK development libraries. Per-module
 instructions are in each module's README.
+
+## People
+
+- Max Hughes ([MaxHughesAnCap](https://github.com/MaxHughesAnCap)), creative collaborator.
+- [sofialas](https://github.com/sofialas), design.
+
+## Security
+
+Reporting a vulnerability, and the versions that get fixes: [SECURITY.md](SECURITY.md).
 
 ## Licence
 

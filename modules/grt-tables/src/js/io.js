@@ -1,5 +1,6 @@
 /** The only bridge between the interface and the backend. */
 
+import { writeOver, overwriteHeader } from './core/disk-changed.js';
 const { invoke } = window.__TAURI__.core;
 
 export const FILTERS = {
@@ -9,6 +10,7 @@ export const FILTERS = {
     { name: 'LibreOffice Base database', extensions: ['odb'] },
   ],
   odb: [{ name: 'LibreOffice Base database', extensions: ['odb'] }],
+  certificate: [{ name: 'Certificate', extensions: ['pem', 'crt', 'cer', 'der'] }],
   odt: [{ name: 'OpenDocument text', extensions: ['odt'] }],
   grt: [{ name: 'GRT archive', extensions: ['grt'] }],
   csv: [{ name: 'Comma-separated values', extensions: ['csv', 'tsv', 'txt'] }],
@@ -70,6 +72,7 @@ export const tablePage = ({
 });
 
 export const insertRow = (table, values) => invoke('insert_row', { table, values });
+export const importRows = (create, table, columns, rows) => invoke('import_rows', { create, table, columns, rows });
 export const updateRow = (table, rowid, values) => invoke('update_row', { table, rowid, values });
 export const deleteRow = (table, rowid) => invoke('delete_row', { table, rowid });
 
@@ -94,12 +97,20 @@ export async function readText(path) {
 }
 
 export async function writeText(path, text) {
-  await invoke('write_file_atomic', new TextEncoder().encode(text), {
-    headers: { 'x-grt-path': encodeURIComponent(path) },
-  });
+  await writeOver(path, (overwrite) => invoke('write_file_atomic', new TextEncoder().encode(text), {
+    headers: { 'x-grt-path': encodeURIComponent(path), ...overwriteHeader(overwrite) },
+  }));
 }
 
 export const fileExists = (path) => invoke('file_exists', { path });
+
+/** A file's bytes, such as a certificate to trust. */
+export async function readBytes(path) {
+  return new Uint8Array(await invoke('read_file', { path }));
+}
+
+/** Brings a tab of the window to the front. */
+export const tabShow = (label) => invoke('tab_show', { label }).catch(() => {});
 
 // Settings and startup
 
@@ -117,6 +128,16 @@ export async function readSettings() {
 
 export async function writeSettings(settings) {
   try { return await invoke('write_settings', { settings }); } catch { return false; }
+}
+
+/** Removes the settings file, so the next start is as the first. */
+export async function forgetSettings() {
+  try {
+    await invoke('forget_settings');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function baseName(path) {

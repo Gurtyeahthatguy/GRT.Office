@@ -123,9 +123,11 @@ export function coerce(text, { decimal = '.' } = {}) {
   const trimmed = String(text ?? '').trim();
   if (trimmed === '') return null;
 
-  const normalised = decimal === ','
-    ? trimmed.replace(/\./g, '').replace(',', '.')
-    : trimmed.replace(/,/g, '');
+  // The other mark counts only where it groups thousands, so 1,50 in a file with decimal points stays text and is not 150.
+  const grouped = decimal === ',' ? /^-?\d{1,3}(\.\d{3})+(,\d*)?$/ : /^-?\d{1,3}(,\d{3})+(\.\d*)?$/;
+  const plain = grouped.test(trimmed) ? trimmed.replaceAll(decimal === ',' ? '.' : ',', '') : trimmed;
+  if (decimal === ',' && plain.includes('.')) return trimmed;
+  const normalised = decimal === ',' ? plain.replace(',', '.') : plain;
 
   if (/^-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(normalised)) {
     const parsed = Number(normalised);

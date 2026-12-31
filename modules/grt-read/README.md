@@ -23,6 +23,11 @@ Part of the [GRT Suite](../../README.md).
 - Printing the document as it would be saved, rotations, crops and marks
   included, on its own paper or another
 - Six themes: follow the desktop, light, sepia, dark, gold, purple
+- EPUB books, XPS and OpenXPS documents and CBZ comics open to read only:
+  each chapter or page is rebuilt from a short list of what may be shown, so
+  no script runs, no form is filled, nothing outside the file is fetched and
+  no link is followed; the archive is checked for size, entry count and
+  compression ratio before anything is unpacked
 
 ### Redaction
 

@@ -2,7 +2,7 @@
 
 import {
   dayNumber, dateFromDayNumber, addDays, addMonths, addYears,
-  weekday, parseDate, daysInMonth, formatDate,
+  weekday, parseDate, daysInMonth, formatDate, today, currentTime,
 } from './time.js';
 
 const DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
@@ -12,8 +12,10 @@ const IMPLEMENTED = new Set([
   'FREQ', 'INTERVAL', 'COUNT', 'UNTIL', 'BYDAY', 'BYMONTHDAY', 'BYMONTH', 'WKST',
 ]);
 
-/** How many occurrences to generate before giving up on a runaway rule. */
-const CEILING = 2000;
+const FREQUENCIES = new Set(['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY']);
+
+/** How many days, weeks, months or years to go through before giving up on a runaway rule. */
+const CEILING = 10000;
 
 /**
  * Reads an RRULE string.
@@ -25,6 +27,8 @@ export function parseRule(text) {
     interval: 1,
     count: null,
     until: null,
+    untilTime: null,
+    untilUtc: false,
     byday: [],
     bymonthday: [],
     bymonth: [],
@@ -49,15 +53,20 @@ export function parseRule(text) {
       case 'FREQ': rule.freq = value.toUpperCase(); break;
       case 'INTERVAL': rule.interval = Math.max(1, Number.parseInt(value, 10) || 1); break;
       case 'COUNT': rule.count = Number.parseInt(value, 10) || null; break;
-      case 'UNTIL': rule.until = untilDate(value); break;
+      case 'UNTIL': {
+        const match = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(?:\d{2})?(Z)?)?/i.exec(value.trim());
+        if (!match) break;
+        rule.until = `${match[1]}-${match[2]}-${match[3]}`;
+        rule.untilTime = match[4] ? `${match[4]}:${match[5]}` : null;
+        rule.untilUtc = Boolean(match[6]);
+        break;
+      }
       case 'BYMONTHDAY':
-        rule.bymonthday = value.split(',')
-          .map((n) => Number.parseInt(n, 10))
+        rule.bymonthday = [...new Set(value.split(',').map((n) => Number.parseInt(n, 10)))]
           .filter((n) => Number.isFinite(n) && n !== 0);
         break;
       case 'BYMONTH':
-        rule.bymonth = value.split(',')
-          .map((n) => Number.parseInt(n, 10))
+        rule.bymonth = [...new Set(value.split(',').map((n) => Number.parseInt(n, 10)))]
           .filter((n) => n >= 1 && n <= 12);
         break;
       case 'WKST': {
@@ -69,10 +78,10 @@ export function parseRule(text) {
         for (const item of value.split(',')) {
           const match = /^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/i.exec(item.trim());
           if (!match) continue;
-          rule.byday.push({
-            ordinal: match[1] ? Number.parseInt(match[1], 10) : 0,
-            day: DAY_CODES.indexOf(match[2].toUpperCase()),
-          });
+          const ordinal = match[1] ? Number.parseInt(match[1], 10) : 0;
+          const day = DAY_CODES.indexOf(match[2].toUpperCase());
+          // A year has at most 53 of any weekday.
+          if (Math.abs(ordinal) <= 53 && !rule.byday.some((d) => d.ordinal === ordinal && d.day === day)) rule.byday.push({ ordinal, day });
         }
         break;
       default: break;
@@ -85,20 +94,16 @@ export function parseRule(text) {
   return rule;
 }
 
-/** `20260901` or `20260901T235959Z` to `YYYY-MM-DD`. */
-function untilDate(value) {
-  const match = /^(\d{4})(\d{2})(\d{2})/.exec(String(value).trim());
-  return match ? `${match[1]}-${match[2]}-${match[3]}` : null;
-}
-
 /**
  * Every date on which an entry occurs between `from` and `to`, inclusive.
- * @param {Object} entry needs `start.date`, and optionally `rrule`, `exdate`
+ * @param {Object} entry needs `start.date`, and optionally `start.time`, `rrule`, `exdate`
  * @param {string} from `YYYY-MM-DD`
  * @param {string} to `YYYY-MM-DD`
+ * @param {?(at: {date: string, time: string}) => {date: string, time: string}} fromUtc
+ *   puts an UNTIL written in UTC on the clock the entry's own times are written in; this machine's when left out
  * @returns {string[]} dates, ascending
  */
-export function expand(entry, from, to) {
+export function expand(entry, from, to, fromUtc = machineClock) {
   const first = entry?.start?.date;
   if (!first) return [];
 
@@ -106,40 +111,60 @@ export function expand(entry, from, to) {
   const rangeStart = dayNumber(from);
   const rangeEnd = dayNumber(to);
 
-  if (!entry.rrule) {
+  const rule = entry.rrule ? parseRule(entry.rrule) : null;
+  // A rule that cannot be followed at all still has its first occurrence.
+  if (!rule || !FREQUENCIES.has(rule.freq)) {
     const day = dayNumber(first);
     if (day < rangeStart || day > rangeEnd || excluded.has(first)) return [];
     return [first];
   }
 
-  const rule = parseRule(entry.rrule);
-  if (!rule.freq || rule.freq === 'FREQ') return [];
-
   const found = [];
   let produced = 0;
+  const until = lastMoment(rule, entry, fromUtc);
 
-  for (const date of candidates(first, rule)) {
-    if (produced >= CEILING) break;
-    if (rule.until && dayNumber(date) > dayNumber(rule.until)) break;
+  for (const date of candidates(first, rule, rangeStart, rangeEnd)) {
+    const day = dayNumber(date);
+    if (day > rangeEnd) break;
+    if (until && (day > until.day || (day === until.day && entry.start.time > until.time))) break;
 
     produced += 1;
     if (rule.count && produced > rule.count) break;
 
-    const day = dayNumber(date);
-    if (day > rangeEnd) break;
     if (day >= rangeStart && !excluded.has(date)) found.push(date);
   }
 
   return found;
 }
 
-/** The occurrence dates a rule produces, in order, as a generator. */
-function* candidates(first, rule) {
-  const interval = rule.interval;
+/** A UTC reading on this machine's clock. */
+function machineClock({ date, time }) {
+  const { year, month, day } = parseDate(date);
+  const at = new Date(Date.UTC(year, month - 1, day, Number(time.slice(0, 2)), Number(time.slice(3, 5))));
+  return { date: today(at), time: currentTime(at) };
+}
+
+/** The day of the last occurrence UNTIL allows, and the latest hour on it; null when the rule has none. */
+function lastMoment(rule, entry, fromUtc) {
+  if (!rule.until) return null;
+  // Text sorts as time does, and this is after every time of day.
+  if (!rule.untilTime || !entry.start.time) return { day: dayNumber(rule.until), time: '99:99' };
+  const at = { date: rule.until, time: rule.untilTime };
+  const local = rule.untilUtc ? fromUtc(at) : at;
+  return { day: dayNumber(local.date), time: local.time };
+}
+
+/**
+ * The occurrence dates a rule produces, in order, as a generator, up to the last day asked for.
+ * Without a COUNT, nothing before the first day asked for has to be worked out.
+ */
+function* candidates(first, rule, rangeStart, rangeEnd) {
+  const { interval } = rule;
+  const skipped = (periods) => (rule.count ? 0 : Math.max(0, Math.floor(periods / interval)));
 
   if (rule.freq === 'DAILY') {
-    let date = first;
-    for (let i = 0; i < CEILING; i += 1) {
+    let date = addDays(first, skipped(rangeStart - dayNumber(first)) * interval);
+    for (let i = 0; i < CEILING && dayNumber(date) <= rangeEnd; i += 1) {
       if (matchesFilters(date, rule)) yield date;
       date = addDays(date, interval);
     }
@@ -147,16 +172,17 @@ function* candidates(first, rule) {
   }
 
   if (rule.freq === 'WEEKLY') {
-    // Which weekdays: the ones named, or the weekday the entry starts on.
+    // Which weekdays: the ones named, or the weekday the entry starts on, in the order the week has them.
+    const place = (day) => (day - rule.weekStart + 7) % 7;
     const days = rule.byday.length > 0
-      ? [...new Set(rule.byday.map((d) => d.day))].sort((a, b) => a - b)
+      ? [...new Set(rule.byday.map((d) => d.day))].sort((a, b) => place(a) - place(b))
       : [weekday(first)];
 
     let weekStart = startOfWeekFor(first, rule.weekStart);
-    for (let step = 0; step < CEILING; step += 1) {
+    weekStart = addDays(weekStart, skipped((rangeStart - dayNumber(weekStart)) / 7) * interval * 7);
+    for (let step = 0; step < CEILING && dayNumber(weekStart) <= rangeEnd; step += 1) {
       for (const day of days) {
-        const offset = (day - rule.weekStart + 7) % 7;
-        const date = addDays(weekStart, offset);
+        const date = addDays(weekStart, place(day));
         if (dayNumber(date) < dayNumber(first)) continue;
         if (matchesMonthFilter(date, rule)) yield date;
       }
@@ -165,18 +191,22 @@ function* candidates(first, rule) {
     return;
   }
 
+  const begun = parseDate(first);
+  const asked = parseDate(dateFromDayNumber(rangeStart));
+
   if (rule.freq === 'MONTHLY') {
-    let month = first;
-    for (let step = 0; step < CEILING; step += 1) {
+    let month = monthAnchor(first);
+    month = addMonths(month, skipped((asked.year - begun.year) * 12 + asked.month - begun.month) * interval);
+    for (let step = 0; step < CEILING && dayNumber(month) <= rangeEnd; step += 1) {
       for (const date of monthOccurrences(month, first, rule)) yield date;
-      month = addMonths(monthAnchor(month), interval);
+      month = addMonths(month, interval);
     }
     return;
   }
 
   if (rule.freq === 'YEARLY') {
-    let year = first;
-    for (let step = 0; step < CEILING; step += 1) {
+    let year = addYears(formatDate({ ...begun, month: 1, day: 1 }), skipped(asked.year - begun.year) * interval);
+    for (let step = 0; step < CEILING && dayNumber(year) <= rangeEnd; step += 1) {
       for (const date of yearOccurrences(year, first, rule)) yield date;
       year = addYears(year, interval);
     }
@@ -206,11 +236,13 @@ function* monthOccurrences(anchor, first, rule) {
     for (const { ordinal, day } of rule.byday) {
       for (const found of daysMatching(year, month, day, ordinal)) days.add(found);
     }
-  } else if (rule.bymonthday.length > 0) {
-    for (const n of rule.bymonthday) {
-      const day = n > 0 ? n : length + n + 1;
-      if (day >= 1 && day <= length) days.add(day);
+    // Friday the 13th is a Friday and a 13th.
+    if (rule.bymonthday.length > 0) {
+      const numbers = new Set(monthDays(rule, length));
+      for (const day of [...days]) if (!numbers.has(day)) days.delete(day);
     }
+  } else if (rule.bymonthday.length > 0) {
+    for (const day of monthDays(rule, length)) days.add(day);
   } else {
     // Neither given: the same day of the month as the entry started on.
     const { day } = parseDate(first);
@@ -223,23 +255,46 @@ function* monthOccurrences(anchor, first, rule) {
   }
 }
 
+/** The days BYMONTHDAY names in a month of some length, those from the end counted back. */
+function monthDays(rule, length) {
+  return rule.bymonthday.map((n) => (n > 0 ? n : length + n + 1)).filter((day) => day >= 1 && day <= length);
+}
+
 /** The dates a YEARLY rule produces within one year. */
 function* yearOccurrences(anchor, first, rule) {
   const { year } = parseDate(anchor);
-  const months = rule.bymonth.length > 0 ? rule.bymonth : [parseDate(first).month];
+  const begun = parseDate(first);
+  let months = rule.bymonth.slice().sort((a, b) => a - b);
+  const { byday } = rule;
+  let { bymonthday } = rule;
 
-  for (const month of months.slice().sort((a, b) => a - b)) {
-    const monthStart = formatDate({ year, month, day: 1 });
-    for (const date of monthOccurrences(monthStart, first, {
-      ...rule,
-      bymonth: [],
-      // Without BYDAY or BYMONTHDAY, a yearly rule repeats the start date.
-      bymonthday: rule.byday.length === 0 && rule.bymonthday.length === 0
-        ? [parseDate(first).day] : rule.bymonthday,
-    })) {
-      if (dayNumber(date) >= dayNumber(first)) yield date;
+  if (months.length === 0) {
+    // Weekdays without a month are the year's, unless a part not followed here, such as BYWEEKNO, narrows them;
+    // days of the month without one stay in the month of the start, as in the other calendar programs.
+    if (byday.length > 0 && bymonthday.length === 0 && !rule.unsupported.some((part) => part === 'BYWEEKNO' || part === 'BYYEARDAY')) {
+      const days = new Set(byday.flatMap((d) => yearDays(year, d)));
+      for (const day of [...days].sort((a, b) => a - b)) if (day >= dayNumber(first)) yield dateFromDayNumber(day);
+      return;
     }
+    months = [begun.month];
   }
+  // Without BYDAY or BYMONTHDAY, a yearly rule repeats the start date.
+  if (byday.length === 0 && bymonthday.length === 0) bymonthday = [begun.day];
+
+  for (const month of months) {
+    yield* monthOccurrences(formatDate({ year, month, day: 1 }), first, { ...rule, bymonth: [], bymonthday });
+  }
+}
+
+/** The day numbers of a year falling on a weekday, all of them, or the nth or the nth-last. */
+function yearDays(year, { ordinal, day }) {
+  const start = dayNumber(formatDate({ year, month: 1, day: 1 }));
+  const end = dayNumber(formatDate({ year, month: 12, day: 31 }));
+  const all = [];
+  for (let n = start + ((day - weekday(dateFromDayNumber(start)) + 7) % 7); n <= end; n += 7) all.push(n);
+  if (ordinal === 0) return all;
+  const found = all[ordinal > 0 ? ordinal - 1 : all.length + ordinal];
+  return found === undefined ? [] : [found];
 }
 
 /**

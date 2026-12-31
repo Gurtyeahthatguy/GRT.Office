@@ -70,6 +70,8 @@ describe('paths', () => {
   it('reads the last piece and the parent', () => {
     expect(baseName('/home/x/Notes/001-a.grt')).toBe('001-a.grt');
     expect(parentOf('/home/x/Notes/001-a.grt')).toBe('/home/x/Notes');
+    expect(parentOf('C:\\Users\\x\\Notes\\001-a.grt')).toBe('C:\\Users\\x\\Notes');
+    expect(parentOf('001-a.grt')).toBe('');
   });
 });
 

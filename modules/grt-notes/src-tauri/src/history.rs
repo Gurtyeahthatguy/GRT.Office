@@ -99,6 +99,21 @@ pub fn remove(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Takes away the folders of notebooks that are not among those named, and nothing else that lies there.
+pub fn prune(root: &Path, keep: &[String]) -> Result<usize, String> {
+    let mut gone = 0;
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !folder || checked(&name).is_err() || keep.contains(&name) {
+            continue;
+        }
+        remove(&entry.path())?;
+        gone += 1;
+    }
+    Ok(gone)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +165,21 @@ mod tests {
         remove(&dir).unwrap();
         assert!(list(&dir).is_empty());
         remove(&dir).unwrap();
+    }
+
+    #[test]
+    fn prunes_only_the_notebooks_not_named() {
+        let root = scratch("prune");
+        let other = A.replace('a', "b");
+        for name in [A, other.as_str(), "something else"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        assert_eq!(prune(&root, &[A.to_string()]), Ok(1));
+        assert!(root.join(A).is_dir());
+        assert!(!root.join(&other).exists());
+        assert!(root.join("something else").is_dir());
+        assert_eq!(prune(&root.join("nowhere"), &[]), Ok(0));
+        remove(&root).unwrap();
     }
 
     #[test]

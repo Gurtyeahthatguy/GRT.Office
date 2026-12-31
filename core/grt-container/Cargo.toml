@@ -5,6 +5,7 @@ description = "Deterministic reader and writer for the .grt document container"
 authors = ["GRT Project"]
 license = "MIT"
 edition = "2021"
+publish = false
 
 [lib]
 # rlib for now: linked into each module rather than shipped as a shared

@@ -1,10 +1,11 @@
 [package]
 name = "grt-tables"
-version = "0.5.0"
+version = "1.0.0"
 description = "Local database with tables, relations, queries and forms"
 authors = ["GRT Project"]
 license = "MIT"
 edition = "2021"
+publish = false
 
 [lib]
 name = "grt_tables_lib"
@@ -27,7 +28,7 @@ grt-container = { path = "../../../core/grt-container" }
 grt-app = { path = "../../../core/grt-app", features = ["everywhere"] }
 
 # THE ENGINE. : this is the one module whose hard part is not written here.
-rusqlite = { version = "0.40", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 
 [profile.release]
 opt-level = "z"

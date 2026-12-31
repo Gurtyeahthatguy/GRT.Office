@@ -5,6 +5,9 @@ import { makePage, paperSize } from './core/print.js';
 
 const MM = 96 / 25.4;
 
+/** A drawing is measured in pixels, 96 to the inch, and a PDF in points, 72. */
+export const PX_TO_PT = 0.75;
+
 /** The diagram's drawing, showing one window of it in a box of so many millimetres. */
 function drawing(svg, view, width, height) {
   const holder = document.createElement('div');
@@ -79,4 +82,24 @@ function pageSheets(model, setup) {
     }
   }
   return { width: paper.width, height: paper.height, pages };
+}
+
+/**
+ * A drawing in points for the PDF export: a page with a size of its own at that size, as Draw exports it, and any other
+ * fitted inside the margins of the paper printing uses and centred there.
+ */
+export function onPaper(drawn, setup, frame = null) {
+  if (frame?.fixed) {
+    return { width: frame.w * PX_TO_PT, height: frame.h * PX_TO_PT, primitives: drawn.primitives, content: { scale: PX_TO_PT, height: drawn.height, x: 0, y: 0 } };
+  }
+  const paper = paperSize(setup);
+  const PT = 72 / 25.4;
+  const width = paper.width * PT;
+  const height = paper.height * PT;
+  const margin = Math.max(0, setup.margin ?? 10) * PT;
+  const scale = Math.min((width - 2 * margin) / Math.max(drawn.width, 1), (height - 2 * margin) / Math.max(drawn.height, 1));
+  return {
+    width, height, primitives: drawn.primitives,
+    content: { scale, height: drawn.height, x: (width - drawn.width * scale) / 2, y: (height - drawn.height * scale) / 2 },
+  };
 }

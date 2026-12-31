@@ -1,17 +1,20 @@
 /** The deck on paper: slides, handouts and notes pages. */
 
-import { elementMarkup } from './export.js';
+import { elementMarkup, backgroundCss } from './export.js';
 import { makePage, paperSize } from './core/print.js';
+import { hasMarks, masterMarks } from './show-settings.js';
 
 const MM = 96 / 25.4;
 const MARGIN = 12;
 
 export const LAYOUTS = {
   slides: { label: 'Slides, one per page', perPage: 1 },
+  'handouts-1': { label: 'Handouts, 1 slide per page', perPage: 1 },
   'handouts-2': { label: 'Handouts, 2 slides per page', perPage: 2 },
   'handouts-3': { label: 'Handouts, 3 slides with lines for notes', perPage: 3 },
   'handouts-4': { label: 'Handouts, 4 slides per page', perPage: 4 },
   'handouts-6': { label: 'Handouts, 6 slides per page', perPage: 6 },
+  'handouts-9': { label: 'Handouts, 9 slides per page', perPage: 9 },
   notes: { label: 'Notes pages', perPage: 1 },
 };
 
@@ -29,7 +32,7 @@ export function slideThumbnail(model, slide, images, width, height, { frame = fa
   surface.className = 'print-slide';
   Object.assign(surface.style, {
     position: 'absolute', left: '0', top: '0', width: `${w}px`, height: `${h}px`,
-    transform: `scale(${scale})`, transformOrigin: '0 0', background: model.slideBackground(slide.id), overflow: 'hidden',
+    transform: `scale(${scale})`, transformOrigin: '0 0', background: backgroundCss(model, slide.id, images), overflow: 'hidden',
   });
   surface.innerHTML = model.renderList(slide.id).map((element) => elementMarkup(element, model, images)).join('');
   holder.append(surface);
@@ -50,6 +53,22 @@ function pageNumber(page, number, total) {
     font: '9pt system-ui, sans-serif', color: '#555',
   });
   page.append(label);
+}
+
+/** View › Master Notes and Master Handout: the header and date at the top of the page, the footer and number at its foot. */
+function drawMarks(page, marks) {
+  for (const mark of marks) {
+    const label = document.createElement('div');
+    label.className = `print-mark print-${mark.place}`;
+    label.textContent = mark.text;
+    const right = mark.place === 'date' || mark.place === 'number';
+    const top = mark.place === 'header' || mark.place === 'date';
+    Object.assign(label.style, {
+      position: 'absolute', [right ? 'right' : 'left']: `${MARGIN}mm`, [top ? 'top' : 'bottom']: `${MARGIN / 3}mm`, maxWidth: '45%',
+      overflow: 'hidden', whiteSpace: 'nowrap', textAlign: right ? 'right' : 'left', font: '9pt system-ui, sans-serif', color: '#333',
+    });
+    page.append(label);
+  }
 }
 
 /** Centres a slide in a box, returning where it lands. */
@@ -95,7 +114,7 @@ export function printablePages(model, images, setup) {
       });
       page.append(notes);
     } else {
-      const columns = layout === 'handouts-2' || layout === 'handouts-3' ? 1 : 2;
+      const columns = { 1: 1, 2: 1, 3: 1, 4: 2, 6: 2, 9: 3 }[perPage] ?? 2;
       const rows = Math.ceil(perPage / columns);
       const lined = layout === 'handouts-3';
       const cellW = lined ? innerW * 0.55 : innerW / columns;
@@ -122,7 +141,9 @@ export function printablePages(model, images, setup) {
         }
       });
     }
-    if (layout !== 'slides') pageNumber(page, pages.length + 1, Math.ceil(slides.length / perPage));
+    const master = layout === 'notes' ? model.notesMaster : layout === 'slides' ? null : model.handout;
+    if (hasMarks(master)) drawMarks(page, masterMarks(master, pages.length + 1));
+    else if (layout !== 'slides') pageNumber(page, pages.length + 1, Math.ceil(slides.length / perPage));
     pages.push(page);
   }
   return { width: paper.width, height: paper.height, pages };

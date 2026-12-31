@@ -148,7 +148,7 @@ function lookOf(style, base) {
     wrap: ss(align, 'WrapText') === '1', indent: Number(ss(align, 'Indent')) || null,
     rotate: Number.isFinite(rotate) && rotate !== 0 ? rotate : null,
     borders: Object.keys(borders).length ? borders : null,
-    format: format === null ? null : format in named ? named[format] : format.replace(/\s*AM\/PM|\s*A\/P/gi, ''),
+    format: format === null ? null : format in named ? named[format] : format,
   });
 }
 

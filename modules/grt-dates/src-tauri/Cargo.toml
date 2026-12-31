@@ -1,10 +1,11 @@
 [package]
 name = "grt-dates"
-version = "0.5.0"
+version = "1.0.0"
 description = "Local calendar and task list, kept in plain iCalendar files"
 authors = ["GRT Project"]
 license = "MIT"
 edition = "2021"
+publish = false
 
 [lib]
 name = "grt_dates_lib"

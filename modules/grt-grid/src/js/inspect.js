@@ -33,7 +33,7 @@ export function gridFindings(controller) {
 
 /** The workbook as other formats take it, without what was chosen. */
 export function cleanGridCopy(controller, out) {
-  const json = out.includes('redact') ? redactedDocument(controller).document : controller.model.exportJSON();
+  const json = out.includes('redact') ? redactedDocument(controller).document : controller.documentJSON();
   if (out.includes('sheets')) {
     const kept = json.sheets.filter((s) => !s.hidden);
     const gone = new Set(json.sheets.filter((s) => s.hidden).map((s) => s.id));

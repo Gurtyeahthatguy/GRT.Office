@@ -27,7 +27,8 @@ Part of the [GRT Suite](../../README.md). Design document:
 - Unsaved work is kept: a recovery copy after a pause, offered back if the
   program stops, or saving straight onto the file; chosen in Settings
 - Printing: the diagram on one page, or at full size across several
-- Export to SVG, PNG, PDF and JSON, and import JSON back
+- Export to SVG, PNG, PDF, JPEG, GIF, BMP, TIFF, WebP, EMF, WMF, EPS and JSON, and import JSON back
+- Open pictures, drawings from AutoCAD (.dxf) and Photoshop files as a page holding them
 - PDF goes through the suite's shared print engine, the same code that clears
   metadata in GRT Read, so there is one place to audit rather than two
 - The same six themes as the rest of the suite

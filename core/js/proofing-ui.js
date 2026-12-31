@@ -270,31 +270,40 @@ export function createProofing(host) {
     const runs = host.model().runsOf(target.blockId, target.itemIndex) ?? [];
     let seen = 0;
     const lang = runs.find((r) => { seen += r.text.length; return seen > target.from; })?.lang ?? host.language();
-    let meanings = await invoke('thesaurus_lookup', { lang, word: target.word }).catch(() => []);
-    // A word not found as written is looked up without a capital or an elision in front.
-    if (meanings.length === 0) {
-      const bare = target.word.replace(/^\p{L}+['’]/u, '').toLowerCase();
-      if (bare !== target.word) meanings = await invoke('thesaurus_lookup', { lang, word: bare }).catch(() => []);
-    }
-    const clean = (word) => word.replace(/\s*\([^)]*\)\s*$/, '');
-    const answer = showChoice('Thesaurus', `
-      <p>Synonyms of <strong>${escapeHtml(target.word)}</strong> <span class="hint">${escapeHtml(lang)}</span></p>
-      ${meanings.length ? `<div class="template-list" role="listbox" aria-label="Synonyms">${meanings.map((m) => `<fieldset><legend>${escapeHtml(m.pos || 'meaning')}</legend>
-        ${m.words.map((w) => `<button type="button" class="customize-row" data-th-pick="${escapeHtml(clean(w))}">${escapeHtml(w)}</button>`).join('')}</fieldset>`).join('')}</div>`
-        : '<p class="hint">No synonyms for this word in the dictionary.</p>'}
-      <label>Replace with<input data-th-to value="${escapeHtml(target.word)}" maxlength="200"></label>`,
-    [{ id: 'close', label: 'Close' }, { id: 'replace', label: 'Replace', primary: true }]);
-    const body = document.getElementById('panel-body');
-    body.addEventListener('click', (event) => {
-      const pick = event.target.closest('[data-th-pick]');
-      if (pick) body.querySelector('[data-th-to]').value = pick.dataset.thPick;
-    });
-    const choice = await answer;
-    const to = body.querySelector('[data-th-to]').value.trim();
-    if (choice !== 'replace' || !to || to === target.word) return;
-    // A word that began with a capital keeps it.
-    replace(target, /^\p{Lu}/u.test(target.word) ? to[0].toUpperCase() + to.slice(1) : to);
+    const to = await thesaurusChoice(target.word, lang);
+    if (to) replace(target, to);
   }
 
   return { schedule, draw, contextMenu, spellingDialog, thesaurusDialog, find, replace, get issues() { return issues; }, supported };
+}
+
+/**
+ * The Thesaurus window for a word: its meanings in the dictionary of a language, and the word chosen to put in its place.
+ * @returns {Promise<?string>} the new word, with the old one's capital, or null
+ */
+export async function thesaurusChoice(word, lang) {
+  let meanings = await invoke('thesaurus_lookup', { lang, word }).catch(() => []);
+  // A word not found as written is looked up without a capital or an elision in front.
+  if (meanings.length === 0) {
+    const bare = word.replace(/^\p{L}+['’]/u, '').toLowerCase();
+    if (bare !== word) meanings = await invoke('thesaurus_lookup', { lang, word: bare }).catch(() => []);
+  }
+  const clean = (w) => w.replace(/\s*\([^)]*\)\s*$/, '');
+  const answer = showChoice('Thesaurus', `
+    <p>Synonyms of <strong>${escapeHtml(word)}</strong> <span class="hint">${escapeHtml(lang)}</span></p>
+    ${meanings.length ? `<div class="template-list" role="listbox" aria-label="Synonyms">${meanings.map((m) => `<fieldset><legend>${escapeHtml(m.pos || 'meaning')}</legend>
+      ${m.words.map((w) => `<button type="button" class="customize-row" data-th-pick="${escapeHtml(clean(w))}">${escapeHtml(w)}</button>`).join('')}</fieldset>`).join('')}</div>`
+      : '<p class="hint">No synonyms for this word in the dictionary.</p>'}
+    <label>Replace with<input data-th-to value="${escapeHtml(word)}" maxlength="200"></label>`,
+  [{ id: 'close', label: 'Close' }, { id: 'replace', label: 'Replace', primary: true }]);
+  const body = document.getElementById('panel-body');
+  body.addEventListener('click', (event) => {
+    const pick = event.target.closest('[data-th-pick]');
+    if (pick) body.querySelector('[data-th-to]').value = pick.dataset.thPick;
+  });
+  const choice = await answer;
+  const to = body.querySelector('[data-th-to]').value.trim();
+  if (choice !== 'replace' || !to || to === word) return null;
+  // A word that began with a capital keeps it.
+  return /^\p{Lu}/u.test(word) ? to[0].toUpperCase() + to.slice(1) : to;
 }

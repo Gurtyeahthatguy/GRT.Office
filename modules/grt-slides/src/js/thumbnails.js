@@ -71,7 +71,8 @@ export class Thumbnails {
 
       const label = document.createElement('div');
       label.className = 'thumb-label';
-      label.textContent = slide.hidden ? `${index + 1} hidden` : String(index + 1);
+      // A slide's own name, as Slide, Rename Slide gave it, goes under its number.
+      label.textContent = `${index + 1}${slide.name ? ` ${slide.name}` : ''}${slide.hidden ? ' hidden' : ''}`;
       item.append(label);
 
       item.addEventListener('click', () => this.onSelect(slide.id));

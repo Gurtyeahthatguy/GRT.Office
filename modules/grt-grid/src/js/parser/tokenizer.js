@@ -55,7 +55,7 @@ export function tokenize(text) {
       if (/[0-9]/.test(character) || (character === '.' && /[0-9]/.test(source[i + 1] ?? ''))) {
         i = readNumber(source, i, tokens); continue;
       }
-      if (/[A-Za-z_$']/.test(character)) { i = readWord(source, i, tokens); continue; }
+      if (/[\p{L}_$']/u.test(character)) { i = readWord(source, i, tokens); continue; }
 
       const operator = OPERATORS.find((op) => source.startsWith(op, i));
       if (operator) { tokens.push({ type: TOKEN.operator, value: operator }); i += operator.length; continue; }
@@ -152,11 +152,14 @@ function readError(source, start, tokens) {
 function readWord(source, start, tokens) {
   let i = start;
 
-  // A quoted sheet name: 'My Sheet'!A1.
+  // A quoted sheet name: 'My Sheet'!A1, with an apostrophe of its own doubled.
   if (source[i] === "'") {
     i += 1;
     let name = '';
-    while (i < source.length && source[i] !== "'") { name += source[i]; i += 1; }
+    while (i < source.length && (source[i] !== "'" || source[i + 1] === "'")) {
+      name += source[i];
+      i += source[i] === "'" ? 2 : 1;
+    }
     if (source[i] !== "'") throw new Failure('A quoted sheet name was never closed');
     i += 1;
     if (source[i] !== '!') throw new Failure('A quoted name must be followed by !');
@@ -164,7 +167,7 @@ function readWord(source, start, tokens) {
     return i + 1;
   }
 
-  while (i < source.length && /[A-Za-z0-9_.$]/.test(source[i])) i += 1;
+  while (i < source.length && /[\p{L}\p{M}\p{N}_.$]/u.test(source[i])) i += 1;
   const word = source.slice(start, i);
 
   if (source[i] === '!') {

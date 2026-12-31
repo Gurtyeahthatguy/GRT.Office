@@ -2,17 +2,27 @@
 
 import { shownEnds } from './containers.js';
 import { routeEdge, pathData, edgePorts, labelPoint } from './routing.js';
-import { shapeMarkup, textAttributes, listedLines, customKind } from './export.js';
+import { shapeMarkup, textAttributes, listedLines, customKind, pictureShown } from './export.js';
 import { drawingSvg } from './core/draw/render.js';
+import { redacts } from './core/draw/objects.js';
 
 /** One drawing object of the page as an SVG group where it sits, turned as it is turned. */
-export function objectElement(o, objects) {
+export function objectElement(o, objects, textOf = null, more = {}) {
   const group = document.createElementNS(SVG_NS, 'g');
   group.setAttribute('class', 'draw-object');
   group.dataset.id = o.id;
   group.dataset.object = o.id;
   group.setAttribute('transform', `translate(${o.x} ${o.y})${o.rotation ? ` rotate(${o.rotation} ${o.w / 2} ${o.h / 2})` : ''}`);
-  group.innerHTML = drawingSvg(o, { objects, image: (x) => x.resource, custom: customKind, idPrefix: 'go', defaults: { line: { color: '#333333', width: 2 }, fill: { type: 'solid', color: '#729fcf' } } });
+  const words = typeof o.text === 'string' ? o.text : o.pathText;
+  // A form control in use is the control itself, to fill in; in design mode it is drawn.
+  const live = o.kind === 'control' ? more.control?.(o) : null;
+  if (live) group.classList.add('control-live');
+  group.innerHTML = live
+    ? `<foreignObject width="${Math.max(1, o.w)}" height="${Math.max(1, o.h)}"><div xmlns="http://www.w3.org/1999/xhtml" class="control-holder">${live}</div></foreignObject>`
+    : drawingSvg(o, {
+      objects, image: (x) => pictureShown(x.resource), custom: customKind, idPrefix: 'go', text: words && textOf ? textOf(words) : words,
+      cellText: textOf ?? undefined, cells: more.cells, defaults: { line: { color: '#333333', width: 2 }, fill: { type: 'solid', color: '#729fcf' } },
+    });
   if (o.name || o.description) group.setAttribute('aria-label', [o.name, o.description].filter(Boolean).join(': '));
   return group;
 }
@@ -28,16 +38,23 @@ export class Renderer {
     this.view = { x: 0, y: 0, scale: 1 };
 
     this.layers = {
+      page: document.createElementNS(SVG_NS, 'g'),
       grid: document.createElementNS(SVG_NS, 'g'),
+      guides: document.createElementNS(SVG_NS, 'g'),
+      master: document.createElementNS(SVG_NS, 'g'),
       objects: document.createElementNS(SVG_NS, 'g'),
       edges: document.createElementNS(SVG_NS, 'g'),
       nodes: document.createElementNS(SVG_NS, 'g'),
+      redactions: document.createElementNS(SVG_NS, 'g'),
       overlay: document.createElementNS(SVG_NS, 'g'),
     };
 
-    // Edges under nodes, overlay above everything.
+    // Edges under nodes, overlay above everything; what the master page holds under the page's own.
     this.root = document.createElementNS(SVG_NS, 'g');
     for (const layer of Object.values(this.layers)) this.root.append(layer);
+    this.layers.master.setAttribute('class', 'master-items');
+    this.layers.guides.setAttribute('class', 'snap-lines');
+    this.layers.page.setAttribute('class', 'page-frame');
 
     this.svg.append(defs(), this.root);
     this.applyView();
@@ -84,45 +101,91 @@ export class Renderer {
     this.zoomAt(box.left + box.width / 2, box.top + box.height / 2, factor);
   }
 
+  /** Optimal View: every node and drawing of the page in sight. */
   fit(model, padding = 40) {
-    if (model.nodes.length === 0) {
+    const things = [...model.nodes.filter((n) => !n.hidden), ...(model.objects ?? [])];
+    if (things.length === 0) {
       this.view = { x: 0, y: 0, scale: 1 };
       this.applyView();
       return;
     }
+    const x = Math.min(...things.map((n) => n.x));
+    const y = Math.min(...things.map((n) => n.y));
+    this.fitBox({ x, y, w: Math.max(...things.map((n) => n.x + n.w)) - x, h: Math.max(...things.map((n) => n.y + n.h)) - y }, padding, 4);
+  }
 
-    const xs = model.nodes.flatMap((n) => [n.x, n.x + n.w]);
-    const ys = model.nodes.flatMap((n) => [n.y, n.y + n.h]);
-    const width = Math.max(...xs) - Math.min(...xs) + padding * 2;
-    const height = Math.max(...ys) - Math.min(...ys) + padding * 2;
+  /** A part of the drawing shown whole and centred, with room round it. */
+  fitBox(part, padding = 24, most = 8) {
     const box = this.svg.getBoundingClientRect();
-
-    this.view.scale = Math.min(Math.max(Math.min(box.width / width, box.height / height), 0.1), 4);
-    this.view.x = Math.min(...xs) - padding;
-    this.view.y = Math.min(...ys) - padding;
+    const width = Math.max(part.w, 1) + padding * 2;
+    const height = Math.max(part.h, 1) + padding * 2;
+    const scale = Math.min(Math.max(Math.min(box.width / width, box.height / height), 0.1), most);
+    this.view.scale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+    this.view.x = part.x + part.w / 2 - (box.width / this.view.scale) / 2;
+    this.view.y = part.y + part.h / 2 - (box.height / this.view.scale) / 2;
+    if (!Number.isFinite(this.view.x)) this.view.x = part.x - padding;
+    if (!Number.isFinite(this.view.y)) this.view.y = part.y - padding;
     this.applyView();
+  }
+
+  /** A zoom of its own, the middle of the view staying where it is. */
+  setScale(scale) {
+    const box = this.svg.getBoundingClientRect();
+    this.zoomAt(box.left + box.width / 2, box.top + box.height / 2, Math.min(Math.max(scale, 0.1), 8) / this.view.scale);
+  }
+
+  /** Grid to Front and Snap Guides to Front: each over the drawing, or under it. */
+  placeLayers({ gridFront = false, guidesFront = true } = {}) {
+    const l = this.layers;
+    const order = [l.page, ...(gridFront ? [] : [l.grid]), ...(guidesFront ? [] : [l.guides]), l.master, l.objects, l.edges, l.nodes, l.redactions,
+      ...(gridFront ? [l.grid] : []), ...(guidesFront ? [l.guides] : []), l.overlay];
+    for (const layer of order) this.root.append(layer);
   }
 
   /** Redraws everything from the model. */
   draw(model, selection = new Set(), extras = {}) {
     this.drawGrid(model);
+    this.drawPage(extras.frame, extras.background);
+    const shown = extras.shown ?? (() => true);
+    this.layers.guides.replaceChildren(...(extras.snapLines ?? []).map((line) => {
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', line.vertical ? `M ${line.at} -100000 L ${line.at} 100000` : `M -100000 ${line.at} L 100000 ${line.at}`);
+      path.setAttribute('class', 'snap-line');
+      return path;
+    }));
+    this.layers.master.replaceChildren(...masterElements(extras.master));
 
     // A connector to a node inside a closed container arrives at the container.
     this.layers.edges.replaceChildren(
       ...model.edges.flatMap((edge) => {
         const ends = shownEnds(model, edge);
-        if (!ends) return [];
+        if (!ends || !shown(ends.from) || !shown(ends.to)) return [];
         return edgeElements(edge, routeEdge(edge, ends.from, ends.to), selection.has(edge.id), edgePorts(edge, ends.from, ends.to));
       }),
     );
 
     this.layers.nodes.replaceChildren(
-      ...model.nodes.filter((node) => !node.hidden).map((node) => nodeElement(node, model, selection.has(node.id))),
+      ...model.nodes.filter((node) => !node.hidden && shown(node)).map((node) => nodeElement(node, model, selection.has(node.id), extras.text, extras.misspelt)),
     );
 
-    this.layers.objects.replaceChildren(...[...(model.objects ?? [])].sort((a, b) => (a.z ?? 0) - (b.z ?? 0)).map((o) => objectElement(o, model.objects)));
+    const objects = [...(model.objects ?? [])].filter(shown).sort((a, b) => (a.z ?? 0) - (b.z ?? 0));
+    const drawn = (o) => objectElement(o, model.objects, extras.text, { cells: extras.cells, control: extras.control });
+    this.layers.objects.replaceChildren(...objects.filter((o) => !redacts(o)).map(drawn));
+    // Redactions over the connectors and nodes, as they are exported.
+    this.layers.redactions.replaceChildren(...objects.filter(redacts).map(drawn));
 
-    this.layers.overlay.replaceChildren(...diffElements(model, extras.diff), ...overlayElements(model, selection, extras), ...commentElements(model, extras));
+    this.layers.overlay.replaceChildren(...diffElements(model, extras.diff), ...overlayElements(model, selection, extras, this.view.scale), ...commentElements(model, extras));
+  }
+
+  /** The page as Draw shows it: its paper, with its background and its margins marked, when it has a size of its own. */
+  drawPage(frame, background) {
+    if (!frame) { this.layers.page.replaceChildren(); return; }
+    const parts = [`<rect class="page-paper" x="${frame.x}" y="${frame.y}" width="${frame.w}" height="${frame.h}" fill="${background?.type === 'solid' ? background.color : '#ffffff'}"/>`];
+    const picture = background?.type === 'image' ? pictureShown(background.resource) : null;
+    if (picture) parts.push(`<image href="${escapeAttr(picture)}" x="${frame.x}" y="${frame.y}" width="${frame.w}" height="${frame.h}" preserveAspectRatio="none"/>`);
+    const m = frame.margins;
+    if (m && (m.l || m.t || m.r || m.b)) parts.push(`<rect class="page-margins" x="${frame.x + m.l}" y="${frame.y + m.t}" width="${Math.max(0, frame.w - m.l - m.r)}" height="${Math.max(0, frame.h - m.t - m.b)}"/>`);
+    this.layers.page.innerHTML = parts.join('');
   }
 
   drawGrid(model) {
@@ -208,7 +271,28 @@ function commentElements(model, extras) {
   });
 }
 
-function nodeElement(node, model, selected) {
+const escapeAttr = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/** What the master page holds, drawn under the page and never pressed or chosen. */
+function masterElements(master) {
+  if (!master) return [];
+  const out = [];
+  const strip = (element) => {
+    for (const e of [element, ...element.querySelectorAll('[data-id]')]) { delete e.dataset.id; delete e.dataset.object; delete e.dataset.href; delete e.dataset.toggle; }
+    return element;
+  };
+  for (const o of [...(master.objects ?? [])].sort((a, b) => (a.z ?? 0) - (b.z ?? 0))) out.push(strip(objectElement(o, master.objects, master.text)));
+  const byId = new Map((master.nodes ?? []).map((n) => [n.id, n]));
+  for (const edge of master.edges ?? []) {
+    const from = byId.get(edge.from);
+    const to = byId.get(edge.to);
+    if (from && to) out.push(...edgeElements(edge, routeEdge(edge, from, to), false, edgePorts(edge, from, to)).map(strip));
+  }
+  for (const node of master.nodes ?? []) out.push(strip(nodeElement(node, { styles: master.styles ?? {} }, false, master.text)));
+  return out;
+}
+
+function nodeElement(node, model, selected, textOf = null, misspelt = null) {
   const group = document.createElementNS(SVG_NS, 'g');
   group.setAttribute('class', `node${selected ? ' selected' : ''}`);
   group.dataset.id = node.id;
@@ -220,13 +304,17 @@ function nodeElement(node, model, selected) {
   // The text with its look over the whole of it: weight, slant, lines, size, colour, alignment, list and spacing.
   const look = node.textLook ?? {};
   const { anchor, size, attrs } = textAttributes(look);
-  const lines = listedLines(node);
+  const lines = listedLines(textOf ? { ...node, text: textOf(node.text) } : node);
   const step = size * 1.15 * (look.lineSpacing ?? 1);
   const startY = look.valign === 'top' ? node.y + size + 4 : look.valign === 'bottom' ? node.y + node.h - (lines.length - 1) * step - 6 : node.y + node.h / 2 - ((lines.length - 1) * step) / 2 + size * 0.38;
   const x = anchor === 'start' ? node.x + 6 + (look.indent ?? 0) : anchor === 'end' ? node.x + node.w - 6 : node.x + node.w / 2;
   const holder = document.createElementNS(SVG_NS, 'g');
   if (node.rotation) holder.setAttribute('transform', `rotate(${node.rotation} ${node.x + node.w / 2} ${node.y + node.h / 2})`);
-  holder.innerHTML = lines.map((line, i) => `<text x="${x}" y="${startY + i * step}" class="${node.link ? 'node-text node-link' : 'node-text'}" ${attrs}${look.sup ? ' baseline-shift="super"' : look.sub ? ' baseline-shift="sub"' : ''}>${line.replace(/[<&>]/g, (c) => ({ '<': '&lt;', '&': '&amp;', '>': '&gt;' }[c]))}</text>`).join('');
+  // Automatic Spell Checking: each word the dictionary does not know is marked with a wavy line.
+  const wrong = misspelt?.(node.text) ?? null;
+  const escapeText = (t) => t.replace(/[<&>]/g, (c) => ({ '<': '&lt;', '&': '&amp;', '>': '&gt;' }[c]));
+  const marked = (line) => (wrong?.size ? line.split(/([\p{L}\p{M}'’-]+)/u).map((piece, j) => (j % 2 && wrong.has(piece) ? `<tspan class="misspelt">${escapeText(piece)}</tspan>` : escapeText(piece))).join('') : escapeText(line));
+  holder.innerHTML = lines.map((line, i) => `<text x="${x}" y="${startY + i * step}" class="${node.link ? 'node-text node-link' : 'node-text'}" ${attrs}${look.sup ? ' baseline-shift="super"' : look.sub ? ' baseline-shift="sub"' : ''}>${marked(line)}</text>`).join('');
   group.append(holder);
   if (node.container) {
     // A container's mark: pressed, it opens or closes; closed, it says how much it holds.
@@ -273,20 +361,25 @@ function edgeElements(edge, points, selected, ports) {
   return elements;
 }
 
+const PORT_GAP = 18;
+const PORT_SIDES = { top: [0, -1], right: [1, 0], bottom: [0, 1], left: [-1, 0] };
+
 /** Selection handles, connection ports and whatever is being dragged. */
-function overlayElements(model, selection, extras) {
+function overlayElements(model, selection, extras, scale = 1) {
   const elements = [];
+  // Handles and ports keep their size on the screen at any zoom.
+  const unit = 1 / scale;
 
   const selectedNodes = model.nodes.filter((n) => selection.has(n.id));
 
   for (const node of selectedNodes) {
     for (const [name, point] of Object.entries(handlePoints(node))) {
       const handle = document.createElementNS(SVG_NS, 'rect');
-      handle.setAttribute('x', String(point.x - 4));
-      handle.setAttribute('y', String(point.y - 4));
-      handle.setAttribute('width', '8');
-      handle.setAttribute('height', '8');
-      handle.setAttribute('class', 'handle');
+      handle.setAttribute('x', String(point.x - 5 * unit));
+      handle.setAttribute('y', String(point.y - 5 * unit));
+      handle.setAttribute('width', String(10 * unit));
+      handle.setAttribute('height', String(10 * unit));
+      handle.setAttribute('class', `handle handle-${name}`);
       handle.dataset.handle = name;
       handle.dataset.id = node.id;
       elements.push(handle);
@@ -294,15 +387,17 @@ function overlayElements(model, selection, extras) {
   }
 
   // Ports appear on a single selected node, which is when connecting is what
-  // the user is most likely about to do.
+  // the user is most likely about to do. They stand off the sides, which have handles of their own.
   if (selectedNodes.length === 1) {
     const node = selectedNodes[0];
     for (const port of ['top', 'right', 'bottom', 'left']) {
-      const point = portCentre(node, port);
+      const side = portCentre(node, port);
+      const [dx, dy] = PORT_SIDES[port];
+      const point = { x: side.x + dx * PORT_GAP * unit, y: side.y + dy * PORT_GAP * unit };
       const dot = document.createElementNS(SVG_NS, 'circle');
       dot.setAttribute('cx', String(point.x));
       dot.setAttribute('cy', String(point.y));
-      dot.setAttribute('r', '5');
+      dot.setAttribute('r', String(5 * unit));
       dot.setAttribute('class', 'port');
       dot.dataset.port = port;
       dot.dataset.id = node.id;
@@ -347,6 +442,10 @@ export function handlePoints(node) {
     ne: { x: node.x + node.w, y: node.y },
     sw: { x: node.x, y: node.y + node.h },
     se: { x: node.x + node.w, y: node.y + node.h },
+    n: { x: node.x + node.w / 2, y: node.y },
+    e: { x: node.x + node.w, y: node.y + node.h / 2 },
+    s: { x: node.x + node.w / 2, y: node.y + node.h },
+    w: { x: node.x, y: node.y + node.h / 2 },
   };
 }
 

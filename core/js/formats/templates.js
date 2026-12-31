@@ -15,10 +15,22 @@ export const BINARY_TEMPLATE_OF = { dot: 'doc', wpt: 'doc', xlt: 'xls', ett: 'xl
 /** Office's templates with macros: opened as templates, their macros declared and never run, and never written. */
 export const MACRO_TEMPLATE_OF = { dotm: 'docx', xltm: 'xlsx', potm: 'pptx' };
 
-export const isTemplate = (format) => Object.hasOwn(TEMPLATE_OF, String(format ?? '').toLowerCase()) || Object.hasOwn(BINARY_TEMPLATE_OF, String(format ?? '').toLowerCase()) || Object.hasOwn(MACRO_TEMPLATE_OF, String(format ?? '').toLowerCase());
+/** Office's documents with macros: read and written as the plain format, their macros declared and never run or kept. */
+export const MACRO_DOCUMENT_OF = { docm: 'docx', xlsm: 'xlsx', pptm: 'pptx' };
+
+const MACRO_MAIN = {
+  docm: 'application/vnd.ms-word.document.macroEnabled.main+xml',
+  xlsm: 'application/vnd.ms-excel.sheet.macroEnabled.main+xml',
+  pptm: 'application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml',
+};
+
+/** The templates of OpenOffice.org 1.0, read as its documents are and never written. */
+export const OOO_TEMPLATE_OF = { stw: 'sxw', stc: 'sxc', sti: 'sxi', std: 'sxd' };
+
+export const isTemplate = (format) => [TEMPLATE_OF, BINARY_TEMPLATE_OF, MACRO_TEMPLATE_OF, OOO_TEMPLATE_OF].some((map) => Object.hasOwn(map, String(format ?? '').toLowerCase()));
 
 /** The format a file is read and written as: the document format for a template, the format itself otherwise. */
-export const baseFormat = (format) => TEMPLATE_OF[String(format ?? '').toLowerCase()] ?? BINARY_TEMPLATE_OF[String(format ?? '').toLowerCase()] ?? MACRO_TEMPLATE_OF[String(format ?? '').toLowerCase()] ?? format;
+export const baseFormat = (format) => TEMPLATE_OF[String(format ?? '').toLowerCase()] ?? BINARY_TEMPLATE_OF[String(format ?? '').toLowerCase()] ?? MACRO_TEMPLATE_OF[String(format ?? '').toLowerCase()] ?? MACRO_DOCUMENT_OF[String(format ?? '').toLowerCase()] ?? OOO_TEMPLATE_OF[String(format ?? '').toLowerCase()] ?? format;
 
 const text = (data) => (typeof data === 'string' ? data : new TextDecoder().decode(data));
 
@@ -45,6 +57,13 @@ export function asTemplate(entries, format) {
   }
   const [document, template] = OOXML_MAIN[base];
   return entries.map((entry) => (entry.name === '[Content_Types].xml' ? { ...entry, data: text(entry.data).replace(document, template) } : entry));
+}
+
+/** A written package marked as a document with macros, which Office wants of a .xlsm even with none in it. */
+export function asMacroEnabled(entries, format) {
+  const base = MACRO_DOCUMENT_OF[format];
+  if (!base) return entries;
+  return entries.map((entry) => (entry.name === '[Content_Types].xml' ? { ...entry, data: text(entry.data).replace(OOXML_MAIN[base][0], MACRO_MAIN[format]) } : entry));
 }
 
 /** A flat OpenDocument file's text turned into a template. */

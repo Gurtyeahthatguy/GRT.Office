@@ -1,7 +1,10 @@
 /** PowerPoint 97 to 2003 presentations (.ppt): read into Slides' document, and written back from it. */
 
+import { blipPicture } from './office-art-blip.js';
+import { metafileKind } from '../images/metafile-read.js';
 import { readCfb, writeCfb } from './cfb.js';
 import { Losses } from '../losses.js';
+import { resolveFields, slideName } from './slide-fields.js';
 
 const MASTER_PER_PX = 6;
 const LIMIT_RECORDS = 2_000_000;
@@ -98,6 +101,7 @@ function readPptUnsafe(bytes) {
 
   // Pictures: the store in the drawing group, each entry's picture in the Pictures stream.
   const images = new Map();
+  const pictureNames = new Map();
   const blips = [];
   const pictures = streams.get('Pictures') ?? new Uint8Array(0);
   const group = find(view, document, 0x040b);
@@ -110,15 +114,13 @@ function readPptUnsafe(bytes) {
   const picture = (index) => {
     const offset = blips[index - 1];
     if (offset === undefined || offset + 8 > pictures.length) return null;
-    const pv = new DataView(pictures.buffer, pictures.byteOffset, pictures.byteLength);
-    const h = header(pv, offset);
-    const kind = { 0xf01e: 'png', 0xf01d: 'jpg' }[h.type];
-    if (!kind) { losses.add('Pictures in a format GRT does not show, such as WMF or EMF'); return null; }
-    const twoIds = [0x6e1, 0x46b, 0x6e3].includes(h.instance);
-    const start = h.body + 16 * (twoIds ? 2 : 1) + 1;
-    const end = Math.min(pictures.length, h.body + h.length);
-    const name = `resources/picture${images.size + 1}.${kind}`;
-    if (!images.has(name)) images.set(name, pictures.slice(start, end));
+    if (pictureNames.has(offset)) return pictureNames.get(offset);
+    // PNG, JPEG, bitmaps and Windows metafiles, the metafiles unpacked and shown as GRT draws them.
+    const found = blipPicture(pictures, offset);
+    if (!found) { losses.add('Pictures in a format GRT does not show, such as PICT or TIFF'); return null; }
+    const name = `resources/picture${images.size + 1}.${found.extension}`;
+    images.set(name, found.bytes);
+    pictureNames.set(offset, name);
     return name;
   };
 
@@ -219,6 +221,54 @@ const i16 = (v) => u16(v & 0xffff);
 const i32 = (v) => u32(v | 0);
 /** A record: its version, instance and type, then its body. */
 const rec = (ver, instance, type, body) => [...u16((instance << 4) | ver), ...u16(type), ...u32(body.length), ...body];
+/** Bytes added one by one: a call takes no more than some 65,000 arguments, and a slide or a photograph holds more. */
+const append = (to, bytes) => { for (let i = 0; i < bytes.length; i += 1) to.push(bytes[i]); };
+
+/** Bytes in a zlib wrapping, stored as they are: readers of PowerPoint files unpack every metafile, packed or not. */
+function wrapped(bytes) {
+  const blocks = Math.max(1, Math.ceil(bytes.length / 65535));
+  const out = new Uint8Array(6 + blocks * 5 + bytes.length);
+  out.set([0x78, 0x01]);
+  let at = 2;
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < blocks; i += 1) {
+    const part = bytes.subarray(i * 65535, (i + 1) * 65535);
+    out.set([i === blocks - 1 ? 1 : 0, ...u16(part.length), ...u16(~part.length & 0xffff)], at);
+    out.set(part, at + 5);
+    at += 5 + part.length;
+    for (const v of part) { a = (a + v) % 65521; b = (b + a) % 65521; }
+  }
+  out.set(u32(((b << 16) | a) >>> 0).reverse(), at);
+  return out;
+}
+
+/** How each kind of picture is stored: its record, its place in the store, and the bytes before its own. */
+function storedPicture(bytes) {
+  if (bytes[0] === 0x89 && bytes[1] === 0x50) return { type: 0xf01e, instance: 0x6e0, kind: 6, lead: [0xff], data: bytes };
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return { type: 0xf01d, instance: 0x46a, kind: 5, lead: [0xff], data: bytes };
+  const metafile = metafileKind(bytes);
+  if (metafile !== 'emf' && metafile !== 'wmf') return null;
+  // A metafile goes with its bounds and its size in EMU; a WMF without its Aldus header.
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let bounds = [0, 0, 1000, 1000];
+  let size = [360000, 360000];
+  let data = bytes;
+  if (metafile === 'emf') {
+    bounds = [8, 12, 16, 20].map((at) => view.getInt32(at, true));
+    const frame = [24, 28, 32, 36].map((at) => view.getInt32(at, true));
+    size = [(frame[2] - frame[0]) * 360, (frame[3] - frame[1]) * 360];
+  } else if (view.getUint32(0, true) === 0x9ac6cdd7) {
+    bounds = [6, 8, 10, 12].map((at) => view.getInt16(at, true));
+    const inch = view.getUint16(14, true) || 1440;
+    size = [bounds[2] - bounds[0], bounds[3] - bounds[1]].map((v) => Math.round((v * 914400) / inch));
+    data = bytes.subarray(22);
+  }
+  const packed = wrapped(data);
+  const lead = [...u32(data.length), ...bounds.flatMap(i32), ...size.flatMap(i32), ...u32(packed.length), 0, 0xfe];
+  return { type: metafile === 'emf' ? 0xf01a : 0xf01b, instance: metafile === 'emf' ? 0x3d4 : 0x216, kind: metafile === 'emf' ? 2 : 3, lead, data: packed };
+}
+
 const SHAPE_TYPES = { rectangle: 1, 'round-rectangle': 2, ellipse: 3, diamond: 4, 'isosceles-triangle': 5, 'right-triangle': 6, hexagon: 9, octagon: 10, pentagon: 56, 'right-arrow': 13, 'left-arrow': 66, 'down-arrow': 67, 'up-arrow': 68, star5: 12, smiley: 96 };
 const colourref = (hex) => { const m = /^#([0-9a-f]{6})$/i.exec(hex ?? ''); return m ? (parseInt(m[1].slice(0, 2), 16) | (parseInt(m[1].slice(2, 4), 16) << 8) | (parseInt(m[1].slice(4, 6), 16) << 16)) >>> 0 : 0; };
 
@@ -236,21 +286,24 @@ export function writePpt(document, images = new Map()) {
   const slideH = Math.round(5760 * (canvas.h / canvas.w));
   const unit = slideW / canvas.w;
   const slides = document.slides ?? [];
+  if (document.versions?.length) losses.add('Versions, which PowerPoint files cannot hold');
 
   // Pictures: each once in the Pictures stream, its store entry in the drawing group.
   const blips = [];
   const blipOf = new Map();
-  const pictureStream = [];
+  const pictures = [];
+  let picturesSize = 0;
   const blipIndex = (resource) => {
     if (blipOf.has(resource)) return blipOf.get(resource);
     const bytes = images.get(resource);
-    const png = bytes && bytes[0] === 0x89 && bytes[1] === 0x50;
-    const jpg = bytes && bytes[0] === 0xff && bytes[1] === 0xd8;
-    if (!png && !jpg) { losses.add(bytes ? 'Pictures other than PNG and JPEG, left out' : 'Pictures whose file was missing'); blipOf.set(resource, null); return null; }
+    const stored = bytes && storedPicture(bytes);
+    if (!stored) { losses.add(bytes ? 'Pictures other than PNG, JPEG, EMF and WMF, left out' : 'Pictures whose file was missing'); blipOf.set(resource, null); return null; }
     const uid = new Array(16).fill(0).map((_, i) => (bytes.length * (i + 7) + bytes[i % bytes.length]) & 0xff);
-    const offset = pictureStream.length;
-    pictureStream.push(...rec(0, png ? 0x6e0 : 0x46a, png ? 0xf01e : 0xf01d, [...uid, 0xff, ...bytes]));
-    blips.push({ png, uid, size: pictureStream.length - offset, offset });
+    const { type, instance, kind, lead, data } = stored;
+    const head = [...u16(instance << 4), ...u16(type), ...u32(uid.length + lead.length + data.length), ...uid, ...lead];
+    pictures.push(Uint8Array.from(head), data);
+    blips.push({ kind, uid, size: head.length + data.length, offset: picturesSize });
+    picturesSize += head.length + data.length;
     blipOf.set(resource, blips.length);
     return blips.length;
   };
@@ -266,21 +319,22 @@ export function writePpt(document, images = new Map()) {
     const parts = [rec(2, type, 0xf00a, [...u32(id), ...u32(flags)]), rec(3, sorted.length, 0xf00b, opt), rec(0, 0, 0xf010, anchor)];
     if (text !== null) {
       const body = text.replace(/\n/g, '\r');
-      const chars = [...body].flatMap((ch) => u16(ch.charCodeAt(0)));
+      const chars = Array.from({ length: body.length }, (_, i) => u16(body.charCodeAt(i))).flat();
       const style = [...u32(body.length + 1), ...u16(0), ...u32(0), ...u32(body.length + 1), ...u32(0)];
       parts.push(rec(15, 0, 0xf00d, [...rec(0, 0, 0x0f9f, u32(4)), ...rec(0, 0, 0x0fa0, chars), ...rec(0, 0, 0x0fa1, style)]));
     }
     return rec(15, 0, 0xf004, parts.flat());
   };
 
-  const drawingOf = (dg, elements) => {
+  const drawingOf = (dg, elements, at = {}) => {
     spid = 0;
     const shapes = [];
     for (const e of [...elements].sort((a, b) => (a.z ?? 0) - (b.z ?? 0))) {
       const box = { x: e.x ?? 0, y: e.y ?? 0, w: e.w ?? 100, h: e.h ?? 50 };
       const turn = e.rotation ? [[0x0004, Math.round(e.rotation * 65536) >>> 0]] : [];
       if (e.kind === 'text') {
-        const text = (e.content ?? []).map((r) => r.text).join('');
+        // Fields are written as the text they show on this slide.
+        const text = resolveFields(e.content ?? [], at).map((r) => r.text).join('');
         shapes.push(shape(dg, 202, [...turn, [0x01bf, 0x00100000], [0x01ff, 0x00080000]], box, text));
       } else if (e.kind === 'shape') {
         const type = SHAPE_TYPES[e.shape];
@@ -310,7 +364,7 @@ export function writePpt(document, images = new Map()) {
   const masterDrawing = drawingOf(1, []);
   drawings.push(masterDrawing);
   const slideRecords = slides.map((slide, i) => {
-    const d = drawingOf(i + 2, slide.elements ?? []);
+    const d = drawingOf(i + 2, slide.elements ?? [], { number: i + 1, count: slides.length, name: slideName(slide, i + 1), fileName: document.fileName ?? '' });
     drawings.push(d);
     return rec(15, 0, 0x03ee, [...slideAtom(0x80000000), ...d.record, ...scheme]);
   });
@@ -324,24 +378,29 @@ export function writePpt(document, images = new Map()) {
   const dgg = (() => {
     const cluster = drawings.flatMap((d, i) => [...u32(i + 1), ...u32(d.last + 1)]);
     const fdgg = rec(0, 0, 0xf006, [...u32(drawings.length * 1024 + 1024), ...u32(drawings.length + 1), ...u32(drawings.reduce((n, d) => n + d.count, 0)), ...u32(drawings.length), ...cluster]);
-    const store = blips.length ? rec(15, blips.length, 0xf001, blips.flatMap((b) => rec(2, b.png ? 6 : 5, 0xf007, [b.png ? 6 : 5, b.png ? 6 : 5, ...b.uid, ...u16(0xff), ...u32(b.size), ...u32(1), ...u32(b.offset), 0, 0, 0, 0]))) : [];
+    const store = blips.length ? rec(15, blips.length, 0xf001, blips.flatMap((b) => rec(2, b.kind, 0xf007, [b.kind, b.kind, ...b.uid, ...u16(0xff), ...u32(b.size), ...u32(1), ...u32(b.offset), 0, 0, 0, 0]))) : [];
     return rec(15, 0, 0x040b, rec(15, 0, 0xf000, [...fdgg, ...store]));
   })();
   const docAtom = rec(1, 0, 0x03e9, [...i32(slideW), ...i32(slideH), ...i32(slideH), ...i32(slideW), ...i32(1), ...i32(2), ...u32(0), ...u32(0), ...u16(1), ...u16(canvas.w / canvas.h < 1.5 ? 0 : 6), 0, 0, 0, 1]);
   const documentRecord = rec(15, 0, 0x03e8, [...docAtom, ...environment, ...dgg, ...masterList, ...slideList, ...rec(0, 0, 0x03ea, [])]);
   offsets.set(documentPlaceholder, stream.length);
-  stream.push(...documentRecord);
+  append(stream, documentRecord);
   offsets.set(2, stream.length);
-  stream.push(...rec(15, 0, 0x03f8, [...slideAtom(0), ...scheme, ...masterDrawing.record]));
-  slideRecords.forEach((r, i) => { offsets.set(3 + i, stream.length); stream.push(...r); });
+  append(stream, rec(15, 0, 0x03f8, [...slideAtom(0), ...scheme, ...masterDrawing.record]));
+  slideRecords.forEach((r, i) => { offsets.set(3 + i, stream.length); append(stream, r); });
   const ids = [...offsets.keys()].sort((a, b) => a - b);
   const directoryAt = stream.length;
-  stream.push(...rec(0, 0, 0x1772, [...u32(1 | (ids.length << 20)), ...ids.flatMap((k) => u32(offsets.get(k)))]));
+  append(stream, rec(0, 0, 0x1772, [...u32(1 | (ids.length << 20)), ...ids.flatMap((k) => u32(offsets.get(k)))]));
   const editAt = stream.length;
   stream.push(...rec(0, 0, 0x0ff5, [...u32(256), ...u16(0), 0, 3, ...u32(0), ...u32(directoryAt), ...u32(1), ...u32(ids.length + 1), ...u16(1), ...u16(0)]));
   // The current user: no name, as GRT writes none.
   const current = rec(0, 0, 0x0ff6, [...u32(0x14), ...u32(0xe391c05f), ...u32(editAt), ...u16(0), ...u16(0x03f4), 3, 0, ...u16(0), ...u32(8)]);
   const streams = new Map([['PowerPoint Document', Uint8Array.from(stream)], ['Current User', Uint8Array.from(current)]]);
-  if (pictureStream.length) streams.set('Pictures', Uint8Array.from(pictureStream));
+  if (picturesSize) {
+    const joined = new Uint8Array(picturesSize);
+    let at = 0;
+    for (const part of pictures) { joined.set(part, at); at += part.length; }
+    streams.set('Pictures', joined);
+  }
   return { bytes: writeCfb(streams), losses };
 }

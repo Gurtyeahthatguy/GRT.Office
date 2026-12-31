@@ -1,6 +1,6 @@
 /** Time zones: the rules a calendar file carries in VTIMEZONE, the zone names Windows uses, and the webview's own zone database. */
 
-import { formatDate, dayNumber } from './time.js';
+import { formatDate, dayNumber, dateFromDayNumber } from './time.js';
 import { expand } from './recurrence.js';
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -123,8 +123,8 @@ function ruleOffset(zone, at) {
       onsets.push(o.start.date, ...o.rdates);
     }
     for (const date of onsets) {
-      // An onset is written in the time that was in force before it.
-      const when = wallMinutes({ date, time: o.start.time }) - (o.from ?? o.to) + o.to;
+      // An hour skipped is read with the offset before it, and one repeated is the first of the two.
+      const when = wallMinutes({ date, time: o.start.time }) + Math.max(0, o.to - (o.from ?? o.to));
       if (when <= target && (!best || when > best.when)) best = { when, offset: o.to };
     }
   }
@@ -161,16 +161,34 @@ export function zoneResolver(timezones = []) {
       // A VTIMEZONE whose name the webview knows is answered by the webview, which knows later rule changes too.
       const name = zoneName(tzid);
       if (name) {
-        // Two passes, so a reading near a change uses the offset in force at that reading.
-        let instant = wall - intlOffset(name, wall) * 60000;
-        instant = wall - intlOffset(name, instant) * 60000;
-        return instant;
+        // The offsets a day either side: the earlier one wins where both or neither give this reading, as RFC 5545 says.
+        const before = intlOffset(name, wall - 86400000);
+        const after = intlOffset(name, wall + 86400000);
+        const fits = (offset) => intlOffset(name, wall - offset * 60000) === offset;
+        return wall - (!fits(before) && fits(after) ? after : before) * 60000;
       }
       if (rules) {
         const offset = ruleOffset(rules, at);
         return offset === null ? null : wall - offset * 60000;
       }
       return null;
+    },
+    /** The other way: an instant as a wall-clock reading in a zone; null when the zone is unknown. */
+    reading(instant, tzid) {
+      const at = (offset) => {
+        const minutes = Math.floor(instant / 60000) + offset;
+        const day = Math.floor(minutes / 1440);
+        const rest = minutes - day * 1440;
+        return { date: dateFromDayNumber(day), time: `${pad(Math.floor(rest / 60))}:${pad(rest % 60)}` };
+      };
+      if (tzid === 'UTC') return at(0);
+      const name = zoneName(tzid);
+      if (name) return at(intlOffset(name, instant));
+      const rules = own.get(tzid);
+      if (!rules) return null;
+      const offsets = [...new Set(rules.observances.flatMap((o) => [o.from, o.to]))].filter((o) => Number.isFinite(o));
+      const found = offsets.map(at).find((r) => this.instant(r, tzid) === Math.floor(instant / 60000) * 60000);
+      return found ?? null;
     },
   };
 }
@@ -182,6 +200,15 @@ export function localWallClock(instant) {
     date: formatDate({ year: local.getFullYear(), month: local.getMonth() + 1, day: local.getDate() }),
     time: `${pad(local.getHours())}:${pad(local.getMinutes())}`,
   };
+}
+
+/** A reading in one zone as the wall clock of another, null for this machine's; unchanged when either is unknown. */
+export function toZone(at, from, to, resolver) {
+  if (!at?.time || !from || from === to) return { date: at.date, time: at.time };
+  if (!to) return toLocal(at, from, resolver);
+  const instant = resolver.instant(at, from);
+  const found = instant === null ? null : resolver.reading(instant, to);
+  return found ?? { date: at.date, time: at.time };
 }
 
 /** A reading in some zone as the machine's own wall clock; unchanged when the zone is unknown. */

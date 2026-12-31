@@ -6,9 +6,11 @@ import { REL, relsXml, contentTypesXml } from './ooxml.js';
 import { naturalSize } from '../images.js';
 import { EMU_PER_PX } from './drawingml.js';
 import { footerBoxes } from './slide-footer.js';
-import { writePptxDrawing } from './draw-ooxml.js';
+import { fieldShown } from './slide-fields.js';
+import { writePptxDrawing, fillXml, lineXml, effectsXml } from './draw-ooxml.js';
 import { connectorPoints } from '../draw/render.js';
-import { slidesLook, isDrawing } from './slide-look.js';
+import { slidesLook, isDrawing, textBoxFill, textBoxLine } from './slide-look.js';
+import { cleanTheme } from '../color-themes.js';
 import { ooxmlChartPart, OOXML_CHART_TYPE, REL_CHART, C as CHART_NS } from './chart-object.js';
 
 const PML = 'application/vnd.openxmlformats-officedocument.presentationml';
@@ -72,12 +74,15 @@ class PptxWriter {
 
   write() {
     const slides = this.doc.slides ?? [];
+    if (this.doc.versions?.length) this.losses.add('Versions, which PowerPoint files cannot hold');
     const masters = this.doc.masters ?? [];
     const withNotes = slides.some((slide) => (slide.notes ?? '').trim() !== '');
 
     // One layout for slides of no master, then one for each of the document's masters.
     const layouts = [{ name: 'Blank', elements: [], id: null }, ...masters.map((m) => ({ name: m.name ?? 'Master', elements: m.elements ?? [], id: m.id }))];
     const layoutOf = new Map(layouts.map((layout, i) => [layout.id, i + 1]));
+    // Known before the layouts are written, as an object of a master may lead to a slide too.
+    this.slideNumbers = new Map(slides.map((slide, i) => [slide.id, i + 1]));
     const entries = [];
     const overrides = [['ppt/presentation.xml', `${PML}.presentation.main+xml`]];
 
@@ -114,13 +119,15 @@ class PptxWriter {
       if (notes) rels.push({ id: 'rId2', type: REL.notesSlide, target: `../notesSlides/notesSlide${n}.xml` });
       // The footer goes as PowerPoint's footer, number and date placeholders.
       const footer = footerBoxes(slide.footer ?? null, this.canvas, n).map((box) => ({ ...box, kind: 'footer', z: 100000 }));
+      this.fieldsAt = { number: n, count: slides.length, name: slide.name ?? `Slide ${n}`, fileName: this.doc.fileName ?? '' };
       const tree = this.tree([...(slide.elements ?? []), ...footer], rels, '../media/');
       entries.push({
         name: `ppt/slides/slide${n}.xml`,
         data: xmlDocument(tag('p:sld', { ...this.namespaces(), ...(slide.hidden ? { show: '0' } : {}), ...(slide.hideMaster ? { showMasterSp: '0' } : {}) },
-          tag('p:cSld', {}, slide.background ? background(slide.background) : null, tree),
+          tag('p:cSld', { name: slide.name ?? null }, this.slideBackground(slide, rels), tree),
           tag('p:clrMapOvr', {}, tag('a:masterClrMapping')),
-          transition(slide.transition))),
+          transition(slide.transition, slide.duration),
+          timingXml(slide.animations ?? [], this.spIds))),
       });
       // Comments, with one author whose name is left empty: GRT keeps no names with them.
       const comments = (slide.comments ?? []).filter((c) => typeof c?.text === 'string' && c.text !== '');
@@ -190,18 +197,29 @@ class PptxWriter {
       overrides.push(['ppt/commentAuthors.xml', `${PML}.commentAuthors+xml`]);
     }
 
+    const marked = (m) => Boolean(m) && ['header', 'footer', 'date', 'number'].some((key) => m[key] !== undefined);
+    if (marked(this.doc.notesMaster) || marked(this.doc.handout) || (this.doc.handout?.perPage ?? 6) !== 6) {
+      this.losses.add('Headers and footers of notes pages and handouts, and the handout layout');
+    }
+    const slideIndex = new Map(slides.map((slide, i) => [slide.id, i]));
+    const customShows = (this.doc.customShows ?? []).filter((x) => x?.name);
     const presentation = xmlDocument(tag('p:presentation', { ...this.namespaces(), saveSubsetFonts: '1' },
       tag('p:sldMasterIdLst', {}, tag('p:sldMasterId', { id: '2147483648', 'r:id': 'rId1' })),
       notesMasterId ? tag('p:notesMasterIdLst', {}, tag('p:notesMasterId', { 'r:id': notesMasterId })) : null,
       tag('p:sldIdLst', {}, slides.map((_, i) => tag('p:sldId', { id: String(256 + i), 'r:id': `rId${i + 2}` }))),
       tag('p:sldSz', { cx: emu(clampSize(this.canvas.w)), cy: emu(clampSize(this.canvas.h)) }),
       tag('p:notesSz', { cx: '6858000', cy: '9144000' }),
+      // Slide Show, Custom Slide Show: each show names its slides by their relationships.
+      customShows.length ? tag('p:custShowLst', {}, customShows.map((x, n) => tag('p:custShow', { name: x.name, id: String(n) },
+        tag('p:sldLst', {}, x.slides.map((id) => slideIndex.get(id)).filter((i) => i !== undefined).map((i) => tag('p:sld', { 'r:id': `rId${i + 2}` })))))) : null,
+      // Tools, Language, For All Text: the language every run takes unless it says another, as PowerPoint writes it.
+      /^([a-z]{2,3}(-[A-Z]{2})?)$/.test(this.doc.language ?? '') ? tag('p:defaultTextStyle', {}, tag('a:defPPr', {}, tag('a:defRPr', { lang: this.doc.language }))) : null,
       sectionsXml(slides)));
 
     const media = [...this.media.values()].map((item) => ({ name: `ppt/media/${item.name}`, data: item.bytes }));
     const types = { rels: 'application/vnd.openxmlformats-package.relationships+xml', xml: 'application/xml' };
     for (const item of this.media.values()) types[item.extension] = PICTURES[item.extension];
-    const presProps = xmlDocument(tag('p:presentationPr', this.namespaces()));
+    const presProps = xmlDocument(tag('p:presentationPr', this.namespaces(), this.showProperties(slideIndex, customShows)));
     const viewProps = xmlDocument(tag('p:viewPr', this.namespaces()));
     const tableStyles = xmlDocument(tag('a:tblStyleLst', { 'xmlns:a': NS.a, def: '{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}' }));
     overrides.push(
@@ -252,8 +270,15 @@ class PptxWriter {
       id += 1;
       return String(id);
     };
+    // Each shape's id, which the slide's animations name it by.
+    this.spIds = new Map();
     const shapes = [...elements].sort((a, b) => (a.z ?? 0) - (b.z ?? 0))
-      .map((element) => this.element(element, nextId, rels, mediaPath)).filter(Boolean);
+      .map((element) => {
+        const out = this.withAction(this.element(element, nextId, rels, mediaPath), element, rels);
+        const id = shapeIdOf(out);
+        if (id) this.spIds.set(element.id, id);
+        return out;
+      }).filter(Boolean);
     return tag('p:spTree', {},
       tag('p:nvGrpSpPr', {}, tag('p:cNvPr', { id: '1', name: '' }), tag('p:cNvGrpSpPr'), tag('p:nvPr')),
       tag('p:grpSpPr', {}, tag('a:xfrm', {}, tag('a:off', { x: '0', y: '0' }), tag('a:ext', { cx: '0', cy: '0' }),
@@ -261,13 +286,69 @@ class PptxWriter {
       shapes);
   }
 
+  /** Format, Interaction as PowerPoint keeps it: a:hlinkClick in the shape's cNvPr. */
+  withAction(node, element, rels) {
+    const action = element.action;
+    if (!node || !action) return node;
+    const find = (n) => (n?.name === 'p:cNvPr' ? n : (n?.children ?? []).map(find).find(Boolean));
+    const props = find(node);
+    if (!props) return node;
+    const jump = { next: 'nextslide', previous: 'previousslide', first: 'firstslide', last: 'lastslide', end: 'endshow' }[action.type];
+    let link = null;
+    if (jump) link = tag('a:hlinkClick', { 'r:id': '', action: `ppaction://hlinkshowjump?jump=${jump}` });
+    else if (action.type === 'slide' && this.slideNumbers.has(action.target)) {
+      const id = `rIdJump${rels.filter((r) => /^rIdJump/.test(r.id)).length + 1}`;
+      rels.push({ id, type: REL.slide, target: `../slides/slide${this.slideNumbers.get(action.target)}.xml` });
+      link = tag('a:hlinkClick', { 'r:id': id, action: 'ppaction://hlinksldjump' });
+    } else if (action.type === 'url') link = tag('a:hlinkClick', { 'r:id': this.linkRel(action.target) });
+    if (link) props.children.push(link);
+    return node;
+  }
+
+  /** Slide Show Settings as p:showPr: what PowerPoint has a place for; the rest is said to be lost. */
+  showProperties(slideIndex, customShows) {
+    const s = this.doc.show ?? {};
+    if (!Object.keys(s).length) return null;
+    if (s.pointer === false || s.pen || s.navigator || s.clickChanges === false || s.onTop || s.logo || s.pause > 0) {
+      this.losses.add('Slide show settings PowerPoint has no place for: the pointer, the pen, the navigator, clicks, the pause and the logo');
+    }
+    const custom = s.range === 'custom' ? customShows.findIndex((x) => x.name === s.custom) : -1;
+    const from = s.range === 'from' ? slideIndex.get(s.from) : undefined;
+    return tag('p:showPr', {
+      loop: s.mode === 'loop' ? '1' : null, showNarration: '1', showAnimation: s.animations === false ? '0' : null, useTimings: s.manual ? '0' : null,
+    },
+    s.mode === 'window' ? tag('p:browse') : tag('p:present'),
+    custom >= 0 ? tag('p:custShow', { id: String(custom) }) : from !== undefined ? tag('p:sldRg', { st: String(from + 1), end: String(slideIndex.size) }) : tag('p:sldAll'));
+  }
+
+  /** A slide's own background: its picture stretched over it, as the window shows it, or its colour. */
+  slideBackground(slide, rels) {
+    // A master's own background goes on each slide that shows it.
+    const master = slide.background || slide.backgroundImage ? null : (this.doc.masters ?? []).find((m) => m.id === slide.master);
+    if (master?.background || master?.backgroundImage) slide = { ...slide, background: master.background, backgroundImage: master.backgroundImage };
+    const bytes = slide.backgroundImage ? this.images.get(slide.backgroundImage) : null;
+    const kind = bytes ? pictureKind(bytes) : null;
+    if (kind) {
+      const id = `rId${rels.length + 1}`;
+      rels.push({ id, type: REL.image, target: `../media/${this.mediaFor(slide.backgroundImage, bytes, kind).name}` });
+      return tag('p:bg', {}, tag('p:bgPr', {}, tag('a:blipFill', { dpi: '0', rotWithShape: '1' }, tag('a:blip', { 'r:embed': id }), tag('a:srcRect'), tag('a:stretch', {}, tag('a:fillRect'))), tag('a:effectLst')));
+    }
+    if (slide.backgroundImage) this.losses.add('Background pictures PowerPoint cannot show, left out');
+    return slide.background ? background(slide.background) : null;
+  }
+
   element(element, nextId, rels, mediaPath) {
+    if (element.kind === 'media') { this.losses.add('Sounds and films, which Slides keeps only in OpenDocument files'); return null; }
+    if (element.kind === 'control') { this.losses.add('Form controls, which PowerPoint keeps only as ActiveX'); return null; }
+    if (element.textPath && element.pathText) this.losses.add('Text along a path, written as the shape alone');
+    if (element.hyphenate) this.losses.add('Hyphenation, which PowerPoint does not do');
     if (isDrawing(element)) {
       const o = slidesLook(element, this.theme);
       return writePptxDrawing(o, {
         emu: (px) => Number(px ?? 0) * EMU_PER_PX,
         nextId: () => Number(nextId()),
         ids: this.drawIds,
+        member: (c) => (isDrawing(c) ? null : this.element({ ...c, placeholder: undefined }, nextId, rels, mediaPath)),
         connectorPoints: (c) => connectorPoints(c, this.currentElements ?? []),
         picture: (x) => {
           const bytes = this.images.get(x.resource);
@@ -316,14 +397,17 @@ class PptxWriter {
           type: /^body\d*$/.test(element.placeholder) ? 'body' : { title: 'title', subtitle: 'subTitle' }[element.placeholder],
           idx: element.placeholder === 'subtitle' ? '1' : /^body(\d*)$/.test(element.placeholder) ? String(Number(/^body(\d*)$/.exec(element.placeholder)[1] || 1)) : null,
         }) : null)),
-      tag('p:spPr', {}, xfrm(element), geometry('rect'), tag('a:noFill')),
+      // A text box's own area, outline and shadow, as Format, Area and Line give them.
+      tag('p:spPr', {}, xfrm(element), geometry('rect'), textBoxFill(element) ? fillXml(textBoxFill(element)) : tag('a:noFill'),
+        textBoxLine(element) ? lineXml(textBoxLine(element), (px) => Number(px ?? 0) * EMU_PER_PX) : null, effectsXml(element)),
       tag('p:txBody', {},
         tag('a:bodyPr', {
           wrap: 'square', lIns: '0', tIns: '0', rIns: '0', bIns: '0',
           anchor: { middle: 'ctr', bottom: 'b' }[element.valign] ?? 't',
+          vert: element.vertical ? 'eaVert' : null,
         }, tag('a:noAutofit')),
         tag('a:lstStyle'),
-        paragraphs(element.content ?? [], look, element, this.losses, (href) => this.linkRel(href))));
+        paragraphs(element.content ?? [], look, element, this.losses, (href) => this.linkRel(href), this.fieldsAt ?? {})));
   }
 
   /** A footer, slide number or date placeholder; the number and a date that follows the day are fields. */
@@ -498,15 +582,27 @@ class PptxWriter {
 
   themeXml(name) {
     const color = (n, value) => tag(`a:${n}`, {}, tag('a:srgbClr', { val: value }));
+    // Format, Theme: the twelve colours chosen, by PowerPoint's names for them.
+    const chosen = cleanTheme(this.doc.colorTheme);
+    if (chosen && name === 'Slides') {
+      const c = chosen.colors;
+      const scheme = [['dk1', 'dark1'], ['lt1', 'light1'], ['dk2', 'dark2'], ['lt2', 'light2'], ['accent1', 'accent1'], ['accent2', 'accent2'], ['accent3', 'accent3'],
+        ['accent4', 'accent4'], ['accent5', 'accent5'], ['accent6', 'accent6'], ['hlink', 'hyperlink'], ['folHlink', 'followed-hyperlink']];
+      return this.themeDocument(chosen.name, tag('a:clrScheme', { name: chosen.name }, scheme.map(([n, slot]) => color(n, hex(c[slot])))));
+    }
+    return this.themeDocument(name, tag('a:clrScheme', { name },
+      color('dk1', hex(this.theme.text, '000000')), color('lt1', 'FFFFFF'), color('dk2', '44546A'), color('lt2', 'E7E6E6'),
+      color('accent1', hex(this.theme.accent, '1F6FEB')), color('accent2', 'ED7D31'), color('accent3', 'A5A5A5'),
+      color('accent4', 'FFC000'), color('accent5', '5B9BD5'), color('accent6', '70AD47'),
+      color('hlink', '0563C1'), color('folHlink', '954F72')));
+  }
+
+  themeDocument(name, scheme) {
     const fill = () => tag('a:solidFill', {}, tag('a:schemeClr', { val: 'phClr' }));
     const line = (w) => tag('a:ln', { w }, fill());
     return xmlDocument(tag('a:theme', { 'xmlns:a': NS.a, name },
       tag('a:themeElements', {},
-        tag('a:clrScheme', { name },
-          color('dk1', hex(this.theme.text, '000000')), color('lt1', 'FFFFFF'), color('dk2', '44546A'), color('lt2', 'E7E6E6'),
-          color('accent1', hex(this.theme.accent, '1F6FEB')), color('accent2', 'ED7D31'), color('accent3', 'A5A5A5'),
-          color('accent4', 'FFC000'), color('accent5', '5B9BD5'), color('accent6', '70AD47'),
-          color('hlink', '0563C1'), color('folHlink', '954F72')),
+        scheme,
         tag('a:fontScheme', { name },
           tag('a:majorFont', {}, tag('a:latin', { typeface: 'Arial' }), tag('a:ea', { typeface: '' }), tag('a:cs', { typeface: '' })),
           tag('a:minorFont', {}, tag('a:latin', { typeface: 'Arial' }), tag('a:ea', { typeface: '' }), tag('a:cs', { typeface: '' }))),
@@ -542,9 +638,94 @@ function background(color) {
   return tag('p:bg', {}, tag('p:bgPr', {}, solid(color), tag('a:effectLst')));
 }
 
-function transition(kind) {
-  if (kind === 'fade') return tag('p:transition', { spd: 'med' }, tag('p:fade'));
-  if (kind === 'slide') return tag('p:transition', { spd: 'med' }, tag('p:push', { dir: 'l' }));
+/** The id of a shape's cNvPr, the first one in it. */
+function shapeIdOf(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node)) { for (const n of node) { const id = shapeIdOf(n); if (id) return id; } return null; }
+  if (String(node.name ?? '').endsWith(':cNvPr')) return node.attrs?.id ?? null;
+  return shapeIdOf(node.children ?? []);
+}
+
+/** GRT's effects by PowerPoint's preset and subtype, and the behaviours that make each. */
+const MOVE_FROM = { 'from-bottom': ['#ppt_x', '1+#ppt_h/2'], 'from-top': ['#ppt_x', '0-#ppt_h/2'], 'from-left': ['0-#ppt_w/2', '#ppt_y'], 'from-right': ['1+#ppt_w/2', '#ppt_y'] };
+const SIDE = { 'from-bottom': '4', 'from-left': '8', 'from-right': '2', 'from-top': '1' };
+const WIPE_TO = { 'from-bottom': 'wipe(up)', 'from-left': 'wipe(right)', 'from-right': 'wipe(left)', 'from-top': 'wipe(down)' };
+export const PPTX_PRESETS = {
+  'entrance:appear': '1', 'entrance:fly-in': '2', 'entrance:fade': '10', 'entrance:wipe': '22', 'entrance:zoom': '23',
+  'emphasis:grow': '6', 'emphasis:spin': '8', 'emphasis:transparency': '9', 'emphasis:blink': '35',
+  'exit:disappear': '1', 'exit:fly-out': '2', 'exit:fade': '10', 'exit:wipe': '22', 'exit:zoom': '23',
+};
+
+/** View › Animation as PowerPoint's p:timing: the main sequence, a par for each click, one for each run after the one before, an effect in each. */
+function timingXml(animations, spIds) {
+  let count = 2;
+  const id = () => String(++count);
+  const steps = [];
+  for (const a of animations) {
+    const spid = spIds.get(a.element);
+    if (!spid || !PPTX_PRESETS[`${a.type}:${a.effect}`]) continue;
+    if (a.start === 'click' || !steps.length) steps.push([]);
+    const step = steps[steps.length - 1];
+    if (a.start === 'after' || !step.length) step.push({ begin: step.length ? step[step.length - 1].end : 0, end: 0, effects: [] });
+    const group = step[step.length - 1];
+    group.effects.push({ a, spid });
+    group.end = Math.max(group.end, group.begin + a.delay + a.duration * (a.repeat ?? 1));
+  }
+  if (!steps.length) return null;
+  const ms = (seconds) => String(Math.round(seconds * 1000));
+  const when = (delay, extra = null) => tag('p:stCondLst', {}, tag('p:cond', { delay }), extra);
+  const target = (spid) => tag('p:tgtEl', {}, tag('p:spTgt', { spid }));
+  const behaviour = (spid, dur, attrs = {}, names = []) => tag('p:cBhvr', attrs, tag('p:cTn', { id: id(), dur, fill: 'hold' }), target(spid),
+    names.length ? tag('p:attrNameLst', {}, names.map((n) => tag('p:attrName', {}, n))) : null);
+  const visibility = (spid, to, delay) => tag('p:set', {}, tag('p:cBhvr', {}, tag('p:cTn', { id: id(), dur: '1', fill: 'hold' }, when(delay)), target(spid),
+    tag('p:attrNameLst', {}, tag('p:attrName', {}, 'style.visibility'))), tag('p:to', {}, tag('p:strVal', { val: to })));
+  const move = (spid, dur, name, from, to) => tag('p:anim', { calcmode: 'lin', valueType: 'num' }, behaviour(spid, dur, { additive: 'base' }, [name]),
+    tag('p:tavLst', {}, tag('p:tav', { tm: '0' }, tag('p:val', {}, tag('p:strVal', { val: from }))), tag('p:tav', { tm: '100000' }, tag('p:val', {}, tag('p:strVal', { val: to })))));
+  const effect = ({ a, spid }) => {
+    const dur = ms(Math.max(0.001, a.duration));
+    const dir = a.direction ?? 'from-bottom';
+    const into = a.type === 'entrance';
+    const behaviours = {
+      appear: () => [], disappear: () => [],
+      fade: () => [tag('p:animEffect', { transition: into ? 'in' : 'out', filter: 'fade' }, behaviour(spid, dur))],
+      wipe: () => [tag('p:animEffect', { transition: into ? 'in' : 'out', filter: WIPE_TO[dir] }, behaviour(spid, dur))],
+      'fly-in': () => [move(spid, dur, 'ppt_x', MOVE_FROM[dir][0], '#ppt_x'), move(spid, dur, 'ppt_y', MOVE_FROM[dir][1], '#ppt_y')],
+      'fly-out': () => [move(spid, dur, 'ppt_x', '#ppt_x', MOVE_FROM[dir][0]), move(spid, dur, 'ppt_y', '#ppt_y', MOVE_FROM[dir][1])],
+      zoom: () => (into ? [move(spid, dur, 'ppt_w', '0', '#ppt_w'), move(spid, dur, 'ppt_h', '0', '#ppt_h')] : [move(spid, dur, 'ppt_w', '#ppt_w', '0'), move(spid, dur, 'ppt_h', '#ppt_h', '0')]),
+      transparency: () => [tag('p:set', {}, behaviour(spid, dur, {}, ['style.opacity']), tag('p:to', {}, tag('p:strVal', { val: '0.5' })))],
+      spin: () => [tag('p:animRot', { by: '21600000' }, behaviour(spid, dur, {}, ['r']))],
+      grow: () => [tag('p:animScale', {}, behaviour(spid, dur), tag('p:by', { x: '150000', y: '150000' }))],
+      blink: () => [tag('p:anim', { calcmode: 'discrete', valueType: 'str' }, behaviour(spid, dur, {}, ['style.visibility']),
+        tag('p:tavLst', {}, tag('p:tav', { tm: '0' }, tag('p:val', {}, tag('p:strVal', { val: 'hidden' }))), tag('p:tav', { tm: '50000' }, tag('p:val', {}, tag('p:strVal', { val: 'visible' })))))],
+    }[a.effect]();
+    return tag('p:par', {}, tag('p:cTn', {
+      id: id(), presetID: PPTX_PRESETS[`${a.type}:${a.effect}`], presetClass: { entrance: 'entr', emphasis: 'emph', exit: 'exit' }[a.type],
+      presetSubtype: ['fly-in', 'fly-out', 'wipe'].includes(a.effect) ? SIDE[dir] : a.effect === 'zoom' ? (into ? '16' : '32') : '0',
+      repeatCount: a.repeat > 1 ? String(a.repeat * 1000) : null, fill: 'hold',
+      nodeType: { click: 'clickEffect', with: 'withEffect', after: 'afterEffect' }[a.start] ?? 'clickEffect',
+    }, when(ms(a.delay)), tag('p:childTnLst', {},
+      into ? visibility(spid, 'visible', '0') : null,
+      behaviours,
+      a.type === 'exit' ? visibility(spid, 'hidden', String(Math.max(0, Number(dur) - 1))) : null)));
+  };
+  // A first step that starts with the slide begins on its own, not on a click.
+  const clicks = steps.map((step, i) => tag('p:par', {}, tag('p:cTn', { id: id(), fill: 'hold' },
+    when('indefinite', i === 0 && step[0].effects[0].a.start !== 'click' ? tag('p:cond', { evt: 'onBegin', delay: '0' }, tag('p:tn', { val: '2' })) : null),
+    tag('p:childTnLst', {}, step.map((group) => tag('p:par', {}, tag('p:cTn', { id: id(), fill: 'hold' }, when(ms(group.begin)),
+      tag('p:childTnLst', {}, group.effects.map(effect)))))))));
+  const slideTarget = (evt) => tag('p:cond', { evt, delay: '0' }, tag('p:tgtEl', {}, tag('p:sldTgt')));
+  return tag('p:timing', {}, tag('p:tnLst', {}, tag('p:par', {}, tag('p:cTn', { id: '1', dur: 'indefinite', restart: 'never', nodeType: 'tmRoot' },
+    tag('p:childTnLst', {}, tag('p:seq', { concurrent: '1', nextAc: 'seek' },
+      tag('p:cTn', { id: '2', dur: 'indefinite', nodeType: 'mainSeq' }, tag('p:childTnLst', {}, clicks)),
+      tag('p:prevCondLst', {}, slideTarget('onPrev')), tag('p:nextCondLst', {}, slideTarget('onNext'))))))));
+}
+
+/** A slide's transition, and the time after which it changes by itself, in milliseconds as PowerPoint keeps it. */
+function transition(kind, seconds = 0) {
+  const advance = seconds > 0 ? { advTm: String(Math.round(seconds * 1000)) } : {};
+  if (kind === 'fade') return tag('p:transition', { spd: 'med', ...advance }, tag('p:fade'));
+  if (kind === 'slide') return tag('p:transition', { spd: 'med', ...advance }, tag('p:push', { dir: 'l' }));
+  if (seconds > 0) return tag('p:transition', advance);
   return null;
 }
 
@@ -552,7 +733,7 @@ const BULLETS = ['•', '–', '▪', '◦', '•', '–', '▪', '◦', '•'];
 const NUMBERING = ['arabicPeriod', 'alphaLcPeriod', 'romanLcPeriod'];
 
 /** Runs as paragraphs, a new one at each line break, each with its list level and bullet or number. */
-function paragraphs(runs, look, element = {}, losses = null, linkId = null) {
+function paragraphs(runs, look, element = {}, losses = null, linkId = null, at = {}) {
   const out = [[]];
   for (const run of runs) {
     const pieces = String(run.text ?? '').split('\n');
@@ -595,7 +776,18 @@ function paragraphs(runs, look, element = {}, losses = null, linkId = null) {
         marL: indent ? emu(indent) : '0', indent: para.list ? emu(-28) : '0',
       },
       tag('a:lnSpc', {}, tag('a:spcPct', { val: lineSpacing })), spacing('a:spcBef', element.spaceBefore), spacing('a:spcAft', element.spaceAfter), bullet),
-      line.map((run) => tag('a:r', {}, props(run), tag('a:t', {}, run.text))),
+      line.map((run) => {
+        if (run.object?.type !== 'field') return tag('a:r', {}, props(run), tag('a:t', {}, run.text));
+        // PowerPoint has the slide's number and a date or time that follows the day; the rest are written as their text.
+        const type = { page: 'slidenum', date: 'datetime1', time: 'datetime11' }[run.object.field];
+        if (type && !run.object.fixed) {
+          at.fieldCount = (at.fieldCount ?? 0) + 1;
+          const id = `{5D3A9C21-7B4E-4F10-9C2B-${String(at.fieldCount).padStart(12, '0')}}`;
+          return tag('a:fld', { id, type }, props(run), tag('a:t', {}, fieldShown(run.object, at)));
+        }
+        if (!run.object.fixed) losses?.add('Slide Title, Slide Count and File Name fields, which PowerPoint does not have, written as their text');
+        return tag('a:r', {}, props(run), tag('a:t', {}, fieldShown(run.object, at)));
+      }),
       tag('a:endParaRPr', { lang: 'en-US', sz: size }));
   });
 }

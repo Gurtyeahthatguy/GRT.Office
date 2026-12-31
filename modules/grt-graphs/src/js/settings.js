@@ -12,9 +12,31 @@ export const DEFAULTS = {
   snapToGrid: true,
   showGrid: true,
   defaultRouting: 'orthogonal',
+  // View, Grid and Helplines and Snap Guides: the grid in front, guides while moving, the snap guides shown and in front, and what a move snaps to.
+  gridFront: false,
+  helplines: true,
+  showSnapGuides: true,
+  snapGuidesFront: true,
+  snapGuides: true,
+  snapBorders: false,
+  snapPoints: false,
+  snapMargins: false,
+  // View: the rulers, colour or greys on screen, and the bars and panes shown.
+  rulers: false,
+  displayQuality: 'color',
+  toolbarStandard: true,
+  toolbarDraw: true,
+  toolbarLines: true,
+  statusBar: true,
+  colorBar: false,
+  pagePane: true,
+  sidebar: true,
   autosave: 'recovery',
   // The person's own shortcuts, by command.
   keyboard: {},
+  // Tools › Automatic Spell Checking, and AutoCorrect's options and replacements while a node's text is typed.
+  autoSpelling: false,
+  autocorrect: {},
   // The dictionary the Spelling dialog starts with.
   spellLanguage: /^it\b/i.test(globalThis.navigator?.language ?? '') ? 'it-IT' : 'en-US',
   // The certificates of the authorities whose signatures the person trusts, in base64.
@@ -54,6 +76,7 @@ export async function loadSettings(ephemeral) {
   if (!['orthogonal', 'straight', 'curved'].includes(current.defaultRouting)) {
     current.defaultRouting = DEFAULTS.defaultRouting;
   }
+  if (!['color', 'grayscale', 'bw'].includes(current.displayQuality)) current.displayQuality = DEFAULTS.displayQuality;
 
   applyTheme(current.theme);
   return current;

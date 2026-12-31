@@ -59,6 +59,7 @@
         <div class="group">
           <button data-command="Insert/Headers and Footers…" data-icon="header"></button>
           <button data-command="Format/Print Ranges/Define" data-icon="printArea"></button>
+          <button data-command="View/Split Window" data-icon="split"></button>
           <button data-command="View/Freeze Cells/Freeze Rows and Columns" data-icon="freeze"></button>
         </div>
         <span class="spacer"></span>
@@ -139,6 +140,7 @@
     </footer>
     <footer id="statusbar" class="statusbar" aria-label="Status">
       <span id="sheet-count" class="status-field" title="The sheet in front of you"></span>
+      <button id="sheet-view-badge" class="status-field badge hidden" type="button" title="Sheet Views: the sheet is shown as a named view"></button>
       <span class="status-field" title="Page Style">Default Page Style</span>
       <span id="status-language" class="status-field" title="Language"></span>
       <span class="status-field grow"></span>
@@ -161,6 +163,7 @@
       </div>
     </div>
 
+    <div id="cell-voice" class="voice" role="status" aria-live="polite"></div>
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <script type="module" src="js/main.js"></script>

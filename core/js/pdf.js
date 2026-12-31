@@ -1,7 +1,7 @@
 /** The suite's print engine. */
 
 import {
-  PDFDocument, StandardFonts, rgb, pushGraphicsState, popGraphicsState, rectangle, clip, endPath,
+  PDFDocument, StandardFonts, rgb, pushGraphicsState, popGraphicsState, rectangle, clip, endPath, concatTransformationMatrix, degrees,
 } from '../../vendor/pdf-lib.esm.js';
 import { stripMetadata, auditBytes } from './metadata.js';
 
@@ -102,8 +102,13 @@ export async function renderToPdf(page, options = {}) {
     return fonts.get(name);
   };
 
+  // A drawing of its own size can be scaled onto the page, at x and y from its top left.
+  const inner = page.content ?? null;
+  const height = inner ? inner.height : page.height;
+  if (inner) pdfPage.pushOperators(pushGraphicsState(), concatTransformationMatrix(inner.scale, 0, 0, inner.scale, inner.x, page.height - inner.y - inner.scale * inner.height));
+
   // Callers work in screen coordinates; PDF counts upwards from the bottom.
-  const flip = (y) => page.height - y;
+  const flip = (y) => height - y;
 
   for (const item of page.primitives ?? []) {
     switch (item.type) {
@@ -139,7 +144,7 @@ export async function renderToPdf(page, options = {}) {
         const d = `${points.map(([x, y], i) => `${i === 0 ? 'M' : 'L'} ${x} ${y}`).join(' ')} Z`;
         pdfPage.drawSvgPath(d, {
           x: 0,
-          y: page.height,
+          y: height,
           color: colour(item.fill),
           borderColor: colour(item.stroke),
           borderWidth: item.strokeWidth ?? 0,
@@ -151,7 +156,7 @@ export async function renderToPdf(page, options = {}) {
         if (!item.d) break;
         pdfPage.drawSvgPath(item.d, {
           x: 0,
-          y: page.height,
+          y: height,
           color: colour(item.fill),
           borderColor: colour(item.stroke),
           borderWidth: item.stroke ? item.strokeWidth ?? 1 : 0,
@@ -192,6 +197,16 @@ export async function renderToPdf(page, options = {}) {
           break;
         }
 
+        if (item.matrix) {
+          // Turned, mirrored or slanted: the picture is a unit square under its own matrix, the page's y upwards.
+          const [a, b, c, d, e, f] = item.matrix;
+          const cut = item.crop ?? { l: 0, t: 0, r: 0, b: 0 };
+          pdfPage.pushOperators(pushGraphicsState(), concatTransformationMatrix(a, -b, -c, d, c + e, flip(d + f)), rectangle(cut.l, cut.b, 1 - cut.l - cut.r, 1 - cut.t - cut.b), clip(), endPath());
+          pdfPage.drawImage(embedded, { x: 0, y: 0, width: 1, height: 1 });
+          pdfPage.pushOperators(popGraphicsState());
+          break;
+        }
+
         if (item.stretch || item.crop) {
           // A drawing object's picture fills its box; a cropped one is drawn whole and clipped to what shows.
           const c = item.crop ?? { l: 0, t: 0, r: 0, b: 0 };
@@ -220,6 +235,23 @@ export async function renderToPdf(page, options = {}) {
       case 'text': {
         const size = item.size ?? 12;
         const font = await fontFor(!!item.bold, !!item.italic);
+        if (item.runs && !item.turn) {
+          // Words with a look of their own, one after the other along the line.
+          const pieces = [];
+          for (const run of item.runs) {
+            const face = await fontFor(!!run.bold, !!run.italic);
+            const shown = drawableText(run.text);
+            if (report) report.replaced += shown.replaced;
+            pieces.push({ text: shown.text, font: face, fill: run.fill ?? item.fill, width: face.widthOfTextAtSize(shown.text, size) });
+          }
+          const all = pieces.reduce((sum, p) => sum + p.width, 0);
+          let at = item.align === 'center' ? item.x - all / 2 : item.align === 'right' ? item.x - all : item.x;
+          for (const p of pieces) {
+            if (p.text) pdfPage.drawText(p.text, { x: at, y: flip(item.y) - size * 0.8, size, font: p.font, color: colour(p.fill, rgb(0.13, 0.13, 0.13)) });
+            at += p.width;
+          }
+          break;
+        }
         const drawable = drawableText(item.text);
         if (report) report.replaced += drawable.replaced;
         let { text } = drawable;
@@ -237,6 +269,16 @@ export async function renderToPdf(page, options = {}) {
         const x = item.align === 'center' ? item.x - width / 2
           : item.align === 'right' ? item.x - width
             : item.x;
+        if (item.turn) {
+          // Turned text goes along its own line from its baseline.
+          const angle = (item.turn * Math.PI) / 180;
+          const back = item.x - x;
+          pdfPage.drawText(text, {
+            x: item.baseline[0] - back * Math.cos(angle), y: flip(item.baseline[1] - back * Math.sin(angle)),
+            size, font, color: colour(item.fill, rgb(0.13, 0.13, 0.13)), rotate: degrees(-item.turn),
+          });
+          break;
+        }
 
         pdfPage.drawText(text, {
           x,
@@ -246,6 +288,10 @@ export async function renderToPdf(page, options = {}) {
           font,
           color: colour(item.fill, rgb(0.13, 0.13, 0.13)),
         });
+        for (const [on, at] of [[item.underline, -0.12], [item.strike, 0.26], [item.overline, 0.9]]) {
+          const y = flip(item.y) - size * 0.8 + size * at;
+          if (on) pdfPage.drawLine({ start: { x, y }, end: { x: x + width, y }, thickness: size * 0.06, color: colour(item.fill, rgb(0.13, 0.13, 0.13)) });
+        }
         break;
       }
 
@@ -253,6 +299,7 @@ export async function renderToPdf(page, options = {}) {
         break;
     }
   }
+  if (inner) pdfPage.pushOperators(popGraphicsState());
 
   // Last thing before serialising, exactly as in GRT Read.
   stripMetadata(doc);

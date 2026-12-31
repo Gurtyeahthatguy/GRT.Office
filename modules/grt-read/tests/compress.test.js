@@ -50,4 +50,15 @@ describe('a smaller copy', () => {
     expect((await recompressImages(doc, LEVELS.light, async () => { throw new Error('cannot decode'); })).pictures).toBe(0);
     expect(images(doc).every((i) => i.length === JPEG.length)).toBe(true);
   });
+
+  it('leaves the picture that says how transparent another is, which may only be grey', async () => {
+    const doc = await withPictures();
+    const [first] = images(doc);
+    const mask = PDFRawStream.of(doc.context.obj({ Type: 'XObject', Subtype: 'Image', Width: 16, Height: 12, ColorSpace: 'DeviceGray', BitsPerComponent: 8, Filter: 'DCTDecode' }), JPEG);
+    const ref = doc.context.register(mask);
+    doc.context.lookup(first.ref).dict.set(PDFName.of('SMask'), ref);
+    await recompressImages(doc, LEVELS.medium, async () => ({ bytes: new Uint8Array(100), width: 8, height: 6 }));
+    expect(doc.context.lookup(ref).dict.get(PDFName.of('ColorSpace')).asString()).toBe('/DeviceGray');
+    expect(doc.context.lookup(first.ref).dict.get(PDFName.of('Width')).asNumber()).toBe(8);
+  });
 });

@@ -228,3 +228,45 @@ describe('rules in words', () => {
     expect(describeRule('')).toBeNull();
   });
 });
+
+describe('rules as RFC 5545 reads them', () => {
+  it('yields a week\'s days in order, so none is lost at the edge of the days shown', () => {
+    const weekend = event('2026-09-05', 'FREQ=WEEKLY;BYDAY=SA,SU');
+    expect(expand(weekend, '2026-09-12', '2026-09-12')).toEqual(['2026-09-12']);
+    expect(expand(event('2026-09-05', 'FREQ=WEEKLY;BYDAY=SA,SU;COUNT=3'), '2026-09-01', '2026-09-30'))
+      .toEqual(['2026-09-05', '2026-09-06', '2026-09-12']);
+  });
+
+  it('goes on for as long as it says, however long ago it began', () => {
+    expect(expand(event('2010-01-01', 'FREQ=DAILY'), '2026-09-01', '2026-09-03')).toEqual(['2026-09-01', '2026-09-02', '2026-09-03']);
+    expect(expand(event('2010-01-01', 'FREQ=DAILY;INTERVAL=2'), '2026-09-01', '2026-09-05')).toEqual(['2026-09-02', '2026-09-04']);
+    expect(expand(event('2010-01-04', 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR'), '2026-09-04', '2026-09-08')).toEqual(['2026-09-04', '2026-09-07', '2026-09-08']);
+    // 3650 days from 1 January 2017 end on 29 December 2026.
+    expect(expand(event('2017-01-01', 'FREQ=DAILY;COUNT=3650'), '2026-12-28', '2026-12-31')).toEqual(['2026-12-28', '2026-12-29']);
+  });
+
+  it('takes a weekday and a day of the month together', () => {
+    const friday13 = event('2026-02-13', 'FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13');
+    expect(expand(friday13, '2026-01-01', '2027-12-31')).toEqual(['2026-02-13', '2026-03-13', '2026-11-13', '2027-08-13']);
+    const election = event('2024-11-05', 'FREQ=YEARLY;INTERVAL=4;BYMONTH=11;BYDAY=TU;BYMONTHDAY=2,3,4,5,6,7,8');
+    expect(expand(election, '2024-01-01', '2032-12-31')).toEqual(['2024-11-05', '2028-11-07', '2032-11-02']);
+  });
+
+  it('counts a yearly rule\'s weekdays over the whole year', () => {
+    expect(expand(event('1997-05-19', 'FREQ=YEARLY;BYDAY=20MO'), '1997-01-01', '1999-12-31')).toEqual(['1997-05-19', '1998-05-18', '1999-05-17']);
+    expect(expand(event('2026-12-07', 'FREQ=YEARLY;BYDAY=MO'), '2026-12-01', '2027-01-15')).toEqual(['2026-12-07', '2026-12-14', '2026-12-21', '2026-12-28', '2027-01-04', '2027-01-11']);
+  });
+
+  it('keeps 29 February for leap years', () => {
+    expect(expand(event('2024-02-29', 'FREQ=YEARLY'), '2024-01-01', '2032-12-31')).toEqual(['2024-02-29', '2028-02-29', '2032-02-29']);
+  });
+
+  it('stops at the hour of UNTIL, not at the end of its day', () => {
+    expect(expand(event('2026-09-01', 'FREQ=DAILY;UNTIL=20260903T090000'), '2026-09-01', '2026-09-30')).toEqual(['2026-09-01', '2026-09-02']);
+    expect(expand(event('2026-09-01', 'FREQ=DAILY;UNTIL=20260903T100000'), '2026-09-01', '2026-09-30')).toEqual(['2026-09-01', '2026-09-02', '2026-09-03']);
+  });
+
+  it('shows the first occurrence of a rule it cannot follow', () => {
+    expect(expand(event('2026-09-01', 'FREQ=HOURLY;INTERVAL=6'), '2026-09-01', '2026-09-30')).toEqual(['2026-09-01']);
+  });
+});

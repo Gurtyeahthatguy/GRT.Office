@@ -297,7 +297,7 @@ describe('other programs’ formats', () => {
   // The command that showed a panel finishes a few turns after it closes.
   const idle = async () => { for (let i = 0; i < 10; i += 1) await settle(); };
 
-  /** A Word file with a table inside a table, which Paper keeps only as text. */
+  /** A Word file with a table inside a table, and a recorded change with a name, which Paper leaves out. */
   async function wordFile() {
     const { writeDocx } = await import('../src/js/core/formats/docx-write.js');
     const { encodeBlock } = await import('../src/js/core/package.js');
@@ -306,7 +306,7 @@ describe('other programs’ formats', () => {
     });
     const index = entries.findIndex((entry) => entry.name === 'word/document.xml');
     entries[index].data = entries[index].data.replace('<w:sectPr>',
-      '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr></w:tbl><w:sectPr>');
+      '<w:p><w:ins w:id="1" w:author="Ann"><w:r><w:t>Added</w:t></w:r></w:ins></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr></w:tbl><w:sectPr>');
     return encodeBlock(entries);
   }
 
@@ -328,11 +328,13 @@ describe('other programs’ formats', () => {
     document.getElementById('btn-open').click();
     await until(dialogOpen);
     expect(title()).toBe('Opened letter.docx');
-    expect(document.getElementById('panel-body').textContent).toContain('Tables inside tables, kept as text');
+    expect(document.getElementById('panel-body').textContent).toContain('Names and dates on changes and comments, left out');
     document.getElementById('panel-cancel').click();
     await until(() => !dialogOpen());
     expect(surface.textContent).toContain('From Word');
     expect(surface.textContent).toContain('Cell');
+    // The table inside the cell is drawn as a table there.
+    expect(surface.querySelector('td .nested-table td')?.textContent).toBe('Inner');
   });
 
   it('asks before saving over a file that lost something, and saves a copy when asked', async () => {
@@ -427,6 +429,50 @@ describe('the page', () => {
   });
 });
 
+describe('the status bar’s modes', () => {
+  const field = (key) => document.querySelector(`#statusbar [data-status="${key}"]`);
+  const key = (k, extra = {}) => surface.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...extra }));
+
+  it('switch Insert and Overwrite by the Insert key and a click, and Overwrite writes over', async () => {
+    const block = surface.querySelector('[data-block]');
+    caretAt(surface, block.dataset.block, 0);
+    type(surface, 'hello');
+    await settle();
+    expect(field('insert-mode').textContent).toBe('Insert');
+    key('Insert');
+    expect(field('insert-mode').textContent).toBe('Overwrite');
+    caretAt(surface, block.dataset.block, 0);
+    type(surface, 'J');
+    await settle();
+    expect(surface.textContent).toBe('Jello');
+    field('insert-mode').click();
+    expect(field('insert-mode').textContent).toBe('Insert');
+    caretAt(surface, surface.querySelector('[data-block]').dataset.block, 0);
+    type(surface, '>');
+    await settle();
+    expect(surface.textContent).toBe('>Jello');
+  });
+
+  // The menus' own keys, F8 and Shift+F8, are checked with the menus; a program started by an earlier test here would answer them first.
+  it('name the selection mode, which a click chooses and Ctrl+Shift+F8 switches to Block', async () => {
+    const choose = (index) => {
+      field('selection-mode').click();
+      const rows = [...document.querySelectorAll('.grt-menu [role="menuitem"]')];
+      rows[index].dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      return rows.map((r) => r.textContent.trim());
+    };
+    expect(field('selection-mode').textContent).toBe('Standard selection');
+    expect(choose(1)).toEqual(['✓ Standard selection', 'Extending selection', 'Adding selection', 'Block selection']);
+    expect(field('selection-mode').textContent).toBe('Extending selection');
+    expect(choose(2)[1]).toBe('✓ Extending selection');
+    expect(field('selection-mode').textContent).toBe('Adding selection');
+    key('F8', { ctrlKey: true, shiftKey: true });
+    expect(field('selection-mode').textContent).toBe('Block selection');
+    key('F8', { ctrlKey: true, shiftKey: true });
+    expect(field('selection-mode').textContent).toBe('Standard selection');
+  });
+});
+
 describe('printing', () => {
   const preview = () => document.getElementById('print-view');
 
@@ -460,5 +506,44 @@ describe('printing', () => {
     await until(() => !preview());
     expect(preview()).toBeNull();
     expect(surface.textContent).toContain('Printed words');
+  });
+});
+
+describe('View › Writing Mode', () => {
+  const pick = (menu, ...path) => {
+    [...document.querySelectorAll('#menubar > button')].find((b) => b.textContent === menu).dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    for (const [i, label] of path.entries()) {
+      const row = [...document.querySelectorAll('.grt-menu [role^="menuitem"]')].find((r) => r.firstChild.textContent === label);
+      row.dispatchEvent(new MouseEvent(i === path.length - 1 ? 'mousedown' : 'mouseenter', { bubbles: true }));
+    }
+  };
+
+  it('hides the bars, brings them back with Escape, and keeps its goal in the settings only', async () => {
+    const block = surface.querySelector('[data-block]');
+    caretAt(surface, block.dataset.block, 0);
+    type(surface, 'Some words to start ');
+    await settle();
+    pick('View', 'Writing Mode Options', 'Word Goal…');
+    await until(() => !document.getElementById('overlay').classList.contains('hidden'));
+    document.querySelector('[data-field="goal"]').value = '250';
+    document.getElementById('panel-confirm').click();
+    await until(() => document.querySelector('#statusbar [data-status="goal"]').textContent !== '');
+    // The session began when the program opened its empty document, so the words typed since count.
+    expect(document.querySelector('#statusbar [data-status="goal"]').textContent).toBe('4 of 250 words this session');
+    const stored = backend.calls.filter((c) => c.command === 'write_settings').at(-1).payload.settings;
+    expect(stored.writing).toMatchObject({ goal: 250, goalOf: 'session', typewriter: true });
+
+    pick('View', 'Writing Mode');
+    expect(document.body.classList.contains('writing-mode')).toBe(true);
+    expect(document.querySelector('.writing-strip')).not.toBeNull();
+    caretAt(surface, surface.querySelector('[data-block]').dataset.block, 0);
+    type(surface, 'two more ');
+    await settle();
+    expect(document.querySelector('#statusbar [data-status="goal"]').textContent).toBe('6 of 250 words this session');
+    surface.focus();
+    surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(document.body.classList.contains('writing-mode')).toBe(false);
+    expect(document.querySelector('.writing-strip')).toBeNull();
+    expect(surface.textContent).toContain('two more Some words');
   });
 });

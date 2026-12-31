@@ -3,10 +3,10 @@
 import { monthLayout } from './views/month.js';
 import { weekLayout, DAY_MINUTES } from './views/week.js';
 import { agendaLayout } from './views/agenda.js';
-import { tasks } from './model.js';
+import { tasks, keyOf } from './model.js';
 import { describe } from './recurrence.js';
 import {
-  today, longDate, shortDate, monthTitle, parseDate, weekday, isoWeek,
+  today, addDays, longDate, shortDate, monthTitle, parseDate, weekday, isoWeek,
 } from './time.js';
 
 const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -24,7 +24,9 @@ export function viewTitle(model, weekStart = 1) {
   if (model.view === 'day') return longDate(model.cursor);
   if (model.view === 'agenda') return `From ${longDate(model.cursor)}`;
   const { first, last } = weekLayout(model, model.cursor, { weekStart });
-  return `Week ${isoWeek(model.cursor)}: ${shortDate(first)} to ${shortDate(last)} ${parseDate(last).year}`;
+  // As in the month: the week is numbered by its Thursday, whichever of its days is chosen.
+  const thursday = addDays(first, (4 - weekday(first) + 7) % 7);
+  return `Week ${isoWeek(thursday)}: ${shortDate(first)} to ${shortDate(last)} ${parseDate(last).year}`;
 }
 
 /** Draws whichever view is current into `surface`. */
@@ -88,11 +90,23 @@ function monthView(model, weekStart) {
   return grid;
 }
 
+/** Black or white, whichever reads better on a calendar's colour. */
+export function textOn(colour) {
+  const hex = /^#([0-9a-f]{6})$/i.exec(colour ?? '')?.[1];
+  if (!hex) return '#ffffff';
+  const [r, g, b] = [0, 2, 4].map((at) => {
+    const c = parseInt(hex.slice(at, at + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#000000' : '#ffffff';
+}
+
 function chip(row) {
   const node = element('button', 'chip');
-  node.dataset.uid = row.entry.uid;
-  node.dataset.date = row.date;
+  node.dataset.uid = keyOf(row.entry);
+  node.dataset.date = row.first ?? row.date;
   node.style.setProperty('--chip', row.calendar.colour);
+  node.style.setProperty('--chip-text', textOn(row.calendar.colour));
   node.classList.toggle('all-day', row.entry.allDay);
 
   if (!row.entry.allDay) node.append(element('span', 'chip-time', row.time));
@@ -178,8 +192,8 @@ function timeGrid(model, days, weekStart) {
 
 function block(row) {
   const node = element('button', 'event-block');
-  node.dataset.uid = row.entry.uid;
-  node.dataset.date = row.date;
+  node.dataset.uid = keyOf(row.entry);
+  node.dataset.date = row.first ?? row.date;
   node.style.setProperty('--top', String(row.start / DAY_MINUTES));
   node.style.setProperty('--height', String((row.end - row.start) / DAY_MINUTES));
   node.style.setProperty('--lane', String(row.lane));
@@ -218,8 +232,8 @@ function agendaView(model) {
 
     for (const row of day.entries) {
       const line = element('button', 'agenda-row');
-      line.dataset.uid = row.entry.uid;
-      line.dataset.date = row.date;
+      line.dataset.uid = keyOf(row.entry);
+      line.dataset.date = row.first ?? row.date;
       line.style.setProperty('--chip', row.calendar.colour);
       line.append(element('span', 'agenda-time', row.entry.allDay ? 'All day' : row.time));
       line.append(element('span', 'agenda-text', row.entry.summary || '(no title)'));
@@ -285,17 +299,17 @@ export function drawTasks(model, container, { includeCompleted = true } = {}) {
 
   for (const { entry, calendar } of rows) {
     const row = element('div', 'task-row');
-    row.dataset.uid = entry.uid;
+    row.dataset.uid = keyOf(entry);
     row.classList.toggle('done', entry.completed);
 
     const box = element('input');
     box.type = 'checkbox';
     box.checked = entry.completed;
-    box.dataset.uid = entry.uid;
+    box.dataset.uid = keyOf(entry);
     box.dataset.action = 'toggle-task';
 
     const text = element('button', 'task-text', entry.summary || '(no title)');
-    text.dataset.uid = entry.uid;
+    text.dataset.uid = keyOf(entry);
     text.style.setProperty('--chip', calendar.colour);
 
     row.append(box, text);

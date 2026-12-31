@@ -1,5 +1,7 @@
 /** Obsidian's everyday helpers: notes shown inside notes, the note of the day, templates, notes named by the minute. */
 
+import { blockContent } from './block-refs.js';
+
 const pad = (n, size = 2) => String(n).padStart(size, '0');
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -70,32 +72,83 @@ export async function vaultSettings(root, readText) {
   };
 }
 
+/** The note an embed names and the part of it: `Note#Heading`, `Note#^id`, or `#^id` for the note it is in. */
+export function splitTarget(target) {
+  const text = String(target ?? '');
+  const hash = text.indexOf('#');
+  return { title: (hash === -1 ? text : text.slice(0, hash)).trim(), part: hash === -1 ? '' : text.slice(hash + 1).trim() };
+}
+
 /**
- * The cache of notes shown inside others: each read once, shown again when it has been read.
- * @param {{resolve: (title: string) => ?string, read: (path: string) => Promise<object>, redraw: Function}} options
+ * The cache of notes shown inside others: each read once, read again when asked, the open note taken as it stands.
+ * @param {{resolve: (title: string) => ?string, read: (path: string) => Promise<?object>, redraw: Function, live?: (path: string) => ?object[], limit?: number}} options
  */
-export function embedLoader({ resolve, read, redraw }) {
+export function embedLoader({ resolve, read, redraw, live = () => null, limit = 200 }) {
+  // A path's blocks, null while it is first read, 'missing' or 'locked'.
   const cache = new Map();
-  return {
-    forget: () => cache.clear(),
-    /** The blocks to show for `Note#Section`, null while reading, 'missing' when there is no such note. */
-    content(target) {
-      const [title, section] = String(target).split('#');
-      const path = resolve(title.trim());
-      if (!path) return 'missing';
-      if (!cache.has(path)) {
-        cache.set(path, null);
-        read(path).then((note) => {
-          cache.set(path, note?.blocks ?? 'missing');
-          redraw();
-        }, () => {
-          cache.set(path, 'missing');
-          redraw();
-        });
+  // The read whose answer counts, one for each path; a forgotten path drops the answer of the read before.
+  const reading = new Map();
+
+  const start = (path) => {
+    const token = Symbol('read');
+    reading.set(path, token);
+    if (!cache.has(path)) cache.set(path, null);
+    const settle = (next) => {
+      if (reading.get(path) !== token) return;
+      reading.delete(path);
+      const before = cache.get(path);
+      cache.delete(path);
+      cache.set(path, next);
+      for (const old of cache.keys()) {
+        if (cache.size <= limit) break;
+        if (!reading.has(old)) cache.delete(old);
       }
-      const blocks = cache.get(path);
+      if (before === null || before === undefined || JSON.stringify(before) !== JSON.stringify(next)) redraw();
+    };
+    let answer;
+    try { answer = Promise.resolve(read(path)); } catch (error) { answer = Promise.reject(error); }
+    answer.then((note) => settle(note ? (Array.isArray(note.blocks) ? note.blocks : 'missing') : 'locked'), () => settle('missing'));
+  };
+
+  const blocksOf = (path) => {
+    const own = live(path);
+    if (Array.isArray(own)) return own;
+    if (!cache.has(path)) start(path);
+    return cache.get(path);
+  };
+
+  return {
+    /** Forgets one note, or every note, so the next showing reads it again. */
+    forget(path) {
+      if (path === undefined) {
+        cache.clear();
+        reading.clear();
+      } else {
+        cache.delete(path);
+        reading.delete(path);
+      }
+    },
+    /** Reads every note shown again, showing what it showed until the new text is in, and draws again only when one changed. */
+    refresh() {
+      for (const path of [...cache.keys()]) if (!reading.has(path)) start(path);
+    },
+    /** What an embed stands for, to see one shown inside itself: the note's path and the part, or null. */
+    key(target) {
+      const { title, part } = splitTarget(target);
+      const path = resolve(title);
+      return path ? `${path}#${part.toLowerCase()}` : null;
+    },
+    /** The blocks to show: null while reading, 'missing', 'locked', or 'no-part' when the note has no such heading or block. */
+    content(target) {
+      const { title, part } = splitTarget(target);
+      const path = resolve(title);
+      if (!path) return 'missing';
+      const blocks = blocksOf(path);
       if (!Array.isArray(blocks)) return blocks;
-      return sectionBlocks(blocks, section) ?? 'missing';
+      if (!part) return blocks;
+      if (part.startsWith('^')) return blockContent(blocks, part.slice(1)) ?? 'no-part';
+      // `Note#Chapter#Part` names the part under the chapter: the last heading is the one shown.
+      return sectionBlocks(blocks, part.split('#').pop().trim()) ?? 'no-part';
     },
   };
 }

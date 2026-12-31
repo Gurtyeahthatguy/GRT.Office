@@ -3,7 +3,7 @@
 use std::collections::hash_map::RandomState;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Largest meta file accepted.
@@ -90,7 +90,7 @@ pub fn note(slot: &Slot, meta: &serde_json::Value) -> io::Result<()> {
     if text.len() > META_LIMIT {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "meta is too large"));
     }
-    write_atomically(&meta_path(&slot.dir, &slot.id), &text)
+    crate::package::write_atomically(&meta_path(&slot.dir, &slot.id), &text)
 }
 
 /// Removes the slot's copy and its meta, keeping the slot itself.
@@ -183,18 +183,4 @@ fn remove_quietly(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
-}
-
-fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temp = target.with_extension("tmp");
-    let result = (|| {
-        let mut file = File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()
-    })();
-    if let Err(e) = result {
-        let _ = fs::remove_file(&temp);
-        return Err(e);
-    }
-    fs::rename(&temp, target)
 }

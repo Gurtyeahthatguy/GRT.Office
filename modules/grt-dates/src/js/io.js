@@ -1,6 +1,8 @@
 /** The only bridge between the interface and the filesystem. */
 
-import { parse, serialise } from './ical.js';
+import { parse, serialise, calendarFromBytes } from './ical.js';
+import { CHANGED } from './core/disk-changed.js';
+import { TABS_CHANGED } from './core/tabs.js';
 
 const { invoke } = window.__TAURI__.core;
 
@@ -42,8 +44,11 @@ export async function confirm(message, title = 'GRT Dates') {
   }
 }
 
-/** A reminder shown by the desktop. */
-export const notifyDesktop = (summary, body) => invoke('notify_desktop', { summary, body });
+/** Told the label of the tab at the front whenever the tabs change. */
+export const onFrontTab = (run) => window.__TAURI__.event.listen(TABS_CHANGED, (event) => run(event.payload?.active));
+
+/** A reminder shown by the desktop, once for its key whichever tab asks. */
+export const notifyDesktop = (summary, body, key) => invoke('notify_desktop', { summary, body, key });
 
 export async function notify(message, title = 'GRT Dates') {
   try {
@@ -62,25 +67,42 @@ export async function listCalendars(directory = null) {
 /** Larger than this a calendar file is refused. */
 const MAX_CALENDAR = 64 * 1024 * 1024;
 
-/** Reads and parses one calendar file. */
-export async function readCalendar(path) {
+async function readBytes(path) {
   const bytes = new Uint8Array(await invoke('read_file', { path }));
   if (bytes.length > MAX_CALENDAR) throw new Error('That calendar is too large to open');
-  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-  return parse(text);
+  return bytes;
+}
+
+/** The text of a file read before as a calendar, or null when it holds something else now; an error when it cannot be read. */
+export async function reopenText(path) {
+  const bytes = await readBytes(path);
+  try {
+    return calendarFromBytes(bytes);
+  } catch {
+    return null;
+  }
+}
+
+/** Reads one calendar file, with the text it had. */
+export async function readCalendar(path) {
+  const text = calendarFromBytes(await readBytes(path));
+  return { ...parse(text), text };
 }
 
 /** The file a calendar is written as. */
 export function calendarText(calendar) {
-  return serialise({ name: calendar.name, entries: calendar.entries, timezones: calendar.timezones ?? [], kept: calendar.kept ?? [] });
+  return serialise({ name: calendar.name, entries: calendar.entries, timezones: calendar.timezones ?? [], kept: calendar.kept ?? [], properties: calendar.properties ?? [] });
 }
 
-/** Writes a calendar back, whole. */
-export async function writeCalendar(path, calendar) {
-  const text = calendarText(calendar);
-  await invoke('write_file_atomic', new TextEncoder().encode(text), {
-    headers: { 'x-grt-path': encodeURIComponent(path) },
-  });
+/** Writes a calendar's text; true when it was written, false when the file changed since it was read. */
+export async function writeText(path, text) {
+  try {
+    await invoke('write_file_atomic', new TextEncoder().encode(text), { headers: { 'x-grt-path': encodeURIComponent(path) } });
+    return true;
+  } catch (error) {
+    if (String(error?.message ?? error).startsWith(CHANGED)) return false;
+    throw error;
+  }
 }
 
 export async function removeCalendarFile(path) {

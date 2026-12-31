@@ -24,14 +24,29 @@ export function tableModel(schema, data) {
   return {
     name: schema.name,
     columns: schema.columns.map((c) => ({
-      name: c.name, declared: c.type || 'TEXT', notNull: Boolean(c.notNull),
+      name: c.name, declared: c.type || 'TEXT', notNull: Boolean(c.notNull), default: c.default ?? null,
       autoIncrement: c === single && /^INTEGER$/i.test(c.type ?? ''),
     })),
     primaryKey,
-    foreignKeys: (schema.foreignKeys ?? []).map((k) => ({ columns: [k.column], table: k.table, toColumns: k.toColumn ? [k.toColumn] : [], onDelete: k.onDelete })),
+    foreignKeys: groupedKeys(schema),
     indexes: (schema.indexes ?? []).filter((i) => i.origin !== 'pk' && i.columns?.every(Boolean)).map((i) => ({ name: i.origin === 'c' ? i.name : null, columns: i.columns, unique: i.unique })),
-    rows: (data.rows ?? []).map((row) => row.map((v) => (v && typeof v === 'object' && typeof v.hex === 'string' ? fromHex(v.hex) : v))),
+    rows: (data.rows ?? []).map((row) => row.map(plainValue)),
   };
+}
+
+/** A value from the backend for a file: bytes, a number when it is held exactly, or its digits. */
+function plainValue(v) {
+  if (!v || typeof v !== 'object') return v;
+  if (typeof v.hex === 'string') return fromHex(v.hex);
+  if (typeof v.text === 'string') return new TextDecoder().decode(fromHex(v.text));
+  if (typeof v.number === 'string') return Number.isFinite(Number(v.number)) && (!/^-?\d+$/.test(v.number) || Number.isSafeInteger(Number(v.number))) ? Number(v.number) : v.number;
+  return v;
+}
+
+/** A table's foreign keys, a key of several columns as one when the schema says which rows go together. */
+function groupedKeys(schema) {
+  if (Array.isArray(schema.keys)) return schema.keys.map((k) => ({ columns: k.columns, table: k.table, toColumns: k.toColumns.filter(Boolean), onDelete: k.onDelete, onUpdate: k.onUpdate }));
+  return (schema.foreignKeys ?? []).map((k) => ({ columns: [k.column], table: k.table, toColumns: k.toColumn ? [k.toColumn] : [], onDelete: k.onDelete, onUpdate: k.onUpdate }));
 }
 
 /** The tables of a database in the order their foreign keys need, those pointed at first. */
@@ -169,11 +184,11 @@ export function reportDocument(report, definition) {
   return { blocks };
 }
 
-/** What a form or report read from a .odb becomes in GRT: the table it shows and how. */
-export function objectsFromOdb(database) {
+/** What a form or report read from a .odb becomes in GRT: the table it shows and how; views made again as views are left out of the queries. */
+export function objectsFromOdb(database, madeViews = new Set()) {
   const tables = new Set(database.tables.map((t) => t.name));
   const out = [];
-  for (const q of [...database.queries, ...database.views]) out.push({ kind: 'query', name: q.name, body: { sql: q.sql } });
+  for (const q of [...database.queries, ...database.views.filter((v) => !madeViews.has(v.name))]) out.push({ kind: 'query', name: q.name, body: { sql: q.sql } });
   for (const f of database.forms) {
     if (f.table && (f.commandType ?? 'table') === 'table' && tables.has(f.table)) out.push({ kind: 'form', name: f.name, body: { table: f.table, fields: f.fields } });
   }

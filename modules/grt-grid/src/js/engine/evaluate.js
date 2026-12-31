@@ -27,7 +27,10 @@ const REFERENCES = new Set([NODE.ref, NODE.range, NODE.name, NODE.spill]);
 
 /** One argument as the library sees it: its first value, all of them, and the block they form. */
 export function argument(result) {
-  if (isMatrix(result)) return { value: result.first, values: result.flat, grid: result.data, matrix: result };
+  if (isMatrix(result)) {
+    const block = result.asArgument ?? result;
+    return { value: block.first, values: block.flat, grid: block.data, matrix: block };
+  }
   return { value: result, values: [result], grid: [[result]], matrix: null };
 }
 
@@ -205,6 +208,48 @@ const finite = (value) => (Number.isFinite(value) ? value : ERROR.num);
 
 /** Functions that look at their arguments before, or instead of, working them out. */
 const LAZY = {
+  /**
+   * Data › Multiple Operations: the formula a cell holds, worked out again as if other cells held other values.
+   * Each formula it reads is worked out again under those values, so a chain of cells follows them.
+   */
+  'MULTIPLE.OPERATIONS'(args, context) {
+    if (args.length < 3 || args.length % 2 === 0 || args[0].type !== NODE.ref) return ERROR.value;
+    const depth = context.operations ?? 0;
+    if (depth > 4) return ERROR.ref;
+    const keyOf = (id, r, c) => `${id}|${r}|${c}`;
+    const overrides = new Map();
+    for (let i = 1; i + 1 < args.length; i += 2) {
+      // As in Calc, the value put in is a single cell's too, never a value written in the formula.
+      if (args[i].type !== NODE.ref || args[i + 1].type !== NODE.ref) return ERROR.value;
+      const id = sheetFor(args[i], context);
+      if (!id) return ERROR.ref;
+      overrides.set(keyOf(id, args[i].ref.row, args[i].ref.col), single(visit(args[i + 1], context)));
+    }
+    const worked = new Map();
+    let budget = 20000;
+    const inner = {
+      ...context,
+      operations: depth + 1,
+      valueAt: (id, r, c) => {
+        const at = keyOf(id, r, c);
+        if (overrides.has(at)) return overrides.get(at);
+        if (worked.has(at)) return worked.get(at);
+        const text = context.formulaAt?.(id, r, c);
+        if (!text) return context.valueAt(id, r, c);
+        budget -= 1;
+        if (budget < 0) return ERROR.value;
+        worked.set(at, ERROR.ref);
+        const { ast, error } = parse(text);
+        const value = error || !ast ? ERROR.value : single(visit(ast, { ...inner, sheetId: id, row: r, col: c }));
+        worked.set(at, value);
+        return value;
+      },
+    };
+    const target = args[0];
+    const id = sheetFor(target, context);
+    if (!id) return ERROR.ref;
+    return inner.valueAt(id, target.ref.row, target.ref.col);
+  },
   IF(args, context) {
     if (args.length < 2) return ERROR.value;
     const test = visit(args[0], context);
@@ -218,8 +263,14 @@ const LAZY = {
     if (!isMatrix(test)) return orBlank(choose(test, yes, no));
     const a = yes();
     const b = no();
-    return broadcast(test, broadcast(a, b, (x, y) => [x, y]), (t, pair) => (
+    const choice = (x, y) => broadcast(test, broadcast(x, y, (p, q) => [p, q]), (t, pair) => (
       Array.isArray(pair) ? orBlank(choose(t, () => pair[0], () => pair[1])) : pair));
+    const block = choice(a, b);
+    // The FALSE of an IF with no third part shows in cells, and is no value to the function the block goes to, as in Calc.
+    if (isMatrix(block) && (args.length < 3 || a?.asArgument || b?.asArgument)) {
+      block.asArgument = choice(a?.asArgument ?? a, args.length < 3 ? null : b?.asArgument ?? b);
+    }
+    return block;
   },
   IFS(args, context) {
     for (let i = 0; i + 1 < args.length; i += 2) {
@@ -387,36 +438,49 @@ const LAZY = {
     return args.length === 0 ? (context.sheetCount?.() ?? 1) : 1;
   },
   OFFSET(args, context) {
-    const area = areaOf(args[0], context);
-    if (!area) return ERROR.value;
-    const number = (i, fallback) => (args[i] && args[i].type !== NODE.missing ? toNumber(single(visit(args[i], context))) : fallback);
-    const rows = number(1, 0);
-    const cols = number(2, 0);
-    const height = number(3, area.bottom - area.top + 1);
-    const width = number(4, area.right - area.left + 1);
-    for (const value of [rows, cols, height, width]) if (isError(value)) return value;
-    const top = area.top + Math.trunc(rows);
-    const left = area.left + Math.trunc(cols);
-    const h = Math.trunc(height);
-    const w = Math.trunc(width);
-    if (h < 1 || w < 1 || top < 0 || left < 0 || top + h > ROW_COUNT || left + w > COL_COUNT) return ERROR.ref;
-    if (h === 1 && w === 1) return context.valueAt(area.sheetId, top, left);
-    return blockOf(area.sheetId, { from: { row: top, col: left }, to: { row: top + h - 1, col: left + w - 1 } }, context);
+    return cellsOf(offsetArea(args, context), context);
   },
   INDIRECT(args, context) {
-    const text = toText(single(visit(args[0], context)));
-    if (isError(text)) return text;
-    const area = areaFromText(text, context);
-    if (!area) return ERROR.ref;
-    if (area.top === area.bottom && area.left === area.right) return context.valueAt(area.sheetId, area.top, area.left);
-    return blockOf(area.sheetId, { from: { row: area.top, col: area.left }, to: { row: area.bottom, col: area.right } }, context);
+    return cellsOf(indirectArea(args, context), context);
   },
 };
 
 const orBlank = (value) => (value === undefined ? null : value);
 
+/** The cells OFFSET names, or the error it gives. */
+function offsetArea(args, context) {
+  const area = areaOf(args[0], context);
+  if (!area) return ERROR.value;
+  const number = (i, fallback) => (args[i] && args[i].type !== NODE.missing ? toNumber(single(visit(args[i], context))) : fallback);
+  const rows = number(1, 0);
+  const cols = number(2, 0);
+  const height = number(3, area.bottom - area.top + 1);
+  const width = number(4, area.right - area.left + 1);
+  for (const value of [rows, cols, height, width]) if (isError(value)) return value;
+  const top = area.top + Math.trunc(rows);
+  const left = area.left + Math.trunc(cols);
+  const h = Math.trunc(height);
+  const w = Math.trunc(width);
+  if (h < 1 || w < 1 || top < 0 || left < 0 || top + h > ROW_COUNT || left + w > COL_COUNT) return ERROR.ref;
+  return { sheetId: area.sheetId, top, left, bottom: top + h - 1, right: left + w - 1 };
+}
+
+/** The cells INDIRECT's text names, or the error it gives. */
+function indirectArea(args, context) {
+  const text = toText(single(visit(args[0], context)));
+  if (isError(text)) return text;
+  return areaFromText(text, context) ?? ERROR.ref;
+}
+
+/** The value of one cell or the block of several. */
+function cellsOf(area, context) {
+  if (isError(area)) return area;
+  if (area.top === area.bottom && area.left === area.right) return context.valueAt(area.sheetId, area.top, area.left);
+  return blockOf(area.sheetId, { from: { row: area.top, col: area.left }, to: { row: area.bottom, col: area.right } }, context);
+}
+
 /** The cells an argument names, when it names cells rather than computing a value. */
-function areaOf(node, context) {
+export function areaOf(node, context) {
   if (!node) return null;
   if (node.type === NODE.ref || node.type === NODE.spill) {
     const sheetId = sheetFor(node, context);
@@ -446,8 +510,8 @@ function areaOf(node, context) {
     return ast && ast !== node ? areaOf(ast, context) : null;
   }
   if (node.type === NODE.call && (node.name === 'OFFSET' || node.name === 'INDIRECT')) {
-    const value = LAZY[node.name](node.args, context);
-    if (isMatrix(value) && value.origin) return value.origin;
+    const area = node.name === 'OFFSET' ? offsetArea(node.args, context) : indirectArea(node.args, context);
+    return isError(area) ? null : area;
   }
   return null;
 }
@@ -492,6 +556,8 @@ function call(node, context) {
   const args = node.args.map((arg) => (arg.type === NODE.missing ? { value: null, values: [], grid: [[null]], matrix: null, missing: true }
     : { ...argument(visit(arg, context)), reference: REFERENCES.has(arg.type) }));
 
+  if (LIFTED.has(node.name) && args.some((arg) => arg.matrix && arg.matrix.rows * arg.matrix.cols > 1)) return lifted(implementation, args, context);
+
   try {
     const result = implementation(args, context);
     return result === undefined ? null : withOrigin(result, ...args.map((arg) => arg.matrix));
@@ -499,6 +565,44 @@ function call(node, context) {
     // A function that throws is a bug in this program, not in the sheet.
     return ERROR.value;
   }
+}
+
+/** Functions of single values, worked out value by value when given a block, as Excel and Calc's array formulas do. */
+const LIFTED = new Set([
+  'ABS', 'ACOS', 'ACOSH', 'ASIN', 'ASINH', 'ATAN', 'ATAN2', 'ATANH', 'CEILING', 'CEILING.MATH', 'COS', 'COSH', 'DEGREES', 'EVEN', 'EXP', 'FACT',
+  'FLOOR', 'FLOOR.MATH', 'INT', 'LN', 'LOG', 'LOG10', 'MOD', 'MROUND', 'ODD', 'POWER', 'QUOTIENT', 'RADIANS', 'ROUND', 'ROUNDDOWN', 'ROUNDUP',
+  'SIGN', 'SIN', 'SINH', 'SQRT', 'TAN', 'TANH', 'TRUNC',
+  'CHAR', 'CODE', 'LEFT', 'LEN', 'LOWER', 'MID', 'PROPER', 'REPT', 'RIGHT', 'SUBSTITUTE', 'TEXT', 'TRIM', 'UNICHAR', 'UNICODE', 'UPPER', 'VALUE',
+  'DATE', 'DAY', 'HOUR', 'MINUTE', 'MONTH', 'SECOND', 'TIME', 'WEEKDAY', 'YEAR',
+  'ISBLANK', 'ISERR', 'ISERROR', 'ISEVEN', 'ISLOGICAL', 'ISNA', 'ISNONTEXT', 'ISNUMBER', 'ISODD', 'ISTEXT', 'N', 'NOT',
+]);
+
+/** A single-value function over blocks: a single value, row or column stretches, and a place outside a block gives #N/A. */
+function lifted(implementation, args, context) {
+  const blocks = args.map((arg) => arg.matrix);
+  const rows = Math.max(...blocks.map((m) => m?.rows ?? 1));
+  const cols = Math.max(...blocks.map((m) => m?.cols ?? 1));
+  if (rows * cols > 1_000_000) return ERROR.value;
+  const at = (arg, r, c) => {
+    const m = arg.matrix;
+    if (!m) return arg;
+    const row = m.rows === 1 ? 0 : r;
+    const col = m.cols === 1 ? 0 : c;
+    if (row >= m.rows || col >= m.cols) return null;
+    const value = m.at(row, col);
+    return { value, values: [value], grid: [[value]], matrix: null, reference: false };
+  };
+  const result = Matrix.of(rows, cols, (r, c) => {
+    const cellArgs = args.map((arg) => at(arg, r, c));
+    if (cellArgs.includes(null)) return ERROR.na;
+    try {
+      const value = implementation(cellArgs, context);
+      return isMatrix(value) ? value.first : value ?? null;
+    } catch {
+      return ERROR.value;
+    }
+  });
+  return withOrigin(result, ...blocks);
 }
 
 /** Functions whose result depends on more than their arguments name. */

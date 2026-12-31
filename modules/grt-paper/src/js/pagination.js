@@ -24,7 +24,7 @@ export function paginate(blocks, pageHeight) {
   for (let i = 0; i < blocks.length; i += 1) {
     const block = blocks[i];
 
-    if (block.breakBefore && current.length > 0) {
+    if (block.breakBefore === true && current.length > 0) {
       breakAfter.add(current[current.length - 1]);
       flush();
     }
@@ -34,7 +34,7 @@ export function paginate(blocks, pageHeight) {
     let groupHeight = block.height;
     let groupEnd = i;
     // A page break asked for wins over keeping a block with the next.
-    while (blocks[groupEnd]?.keepWithNext && groupEnd + 1 < blocks.length && !blocks[groupEnd + 1].breakBefore) {
+    while (blocks[groupEnd]?.keepWithNext && groupEnd + 1 < blocks.length && blocks[groupEnd + 1].breakBefore !== true) {
       groupEnd += 1;
       groupHeight += blocks[groupEnd].height;
     }
@@ -115,7 +115,7 @@ export class Measurer {
         lines: rows || Math.max(1, Math.round(height / lineHeight)),
         // A heading belongs with what follows it; an image cannot be split.
         keepWithNext: block.kind === 'heading',
-        breakBefore: !!block.breakBefore,
+        breakBefore: block.breakBefore === true,
       };
 
       this.cache.set(block.id, { signature, entry });
@@ -128,7 +128,7 @@ function signatureOf(block) {
   // Cheap and sufficient: anything that changes the text or the style changes
   // this string, and nothing else does.
   return JSON.stringify([
-    block.kind, block.style, block.align, block.level, block.breakBefore,
+    block.kind, block.style, block.align, block.level, block.breakBefore, block.pageNumber,
     block.w, block.h,
     block.kind === 'list'
       ? block.items.map((i) => [i.level, i.runs.map((r) => r.text).join('')])

@@ -1,7 +1,10 @@
 /** Drawing objects as the PDF engine draws them: outlines, pictures and the lines of their text, placed and scaled on a page. */
 
+import { mediaSvg } from './media.js';
 import { pagePaths } from './render.js';
 import { svgToPrimitives } from '../svg-primitives.js';
+import { svgPrimitives } from '../images/svg-print.js';
+import { controlSvg } from './controls.js';
 import { fromBase64 } from '../formats/odf.js';
 
 /**
@@ -18,17 +21,25 @@ export function drawingPrimitives(o, options = {}) {
     for (const c of o.children ?? []) out.push(...drawingPrimitives(c, { ...options, objects: o.children }));
     return out;
   }
+  if (o.kind === 'control' || o.kind === 'media') {
+    const inner = o.kind === 'media' ? mediaSvg(o) : controlSvg(o);
+    const [cx, cy] = at(o.x, o.y);
+    if (inner) out.push(...svgToPrimitives(`<svg xmlns="http://www.w3.org/2000/svg" width="${o.w}" height="${o.h}">${inner}</svg>`, { x: cx, y: cy, scale }));
+    return out;
+  }
   if (o.kind === 'image') {
     const href = options.image?.(o) ?? o.resource;
     const m = /^data:([\w/+.-]+);base64,(.*)$/.exec(String(href ?? ''));
     if (!m) return out;
     const [ix, iy] = at(o.x, o.y);
+    let bytes;
+    // A picture whose data is damaged is left out rather than stopping the whole page.
+    try { bytes = fromBase64(m[2]); } catch { return out; }
     if (m[1] === 'image/svg+xml') {
-      const text = new TextDecoder().decode(fromBase64(m[2]));
-      const width = Number(/width="([\d.]+)/.exec(text)?.[1]) || o.w;
-      out.push(...svgToPrimitives(text, { x: ix, y: iy, scale: scale * (o.w / width) }));
+      // Stretched to its box, as the picture is on screen.
+      out.push(...svgPrimitives(new TextDecoder().decode(bytes), { x: ix, y: iy, w: o.w * scale, h: o.h * scale }));
     } else {
-      out.push({ type: 'image', bytes: fromBase64(m[2]), x: ix, y: iy, w: o.w * scale, h: o.h * scale, stretch: true, ...(o.crop ? { crop: o.crop } : {}) });
+      out.push({ type: 'image', bytes, x: ix, y: iy, w: o.w * scale, h: o.h * scale, stretch: true, ...(o.crop ? { crop: o.crop } : {}) });
     }
     return out;
   }

@@ -1,7 +1,7 @@
 /** The week and day grids. */
 
 import { addDays, startOfWeek, today } from '../time.js';
-import { occurrencesBetween, durationOf } from '../model.js';
+import { daysBetween, durationOf } from '../model.js';
 
 /** Pixels per minute is decided in CSS; the layout works in minutes. */
 export const DAY_MINUTES = 1440;
@@ -17,7 +17,7 @@ export function weekLayout(model, cursor, { days = 7, weekStart = 1 } = {}) {
   const last = addDays(first, days - 1);
   const now = today();
 
-  const rows = occurrencesBetween(model, first, last);
+  const rows = daysBetween(model, first, last);
   const byDate = new Map();
   for (const row of rows) {
     if (!byDate.has(row.date)) byDate.set(row.date, []);
@@ -50,7 +50,7 @@ export function placeSideBySide(rows) {
 
   const placed = sorted.map((row) => {
     const start = row.minutes;
-    const length = Math.max(durationOf(row.entry), 15);
+    const length = Math.max(row.lengthMinutes ?? durationOf(row.entry), 15);
     return { ...row, start, end: Math.min(start + length, DAY_MINUTES), lane: 0, lanes: 1 };
   });
 

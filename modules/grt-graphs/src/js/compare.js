@@ -6,7 +6,10 @@ const look = (node) => JSON.stringify([node.text, node.shape, node.style]);
  * What changed from `other` (the older diagram) to `model` (this one).
  * @returns {{added: Set<string>, changed: Set<string>, moved: Set<string>, removed: Object[], addedEdges: Set<string>, changedEdges: Set<string>, removedEdges: Object[]}}
  */
-export function compareDiagrams(model, other) {
+export function compareDiagrams(model, given) {
+  // The other drawing's page of the same id, else of the same name, else in the same place; a drawing of older versions is one page.
+  const pages = given.pages ?? [];
+  const other = pages.length ? pages.find((p) => p.id && p.id === model.page.id) ?? pages.find((p) => p.name === model.page.name) ?? pages[model.current] ?? {} : given;
   const theirs = (other.nodes ?? []).filter((n) => n && typeof n.id === 'string');
   const byId = new Map(theirs.map((n) => [n.id, n]));
   const pairs = new Map();

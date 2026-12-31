@@ -9,6 +9,8 @@ Part of [GRT Suite](../../README.md). Design document:
 
 - Month, week, day and agenda views
 - Events, all-day events, and repeating events with exceptions
+- One occurrence of a repeating event changed on its own, the rest left alone
+- Undo and redo for whatever is added, changed, moved or deleted
 - Several calendars at once, each with its own colour, shown or hidden
 - Tasks with a due date, a priority and a done state
 - Search across titles, places and notes
@@ -66,6 +68,12 @@ A recurrence rule using parts this program cannot expand, `BYSETPOS`,
 So are properties it has never heard of. Opening a calendar and saving it never
 silently loses what another program put there.
 
+The date another program wrote for a task's completion is kept until the task
+is marked again here; this program writes none of its own.
+
+Two tabs, or two programs, can write to one calendar: both sets of changes are
+kept, and you are asked only when the same entry changed on both sides.
+
 Where a rule cannot be fully expanded, the occurrences shown are marked
 approximate rather than drawn with false confidence.
 
@@ -85,7 +93,7 @@ npm run build
 npm test
 ```
 
-145 tests. The ones worth knowing about:
+The ones worth knowing about:
 
 - a written file carries no hostname or user name, **with canary tests proving
   the search would find one if it were there**; an absence test that cannot
@@ -122,5 +130,6 @@ scripts are served through links, so a reload picks up an edit.
 | `Ctrl+G` | go to a date; a click on the title does the same |
 | `Ctrl+N` | new event |
 | `Ctrl+S` | save |
+| `Ctrl+Z` `Ctrl+Shift+Z` | undo, redo |
 | `Ctrl+F` | search |
 | `Ctrl+K` | command palette |

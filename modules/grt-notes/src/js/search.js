@@ -65,13 +65,14 @@ export function searchByPattern(rows, pattern, { limit = 60 } = {}) {
   const hits = [];
   for (const row of rows) {
     if (hits.length >= limit) break;
-    const match = expression.exec(row.body ?? '') ?? expression.exec(row.title ?? '');
-    if (!match) continue;
+    const match = expression.exec(row.body ?? '');
+    if (!match && !expression.test(row.title ?? '')) continue;
     hits.push({
       path: row.path,
       title: row.title,
       tags: '',
-      snippet: snippetAround(row.body ?? '', match.index ?? 0, match[0].length),
+      // A match in the title alone shows how the note begins, with nothing marked.
+      snippet: match ? snippetAround(row.body ?? '', match.index, match[0].length) : String(row.body ?? '').slice(0, 96).replace(/\n+/g, ' '),
     });
   }
 

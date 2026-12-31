@@ -1,12 +1,39 @@
 /** Save pipeline. */
 
-import { PDFDocument, degrees } from '../vendor/pdf-lib.esm.js';
+import { PDFDocument, PDFPage, PDFObjectCopier, PDFArray, PDFDict, PDFName, PDFPageLeaf, PDFPageTree, degrees } from '../vendor/pdf-lib.esm.js';
 import { stripMetadata, auditBytes } from './core/metadata.js';
 import {
-  applyCrops, applyWatermark, applyPageNumbers, applyMetadata, applyMarks, applyAdditions,
+  applyCrops, applyWatermark, applyPageNumbers, applyMetadata, applyMarks, applyAdditions, turnOf,
 } from './operations.js';
 import { recompressImages } from './compress.js';
 import { fillAndFlatten } from './forms.js';
+import {
+  removeActiveContent, stripPartMetadata, markLayers, listLayers, placeNamedLinks, relinkPages, cutLooseEnds, dropUnreachable,
+} from './clean.js';
+import { carryOver, leftBehind, carryLabels, carryForm } from './carry.js';
+import { writeOver, overwriteHeader } from './core/disk-changed.js';
+
+/** Pages and groups of pages that do not say which they are, which the viewer shows and pdf-lib would skip, moving every page after them. */
+export function namePages(doc) {
+  const { context } = doc;
+  const type = PDFName.of('Type');
+  const seen = new Set();
+  const stack = [doc.catalog.get(PDFName.of('Pages'))];
+  while (stack.length) {
+    const ref = stack.pop();
+    const node = context.lookup(ref);
+    if (!(node instanceof PDFDict) || seen.has(node)) continue;
+    seen.add(node);
+    const kids = context.lookup(node.get(PDFName.of('Kids')));
+    const Kind = kids instanceof PDFArray ? PDFPageTree : PDFPageLeaf;
+    if (!(node instanceof Kind)) {
+      const named = Kind.fromMapWithContext(new Map(node.entries()), context);
+      named.set(type, PDFName.of(Kind === PDFPageTree ? 'Pages' : 'Page'));
+      context.assign(ref, named);
+    }
+    if (kids instanceof PDFArray) stack.push(...kids.asArray());
+  }
+}
 
 /**
  * Builds the final PDF bytes from an explicit page plan.
@@ -19,6 +46,10 @@ import { fillAndFlatten } from './forms.js';
  * @param {Object} [options.metadata] fields the user asked to set deliberately
  * @param {Object} [options.compress] {quality, maxSide}: pictures encoded again, smaller
  * @param {Function} [options.encode] how a picture is encoded again; the webview's canvas unless a test says otherwise
+ * @param {boolean} [options.clean] also take out attached files and links that lead outside the file
+ * @param {Function} [options.onRemoved] told what active content was taken out
+ * @param {Function} [options.onLeftBehind] told which bookmarks and attached files a covering box kept out
+ * @param {Function} [options.onPictures] told on which pages a box took out a whole picture by covering part of it
  * @returns {Promise<Uint8Array>}
  */
 export async function buildBytesFromPlan(model, plan, options = {}) {
@@ -40,6 +71,7 @@ export async function buildBytesFromPlan(model, plan, options = {}) {
   });
 
   const copiedByPosition = new Array(plan.length);
+  const parts = [];
 
   for (const [sourceId, positions] of positionsBySource) {
     const source = model.sources[sourceId];
@@ -51,6 +83,10 @@ export async function buildBytesFromPlan(model, plan, options = {}) {
       updateMetadata: false,
       ignoreEncryption: true,
     });
+    namePages(sourceDoc);
+    // The pages are counted as the viewer counted them, or what was done to one would land on another.
+    const shown = model.pages?.filter((page) => page.sourceId === sourceId).length;
+    if (shown && sourceDoc.getPageCount() !== shown) throw new Error('This PDF lists its pages in a way GRT Read cannot save safely, so nothing was written');
     // A filled form's answers become part of its pages before they are copied.
     const answers = (options.forms ?? model.forms)?.[sourceId];
     if (answers && Object.keys(answers).length) {
@@ -61,7 +97,18 @@ export async function buildBytesFromPlan(model, plan, options = {}) {
     // copyPages copies only the objects actually referenced by the requested
     // pages.
     const indices = positions.map((position) => plan[position].originalIndex);
-    const copied = await output.copyPages(sourceDoc, indices);
+    const place = placeNamedLinks(sourceDoc, indices.map((index) => sourceDoc.getPage(index)));
+    markLayers(sourceDoc);
+    // As copyPages does, with the copier kept: what belongs to the whole document must find the objects its pages brought.
+    await sourceDoc.flush();
+    const copier = PDFObjectCopier.for(sourceDoc.context, output.context);
+    const copied = indices.map((index) => {
+      const node = copier.copy(sourceDoc.getPage(index).node);
+      return PDFPage.of(node, output.context.register(node), output);
+    });
+    const places = new Map();
+    positions.forEach((position, i) => { if (!places.has(indices[i])) places.set(indices[i], position); });
+    parts.push({ sourceId, doc: sourceDoc, copier, places, place });
 
     copied.forEach((page, i) => {
       copiedByPosition[positions[i]] = page;
@@ -72,11 +119,26 @@ export async function buildBytesFromPlan(model, plan, options = {}) {
     const { rotation } = plan[i];
     if (rotation !== 0) {
       // The rotation must be added to whatever the original page already had.
-      const current = page.getRotation().angle;
+      const current = turnOf(page);
       page.setRotation(degrees((current + rotation) % 360));
     }
     output.addPage(page);
   });
+  // While every page still looks as it was copied, or a page written on would no longer be found by its links.
+  relinkPages(output);
+  // A bookmark or a file attached may repeat the words a box covers: with one, neither is kept.
+  const covered = plan.some((step) => step.marks?.some((mark) => mark.type === 'redact'));
+  carryOver(output, parts, { files: !options.clean && !covered, words: !covered });
+  if (covered) options.onLeftBehind?.(leftBehind(parts));
+  carryLabels(output, parts, plan);
+  listLayers(output);
+  for (const page of copiedByPosition) {
+    // Pages may share one list of content or of notes: each gets its own, so what is added to one is not on the other.
+    for (const key of ['Contents', 'Annots']) {
+      const list = output.context.lookup(page.node.get(PDFName.of(key)));
+      if (list instanceof PDFArray) page.node.set(PDFName.of(key), output.context.obj(list.asArray()));
+    }
+  }
 
   // Redaction rewrites content streams, so it runs before anything is drawn
   // on top and before the crop box narrows what is visible.
@@ -89,20 +151,33 @@ export async function buildBytesFromPlan(model, plan, options = {}) {
     );
   }
 
+  if (marks.pictures.length) options.onPictures?.(marks.pictures);
+
   const additions = await applyAdditions(output, copiedByPosition, plan);
-  if (additions.dropped) options.onDropped?.(additions.dropped);
+  let { dropped } = additions;
 
   applyCrops(copiedByPosition, plan);
 
   // Decorations are drawn onto the pages already in the output document, so
   // they go through exactly the same serialisation as everything else.
-  if (watermark?.text) await applyWatermark(output, copiedByPosition, watermark);
-  if (pageNumbers) await applyPageNumbers(output, copiedByPosition, pageNumbers);
+  if (watermark?.text) dropped += await applyWatermark(output, copiedByPosition, watermark);
+  if (pageNumbers) dropped += await applyPageNumbers(output, copiedByPosition, pageNumbers);
+  if (dropped) options.onDropped?.(dropped);
   if (compress) await recompressImages(output, compress, encode);
+
+  carryForm(output, parts);
+
+  // Scripts and programs to start never leave GRT; a clean copy also drops attached files and links outside.
+  const removed = removeActiveContent(output, { clean: Boolean(options.clean) });
+  options.onRemoved?.(removed);
 
   // Metadata stripping AFTER construction.
   stripMetadata(output);
+  stripPartMetadata(output);
   applyMetadata(output, metadata);
+  // Whatever was taken out above, and any object left behind by a rewrite, is not written.
+  cutLooseEnds(output);
+  dropUnreachable(output);
 
   const bytes = await output.save({
     useObjectStreams: true,   // reduces file size.
@@ -139,9 +214,9 @@ export async function buildOutputBytes(model, options = {}) {
 export async function writeBytes(bytes, path) {
   const { invoke } = window.__TAURI__.core;
 
-  await invoke('write_file_atomic', bytes, {
-    headers: { 'x-grt-path': encodeURIComponent(path) },
-  });
+  await writeOver(path, (overwrite) => invoke('write_file_atomic', bytes, {
+    headers: { 'x-grt-path': encodeURIComponent(path), ...overwriteHeader(overwrite) },
+  }));
 }
 
 /**

@@ -4,6 +4,10 @@ import { parse, transform, NODE } from './parser/parser.js';
 import { evaluate } from './engine/evaluate.js';
 import { isMatrix, isBlank, isError, ERROR } from './engine/values.js';
 import { formatValue } from './format.js';
+import { setItemNamer } from './core/formats/pivot-items.js';
+
+// Files name the items of pivot tables as Grid shows them.
+setItemNamer((value, pattern) => formatValue(value, pattern));
 import { least, greatest } from './core/extent.js';
 
 /** The summaries a value field can use, with LibreOffice's names for their captions. */
@@ -28,8 +32,7 @@ function spread(list, sample, root) {
   return root ? Math.sqrt(v) : v;
 }
 
-/** The most records and distinct items a pivot table works through, so a careless range cannot hang it. */
-const MAX_RECORDS = 200000;
+/** The most distinct items a pivot table lists, so a careless field cannot hang it; past them it says so. */
 const MAX_ITEMS = 5000;
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -71,7 +74,7 @@ export function readSource(sourceRef, engine, sheetId) {
   if (!isMatrix(block) || block.rows < 2) return { fields: [], records: [], error: 'The source needs a row of names and at least one row of data' };
   const fields = block.data[0].map((name, i) => (isBlank(name) ? `Column ${i + 1}` : String(name)));
   const records = [];
-  for (let r = 1; r < block.rows && records.length < MAX_RECORDS; r += 1) {
+  for (let r = 1; r < block.rows; r += 1) {
     const row = block.data[r];
     if (row.every((v) => isBlank(v))) continue;
     records.push(row);
@@ -87,6 +90,9 @@ function itemOf(value, rule) {
   if (isError(value)) return { key: value, label: value };
   return { key: typeof value === 'string' ? value.toLowerCase() : value, label: typeof value === 'number' ? formatValue(value) : String(value) };
 }
+
+/** The label a value shows as an item of a field, grouped by the field's rule when it has one; what pivot filters keep. */
+export const pivotItemLabel = (value, rule) => itemOf(value, rule).label;
 
 const keyOf = (items) => JSON.stringify(items.map((i) => i.key));
 
@@ -139,13 +145,15 @@ export function caption(dataField) {
   return `${(FUNCTIONS[dataField.fn] ?? FUNCTIONS.sum).label} - ${dataField.field}`;
 }
 
-/** The records a pivot table counts: those its filters let through. */
+/** The records a pivot table counts: those its filters let through, by items or, from a timeline, by a span of dates. */
 function filtered(pivot, source, fieldIndex) {
-  const tests = (pivot.filters ?? []).filter((f) => f.values?.length).map((f) => {
+  const tests = (pivot.filters ?? []).filter((f) => f.values?.length || f.range).map((f) => {
     const index = fieldIndex(f.field);
+    if (index === -1) return () => false;
+    if (f.range) return (record) => typeof record[index] === 'number' && record[index] >= f.range.from && record[index] < f.range.to;
     const allowed = new Set(f.values.map(String));
     const rule = pivot.groups?.[f.field];
-    return (record) => index !== -1 && allowed.has(itemOf(record[index], rule).label);
+    return (record) => allowed.has(itemOf(record[index], rule).label);
   });
   return source.records.filter((record) => tests.every((test) => test(record)));
 }
@@ -171,11 +179,12 @@ export function computePivot(pivot, source) {
   // Every record goes into the cell of its row items and column items.
   const rowKeys = new Map();
   const colKeys = new Map();
+  let partial = false;
   for (const record of records) {
     const r = itemsFor(record, rowFields);
     const c = itemsFor(record, colFields);
-    if (!rowKeys.has(keyOf(r)) && rowKeys.size < MAX_ITEMS) rowKeys.set(keyOf(r), r);
-    if (!colKeys.has(keyOf(c)) && colKeys.size < MAX_ITEMS) colKeys.set(keyOf(c), c);
+    if (!rowKeys.has(keyOf(r))) { if (rowKeys.size < MAX_ITEMS) rowKeys.set(keyOf(r), r); else partial = true; }
+    if (!colKeys.has(keyOf(c))) { if (colKeys.size < MAX_ITEMS) colKeys.set(keyOf(c), c); else partial = true; }
   }
   const byItems = (a, b) => {
     for (let i = 0; i < a.length; i += 1) {
@@ -214,7 +223,7 @@ export function computePivot(pivot, source) {
   const grid = [];
   const left = Math.max(1, rowFields.length);
   // Filters first, one row each, then a blank row.
-  for (const f of pivot.filters ?? []) grid.push([f.field, f.values?.length === 1 ? f.values[0] : f.values?.length ? '(several)' : '- all -']);
+  for (const f of pivot.filters ?? []) grid.push([f.field, f.values?.length === 1 ? f.values[0] : f.values?.length || f.range ? '(several)' : '- all -']);
   if ((pivot.filters ?? []).length) grid.push([]);
   const headerTop = grid.length;
 
@@ -284,7 +293,7 @@ export function computePivot(pivot, source) {
   const width = greatest(grid.map((r) => r.length));
   return {
     cells: grid.map((r) => Array.from({ length: width }, (_, i) => (r[i] === undefined ? null : r[i]))),
-    headerTop, bodyTop, left, kinds: lines.map((l) => l.kind), dataFields, rowFields, colFields,
+    partial, headerTop, bodyTop, left, kinds: lines.map((l) => l.kind), dataFields, rowFields, colFields,
   };
 }
 

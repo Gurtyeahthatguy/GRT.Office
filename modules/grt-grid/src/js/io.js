@@ -1,5 +1,7 @@
 /** The only bridge between the interface and the filesystem. */
 
+import { writeOver, overwriteHeader } from './core/disk-changed.js';
+import { OFFERED_SHEET_EXTENSIONS } from './core/formats/old-sheets.js';
 const { invoke } = window.__TAURI__.core;
 
 export const FILTERS = {
@@ -12,15 +14,27 @@ export const FILTERS = {
   xml: [{ name: 'Excel 2003 XML workbook', extensions: ['xml'] }],
   ots: [{ name: 'OpenDocument spreadsheet template', extensions: ['ots'] }],
   xltx: [{ name: 'Excel template', extensions: ['xltx'] }],
+  xlsm: [{ name: 'Excel workbook with macros', extensions: ['xlsm'] }],
+  dif: [{ name: 'Data Interchange Format', extensions: ['dif'] }],
+  slk: [{ name: 'SYLK', extensions: ['slk', 'sylk'] }],
+  dbf: [{ name: 'dBASE table', extensions: ['dbf'] }],
   spreadsheets: [
-    { name: 'Spreadsheets', extensions: ['grt', 'ods', 'fods', 'xlsx', 'ots', 'xltx', 'xltm', 'xls', 'xlt', 'xlw', 'ett', 'xml'] },
+    { name: 'Spreadsheets', extensions: ['grt', 'ods', 'fods', 'xlsx', 'xlsm', 'ots', 'xltx', 'xltm', 'xls', 'xlt', 'xlw', 'ett', 'xml', 'dif', 'slk', 'sylk', 'dbf', 'gnumeric', 'json', 'parquet', 'xlsb', 'numbers', ...OFFERED_SHEET_EXTENSIONS] },
     { name: 'GRT spreadsheet', extensions: ['grt'] },
     { name: 'OpenDocument spreadsheet', extensions: ['ods', 'fods'] },
-    { name: 'Excel workbook', extensions: ['xlsx', 'xls', 'xlw', 'xml'] },
+    { name: 'Excel workbook', extensions: ['xlsx', 'xlsm', 'xlsb', 'xls', 'xlw', 'xml'] },
     { name: 'Templates', extensions: ['ots', 'xltx', 'xltm', 'xlt', 'ett'] },
+    { name: 'Gnumeric workbooks', extensions: ['gnumeric'] },
+    { name: 'Apple Numbers', extensions: ['numbers'] },
+    { name: 'Data files', extensions: ['dif', 'slk', 'sylk', 'dbf', 'json', 'xml', 'parquet'] },
+    { name: 'Older formats', extensions: OFFERED_SHEET_EXTENSIONS },
   ],
   csv: [{ name: 'Comma-separated values', extensions: ['csv', 'tsv', 'txt'] }],
   pdf: [{ name: 'PDF', extensions: ['pdf'] }],
+  png: [{ name: 'PNG picture', extensions: ['png'] }],
+  jpeg: [{ name: 'JPEG picture', extensions: ['jpg', 'jpeg'] }],
+  webp: [{ name: 'WebP picture', extensions: ['webp'] }],
+  svg: [{ name: 'SVG picture', extensions: ['svg'] }],
   image: [{ name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'] }],
   certificate: [{ name: 'Certificate', extensions: ['pem', 'crt', 'cer', 'der'] }],
 };
@@ -42,6 +56,16 @@ export async function pickToOpen(filters = FILTERS.grt, title = 'Open') {
   return toPath(await invoke('plugin:dialog|open', {
     options: { title, multiple: false, directory: false, filters },
   }));
+}
+
+/** Several files at once, for the Document Converter. */
+export async function pickManyToOpen(filters, title) {
+  const result = await invoke('plugin:dialog|open', { options: { title, multiple: true, directory: false, filters } });
+  return (Array.isArray(result) ? result : result ? [result] : []).map(toPath).filter(Boolean);
+}
+
+export async function pickFolder(title) {
+  return toPath(await invoke('plugin:dialog|open', { options: { title, multiple: false, directory: true } }));
 }
 
 export async function pickToSave(defaultPath, filters = FILTERS.grt, title = 'Save') {
@@ -69,12 +93,19 @@ export async function readDocument(path, password = null) {
   return JSON.parse(raw);
 }
 
+/** What every .grt says about itself: docs/grt-format.md. */
+const MANIFEST = { kind: 'grid', format_version: 1, parts: [{ path: 'content/main.json', media_type: 'application/json' }], links: [] };
+
 export async function writeDocument(path, document, password = null) {
-  return invoke('write_grt', {
+  return writeOver(path, (overwrite) => invoke('write_grt', {
     path,
-    parts: { 'content/main.json': `${JSON.stringify(document, null, 2)}\n` },
+    overwrite,
+    parts: {
+      'manifest.json': `${JSON.stringify(MANIFEST, null, 2)}\n`,
+      'content/main.json': `${JSON.stringify(document, null, 2)}\n`,
+    },
     password,
-  });
+  }));
 }
 
 export async function readText(path) {
@@ -83,15 +114,15 @@ export async function readText(path) {
 }
 
 export async function writeText(path, text) {
-  await invoke('write_file_atomic', new TextEncoder().encode(text), {
-    headers: { 'x-grt-path': encodeURIComponent(path) },
-  });
+  await writeOver(path, (overwrite) => invoke('write_file_atomic', new TextEncoder().encode(text), {
+    headers: { 'x-grt-path': encodeURIComponent(path), ...overwriteHeader(overwrite) },
+  }));
 }
 
 export async function writeBytes(path, bytes) {
-  await invoke('write_file_atomic', bytes, {
-    headers: { 'x-grt-path': encodeURIComponent(path) },
-  });
+  await writeOver(path, (overwrite) => invoke('write_file_atomic', bytes, {
+    headers: { 'x-grt-path': encodeURIComponent(path), ...overwriteHeader(overwrite) },
+  }));
 }
 
 export async function fileExists(path) {

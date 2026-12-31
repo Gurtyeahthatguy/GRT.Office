@@ -1,10 +1,11 @@
 [package]
 name = "grt-slides"
-version = "0.5.0"
+version = "1.0.0"
 description = "Local editor for presentations, with a projection mode"
 authors = ["GRT Project"]
 license = "MIT"
 edition = "2021"
+publish = false
 
 [lib]
 name = "grt_slides_lib"

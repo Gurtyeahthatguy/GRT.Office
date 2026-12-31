@@ -5,21 +5,28 @@ import { searchEverywhere } from './core/everywhere.js';
 import { autocorrectOptions, applyToDocument } from './core/autocorrect-ui.js';
 import { createSpellChecker } from './core/spelling.js';
 import { createProofing } from './core/proofing-ui.js';
-import { makeBlock, runsText } from './core/editor/model.js';
+import { makeBlock, runsText, itemIndices } from './core/editor/model.js';
+import { point, collapsed } from './core/editor/selection.js';
+import { setBlockKind } from './core/editor/commands.js';
 import { InputCapture } from './core/editor/input.js';
 import { EditorController } from './core/editor/controller.js';
-import { showPanel, readFields, escapeHtml, isDialogOpen } from './core/panel.js';
+import { showPanel, showChoice, readFields, escapeHtml, isDialogOpen } from './core/panel.js';
 import { linkGraph, around, forceLayout, graphSvg } from './core/link-graph.js';
 import { openPalette, isPaletteOpen } from './core/palette.js';
+import { installHelp, openHelp } from './core/help.js';
+import { Tabs } from './core/tabs.js';
 import { THEMES, applyTheme } from './core/theme.js';
 import { SaveBeforeClose } from './core/closing.js';
+import { writingMode } from './core/writing-mode.js';
+import { languageOf } from './core/readability.js';
+import { cleanLang } from './core/editor/model.js';
 
 import {
   NoteDocument, makeTodo, makeCallout, makeEmbed, parseTagInput, toParts, fromMarkdown, toMarkdown,
 } from './note.js';
 
 /** Markdown as the blocks of a note, without ids that would clash with the note they go into. */
-const fromMarkdownBlocks = (markdown) => fromMarkdown(markdown, '').blocks.map(({ id, md, ...block }) => block);
+const withoutIds = (blocks) => blocks.map(({ id, md, ...block }) => block);
 const toMarkdownText = (document) => toMarkdown(document);
 import { NotesRenderer } from './render-notes.js';
 import * as tree from './tree.js';
@@ -40,7 +47,8 @@ import * as io from './io.js';
 import * as locks from './locks.js';
 import * as settingsStore from './settings.js';
 import { insertFormula, editFormula } from './formulas.js';
-import { embedLoader, formatDate, fillTemplate, uniqueName, vaultSettings, insideVault } from './extras.js';
+import { embedLoader, formatDate, fillTemplate, uniqueName, vaultSettings, insideVault, sectionBlocks } from './extras.js';
+import * as blockRefs from './block-refs.js';
 import { parseYaml, runBase, noteFacts, cellText } from './bases.js';
 import { whenMathReady } from './core/math.js';
 
@@ -68,6 +76,8 @@ let titleIndex = links.buildTitleIndex([]);
 
 let renderer = null;
 let titleBefore = { title: '', ours: false };
+/** Whether the title was typed in since its file name and the links to it last followed. */
+let titleTouched = false;
 /** Spelling and grammar, with GRT's own dictionaries; made once the editor exists. */
 let proofing = null;
 
@@ -86,10 +96,13 @@ let saveProblem = null;
 
 /** Closing waits for the note being typed to reach its file. */
 const closing = new SaveBeforeClose({
-  pending: () => !runtime.ephemeral && !!notePath && note.dirty,
+  pending: () => !runtime.ephemeral && !!notePath && (note.dirty || titleTouched),
   flush: async () => {
     clearTimeout(typingSaveTimer);
-    if (await saveNow()) return true;
+    if (await saveNow()) {
+      await settleTitle();
+      return true;
+    }
     throw new Error(saveProblem ?? 'the note was not written');
   },
   toast,
@@ -105,17 +118,23 @@ async function start() {
   el('ephemeral').classList.toggle('hidden', !runtime.ephemeral);
 
   embeds = embedLoader({
-    resolve: (title) => links.resolve(title, titleIndex),
+    // `![[#^id]]` names the note it is in.
+    resolve: (title) => (title ? links.resolve(title, titleIndex) : notePath),
     read: async (path) => {
       // A note in a protected notebook shows only while its notebook is open.
       if (locks.isProtected(archive, path) && !keys.get(archive, path)) return null;
       return io.readNote(path, keys.get(archive, path) ?? null);
     },
     redraw: () => editor?.draw(),
+    // The note being written is shown as it stands, so a block of it shown elsewhere in it follows each keystroke.
+    live: (path) => (path === notePath ? note.blocks : null),
   });
   renderer = new NotesRenderer(surface(), {
     resolveLink: (title) => links.resolve(title, titleIndex),
     embedContent: (target) => embeds.content(target),
+    embedKey: (target) => embeds.key(target),
+    currentKey: () => (notePath ? `${notePath}#` : null),
+    hasBlock,
   });
   editor = new EditorController(surface(), renderer, { onChange: refreshAfterEdit, lineBreaks: true, autocorrect: () => settings.autocorrect });
   proofing = createProofing({
@@ -131,7 +150,10 @@ async function start() {
   await loadArchive();
   await reindex();
 
-  await openFirst();
+  // A note named at start, or the one a new tab was opened for; otherwise the first.
+  const named = runtime.initialFile && /\.(grt|md)$/i.test(runtime.initialFile) ? runtime.initialFile : null;
+  if (named) await openNote(named);
+  else await openFirst();
 
   wire();
   await closing.start();
@@ -195,8 +217,11 @@ async function rebuildCatalogue(pages) {
   const bodies = await io.indexDump().catch(() => []);
   const byPath = new Map(bodies.map((row) => [row.path, row]));
 
+  // Notes of an opened protected notebook are not in the index: what is known of them stays while it is open.
+  const held = new Map(catalogue.map((row) => [row.path, row]));
   catalogue = pages.map((page) => {
     const row = byPath.get(page.path);
+    if (!row && held.has(page.path) && locks.isProtected(archive, page.path) && keys.get(archive, page.path)) return held.get(page.path);
     return {
       path: page.path,
       title: row?.title || search.fallbackTitle(page),
@@ -225,7 +250,73 @@ function showSaveState(state) {
   node.classList.toggle('failed', state === 'failed');
 }
 
-async function saveNow() {
+/** Writes and renames of notes take turns: an older save never ends after a newer one, nor on a name already left. */
+let turn = Promise.resolve();
+function inTurn(run) {
+  const done = turn.then(run);
+  turn = done.catch(() => {});
+  return done;
+}
+
+function saveNow() {
+  return inTurn(saveNote);
+}
+
+/** Makes sure the open note is on the disk before another takes its place; false when the person stays on it. */
+async function leaveNote() {
+  if (runtime.ephemeral || !notePath) return true;
+  // One question at a time: another dialog on screen is answered first.
+  if (isDialogOpen()) return false;
+  return inTurn(async () => await saveNote() || askToLeave());
+}
+
+async function askToLeave() {
+  const name = tree.baseName(notePath);
+  const choice = await showChoice('Not saved', `<p>What you wrote in ${escapeHtml(name)} is not in its file${saveProblem ? `: ${escapeHtml(saveProblem)}` : ''}.</p>`, [
+    { id: 'stay', label: 'Stay on this note', primary: true },
+    { id: 'copy', label: 'Save a copy' },
+    { id: 'leave', label: 'Leave without saving' },
+  ]);
+  if (choice === 'copy') {
+    try {
+      await saveCopy();
+      return true;
+    } catch (error) {
+      await io.notify(`Cannot save a copy.\n\n${error}`, 'Not saved');
+      return false;
+    }
+  }
+  if (choice !== 'leave') return false;
+  note.dirty = false;
+  return true;
+}
+
+/** The open note written beside its file, under a name nothing has. */
+async function saveCopy() {
+  const folder = tree.parentOf(notePath);
+  await loadArchive();
+  const siblings = siblingsIn(folder);
+  const title = `${note.title || 'Note'} (copy)`;
+  let path;
+  if (inVault()) path = tree.join(folder, tree.vaultFileName(title, siblings));
+  else if (notePassword) path = tree.join(folder, locks.lockedFileName(tree.nextOrder(siblings)));
+  else path = tree.join(folder, tree.noteFileName(tree.nextOrder(siblings), title));
+  await io.writeNote(path, note, notePassword);
+  note.dirty = false;
+  await loadArchive();
+  await reindex();
+  toast(`Saved as ${tree.baseName(path)}`);
+}
+
+const siblingsIn = (folder) => tree.allNotes(archive).filter((page) => tree.parentOf(page.path) === folder).map((page) => page.file);
+
+/** Reads the archive again, for notes made meanwhile by another tab or program. */
+async function freshen() {
+  await loadArchive();
+  await reindex();
+}
+
+async function saveNote() {
   if (runtime.ephemeral) { showSaveState('unsaved'); return false; }
   if (!notePath || !note.dirty) return true;
 
@@ -238,8 +329,10 @@ async function saveNow() {
     await io.writeNote(path, written, password);
     keepVersion(written, path, password);
     if (JSON.stringify(toParts(written)) === parts) written.dirty = false;
+    // Every step kept for undo now differs from the file.
+    if (written === note) editor?.undo?.markSaved();
     showSaveState('saved');
-    await indexCurrent();
+    await indexCurrent(written, path);
     return true;
   } catch (error) {
     saveProblem = String(error?.message ?? error);
@@ -260,23 +353,23 @@ function autoSave({ typed = false } = {}) {
   else saveNow();
 }
 
-async function indexCurrent() {
-  if (!notePath || runtime.ephemeral) return;
+async function indexCurrent(doc = note, path = notePath) {
+  if (!path || runtime.ephemeral) return;
   try {
-    if (!locks.isProtected(archive, notePath)) {
+    if (!locks.isProtected(archive, path)) {
       await io.indexUpsert({
-        path: notePath,
-        title: note.title,
-        tags: note.tags.join(' '),
-        body: note.plainText(),
+        path,
+        title: doc.title,
+        tags: doc.tags.join(' '),
+        body: doc.plainText(),
         modified: Math.floor(Date.now() / 1000),
       });
     }
-    const row = catalogue.find((item) => item.path === notePath);
-    const outgoing = links.linksInNote(note);
-    const body = locks.isProtected(archive, notePath) ? '' : note.plainText();
-    if (row) Object.assign(row, { title: note.title, links: outgoing, body, tags: [...note.tags] });
-    else catalogue.push({ path: notePath, title: note.title, links: outgoing, body, tags: [...note.tags] });
+    const row = catalogue.find((item) => item.path === path);
+    const outgoing = links.linksInNote(doc);
+    const body = locks.isProtected(archive, path) ? '' : doc.plainText();
+    if (row) Object.assign(row, { title: doc.title, links: outgoing, body, tags: [...doc.tags] });
+    else catalogue.push({ path, title: doc.title, links: outgoing, body, tags: [...doc.tags] });
     titleIndex = links.buildTitleIndex(catalogue);
   } catch (error) {
     console.warn(`Cannot index this note: ${error}`);
@@ -292,15 +385,31 @@ function refresh() {
   drawBacklinks();
   updateToolbar();
   el('btn-vault').textContent = inVault() ? 'Close vault' : 'Open vault';
+  drawGoal();
+}
+
+/** The word goal at the foot of the window, when one is set. */
+function drawGoal() {
+  writing.refresh();
+  const text = writing.status();
+  const node = el('writing-goal');
+  if (node && node.textContent !== text) node.textContent = text;
 }
 
 function drawHeader() {
   const title = el('note-title');
   if (title.value !== note.title) title.value = note.title;
+  // The window and its tab are named after the note.
+  document.title = `${note.title || 'Untitled'} - GRT Notes`;
   el('note-tags').value = note.tags.map((tag) => `#${tag}`).join(' ');
 }
 
+/** A list redrawn under the pointer between press and release would swallow the click. */
+let treePressed = false;
+let treeStale = false;
+
 function drawTree() {
+  if (treePressed) { treeStale = true; return; }
   const collapsedSet = new Set(settings.collapsed);
   const rows = tree.flatten(archive, { collapsed: collapsedSet });
   const list = document.createElement('div');
@@ -374,6 +483,14 @@ function drawBacklinks() {
     row.className = 'backlink';
     row.dataset.path = link.path;
     row.textContent = link.title || tree.baseName(link.path);
+    // Links to blocks of this note are counted, as Logseq counts its block references.
+    if (link.blocks > 0) {
+      const count = document.createElement('span');
+      count.className = 'backlink-blocks';
+      count.textContent = `${link.blocks} block${link.blocks === 1 ? '' : 's'}`;
+      row.title = `${link.blocks} link${link.blocks === 1 ? '' : 's'} to blocks of this note`;
+      row.append(' ', count);
+    }
     list.append(row);
   }
 
@@ -422,6 +539,7 @@ function refreshAfterEdit({ typed = false } = {}) {
   updateToolbar();
   maybeComplete();
   autoSave({ typed });
+  drawGoal();
 }
 
 // Notes
@@ -455,7 +573,7 @@ async function vaultFacts() {
 
 /** Shows a view in place of the editor: its tabs, then a table or cards of the notes it picks. */
 async function openBase(path, view = 0) {
-  await saveNow();
+  if (!await leaveNote()) return;
   let base;
   try {
     base = parseYaml(await io.readText(path));
@@ -551,19 +669,25 @@ async function changeDrawing(id) {
 }
 
 async function openNote(path) {
+  if (!await leaveNote()) return;
   closeBase();
-  await saveNow();
   const password = await passwordFor(path);
   if (password === undefined) return;
+  let next;
   try {
-    note = await io.readNote(path, password);
+    next = await io.readNote(path, password);
   } catch (error) {
     await io.notify(`Cannot open that note.\n\n${error}`, 'Open failed');
     return;
   }
+  // Letters typed while the other note was read belong to the one still open.
+  if (note.dirty && !await leaveNote()) return;
+  note = next;
   notePath = path;
   notePassword = password;
   rememberTitle();
+  // What other notes show is read again for the note opened, as they may have changed since.
+  embeds.forget();
   editor.attach(note);
   showSaveState('idle');
   refresh();
@@ -572,6 +696,7 @@ async function openNote(path) {
 /** Remembers the title links reach this note by, until it is renamed; links that reached another note are not ours to change. */
 function rememberTitle() {
   const title = note?.title ?? '';
+  titleTouched = false;
   titleBefore = { title, ours: !!title && links.resolve(title, titleIndex) === notePath && !links.isAmbiguous(title, titleIndex) };
 }
 
@@ -583,6 +708,7 @@ async function editOtherNote(path, change) {
   const other = await io.readNote(path, password);
   if (!change(other)) return false;
   await io.writeNote(path, other, password);
+  embeds.forget(path);
   const isProtected = locks.isProtected(archive, path);
   if (!isProtected) {
     await io.indexUpsert({ path, title: other.title, tags: other.tags.join(' '), body: other.plainText(), modified: Math.floor(Date.now() / 1000) });
@@ -594,21 +720,22 @@ async function editOtherNote(path, change) {
 
 /** Every link to an old title made to name a new one, in every note it can open; returns how many notes changed and how many it could not open. */
 async function updateLinks(oldTitle, newTitle, { skip = null, inOpenNote = false } = {}) {
-  const old = oldTitle.trim().toLowerCase();
+  const old = links.linkKey(links.linkName(oldTitle));
+  const reaches = (l) => links.linkKey(l) === links.linkKey(oldTitle) || links.linkKey(l.split('/').pop()) === old;
   let changed = 0;
   let closed = 0;
   for (const row of [...catalogue]) {
     if (row.path === notePath || row.path === skip) continue;
     // A note in a closed protected notebook cannot be read; it is counted and left.
     if (locks.isProtected(archive, row.path) && !keys.get(archive, row.path)) { closed += 1; continue; }
-    if (!(row.links ?? []).some((l) => l.toLowerCase() === old)) continue;
+    if (!(row.links ?? []).some(reaches)) continue;
     try {
-      if (await editOtherNote(row.path, (other) => tools.renameLinks(other, oldTitle, newTitle) > 0)) changed += 1;
+      if (await editOtherNote(row.path, (other) => tools.renameLinks(other, oldTitle, links.linkName(newTitle)) > 0)) changed += 1;
     } catch (error) {
       console.warn(`Cannot update the links in ${row.path}: ${error}`);
     }
   }
-  if (inOpenNote && notePath && tools.renameLinks(note, oldTitle, newTitle) > 0) {
+  if (inOpenNote && notePath && tools.renameLinks(note, oldTitle, links.linkName(newTitle)) > 0) {
     editor.attach(note);
     autoSave();
   }
@@ -680,6 +807,7 @@ async function dailyNote() {
   const conf = await helperSettings();
   const name = formatDate(new Date(), conf.daily.format);
   const title = name.split('/').pop();
+  await freshen();
   const existing = links.resolve(title, titleIndex);
   if (existing) {
     await openNote(existing);
@@ -703,7 +831,7 @@ async function insertTemplate() {
   const conf = await helperSettings();
   const base = inVault() ? archive.root : archive.notebooks[0]?.path ?? archive.root;
   const folder = tree.join(base, conf.templates.folder);
-  const templates = tree.allNotes(archive).filter((page) => page.path.startsWith(`${folder}/`));
+  const templates = tree.allNotes(archive).filter((page) => page.path.startsWith(tree.join(folder, ' ').trimEnd()));
   if (templates.length === 0) {
     await io.notify(`No templates yet: notes in the folder ${conf.templates.folder} are the templates.`, 'Templates');
     return;
@@ -718,22 +846,23 @@ async function insertTemplate() {
   const text = path.endsWith('.md') ? await io.readText(path) : null;
   const source = text ?? (await io.readNote(path, keys.get(archive, path) ?? null).then((n) => toMarkdownText(n)));
   const filled = fillTemplate(source, { title: note?.title ?? '', ...conf.templates });
-  const blocks = fromMarkdownBlocks(filled);
+  const read = fromMarkdown(filled, '');
   editor.selection = at;
-  editor.handlers.insertBlocks(blocks);
+  editor.handlers.insertBlocks(withoutIds(read.blocks));
+  if (read.tags.length || read.properties.length) { tools.addProperties(note, read); keepHead(); drawHeader(); autoSave(); }
 }
 
 async function newNote({ folder = null, title = '', body = null, markdown = null, blocks = null } = {}) {
   const target = folder ?? currentFolder();
   if (!target) return;
 
-  await saveNow();
+  if (!await leaveNote()) return;
   const password = await passwordFor(target);
   if (password === undefined) return;
 
-  const siblings = tree.allNotes(archive)
-    .filter((page) => tree.parentOf(page.path) === target)
-    .map((page) => page.file);
+  // The names are read again: another tab or program may have made a note since.
+  await loadArchive();
+  const siblings = siblingsIn(target);
 
   const fresh = new NoteDocument();
   fresh.setTitle(title);
@@ -741,20 +870,30 @@ async function newNote({ folder = null, title = '', body = null, markdown = null
     fresh.blocks = [makeBlock('paragraph')];
     fresh.setRuns(fresh.blocks[0].id, [{ text: body }]);
   }
-  if (markdown) fresh.blocks = fromMarkdownBlocks(markdown);
+  if (markdown) {
+    const read = fromMarkdown(markdown, '');
+    fresh.blocks = withoutIds(read.blocks);
+    tools.addProperties(fresh, read);
+  }
   if (blocks?.length) fresh.blocks = structuredClone(blocks);
   fresh.dirty = true;
 
   let path;
-  if (inVault()) path = tree.join(target, tree.vaultFileName(title, siblings));
-  else if (password) path = tree.join(target, locks.lockedFileName(tree.nextOrder(siblings)));
-  else path = tree.join(target, tree.noteFileName(tree.nextOrder(siblings), title || 'note'));
-  if (inVault()) fresh.setTitle(tree.baseName(path).replace(/\.md$/i, ''));
+  for (let tries = 0; tries < 100; tries += 1) {
+    if (inVault()) path = tree.join(target, tree.vaultFileName(title, siblings));
+    else if (password) path = tree.join(target, locks.lockedFileName(tree.nextOrder(siblings)));
+    else path = tree.join(target, tree.noteFileName(tree.nextOrder(siblings), title || 'note'));
+    if (inVault()) fresh.setTitle(tree.baseName(path).replace(/\.md$/i, ''));
+    // A name taken since the names were read is left alone, and the next one tried; any other trouble is told by the save.
+    if (await io.createNote(path, fresh, password).catch(() => true)) break;
+    siblings.push(tree.baseName(path).replace(/\.(md|grt)$/i, ''));
+  }
 
   note = fresh;
   notePath = path;
   notePassword = password;
   titleBefore = { title: '', ours: false };
+  titleTouched = false;
   editor.attach(note);
 
   await saveNow();
@@ -765,41 +904,72 @@ async function newNote({ folder = null, title = '', body = null, markdown = null
   el('note-title').focus();
 }
 
-/** Renames the file to match the title. */
-async function syncFileName() {
-  // In a protected notebook a file name never carries the title.
-  if (!notePath || runtime.ephemeral || locks.isProtected(archive, notePath)) return;
+/** Title, tags and properties are changed outside the text's undo: its steps take the values of now. */
+function keepHead() {
+  for (const step of [...editor.undo.past, ...editor.undo.future]) {
+    Object.assign(step, { title: note.title, tags: [...note.tags], properties: structuredClone(note.properties) });
+  }
+}
 
-  const folder = tree.parentOf(notePath);
+/** After typing in the title: the file takes its name, then the links follow. The note is held here, since a click may open another meanwhile. */
+async function settleTitle() {
+  if (!titleTouched || !notePath) return;
+  titleTouched = false;
+  const edited = note;
+  const before = titleBefore;
+  const from = notePath;
+  await saveNow();
+  const path = await syncFileName(edited, from);
+  if (path) await followRename(path, before, edited.title);
+  closing.update();
+}
+
+/** Renames the file to match the title; the path it has now, or null when a vault's note could not take its name. */
+async function syncFileName(edited, path) {
+  // In a protected notebook a file name never carries the title.
+  if (runtime.ephemeral || locks.isProtected(archive, path)) return path;
+
+  const folder = tree.parentOf(path);
   let wanted;
   if (inVault()) {
     const others = tree.allNotes(archive)
-      .filter((page) => tree.parentOf(page.path) === folder && page.path !== notePath)
+      .filter((page) => tree.parentOf(page.path) === folder && page.path !== path)
       .map((page) => page.file);
-    wanted = tree.join(folder, tree.vaultFileName(note.title, others));
+    wanted = tree.join(folder, tree.vaultFileName(edited.title, others));
   } else {
-    const { order } = tree.parseNoteFile(tree.baseName(notePath).replace(/\.grt$/, ''));
+    const { order } = tree.parseNoteFile(tree.baseName(path).replace(/\.grt$/, ''));
     wanted = tree.join(folder, tree.noteFileName(
       Number.isFinite(order) && order < Number.MAX_SAFE_INTEGER ? order : 1,
-      note.title || 'note',
+      edited.title || 'note',
     ));
   }
 
-  if (wanted === notePath) return;
-
-  try {
-    await io.renameEntry(notePath, wanted);
-    await io.indexRemove(notePath);
-    await pathChanged(notePath, wanted);
-    const row = catalogue.find((item) => item.path === notePath);
-    if (row) row.path = wanted;
-    notePath = wanted;
-    await indexCurrent();
-    await loadArchive();
-    refresh();
-  } catch {
-    // A name already in use, or a locked file.
+  if (wanted !== path) {
+    try {
+      await inTurn(async () => {
+        await io.renameEntry(path, wanted);
+        if (notePath === path) notePath = wanted;
+      });
+    } catch (error) {
+      // A name already in use, or a locked file: the title is in a .grt note, but a vault's note is its file name.
+      if (!inVault()) return path;
+      toast(`The file could not be renamed: ${error}`, true);
+      return null;
+    }
   }
+  // A vault's note is called as its file is, so links are given that name.
+  if (inVault()) edited.title = tree.baseName(wanted).replace(/\.md$/i, '');
+  if (wanted !== path) {
+    await io.indexRemove(path).catch(() => {});
+    await pathChanged(path, wanted);
+    const row = catalogue.find((item) => item.path === path);
+    if (row) row.path = wanted;
+    await indexCurrent(edited, wanted);
+    await loadArchive();
+  }
+  if (edited === note) keepHead();
+  refresh();
+  return wanted;
 }
 
 async function deleteNote(path) {
@@ -891,11 +1061,16 @@ async function runSearch() {
   } else {
     // Operators narrow what the index finds by the text: tag:, path:, task:, [property:value].
     const parsed = tools.parseQuery(query);
-    hits = parsed.text ? await io.indexSearch(parsed.text).catch(() => []) : catalogue.map((row) => ({ path: row.path, title: row.title, snippet: '' }));
+    // Operators choose among every match, not among the first few.
+    hits = parsed.text ? await io.indexSearch(parsed.text, tools.hasOperators(parsed) ? 100000 : 60).catch(() => []) : catalogue.map((row) => ({ path: row.path, title: row.title, snippet: '' }));
     if (tools.hasOperators(parsed)) {
       const kept = [];
-      for (const hit of hits.slice(0, 2000)) {
-        const row = catalogue.find((item) => item.path === hit.path);
+      const byPath = new Map(catalogue.map((item) => [item.path, item]));
+      for (const hit of hits) {
+        if (round !== searchRound) return;
+        const row = byPath.get(hit.path);
+        // Tags and paths first, so only the notes they leave are read.
+        if (!tools.meetsOperators({ tags: row?.tags ?? [] }, hit.path, { ...parsed, tasks: [], properties: [] })) continue;
         // Tags and paths are known from the catalogue; tasks and properties need the note itself.
         const needsNote = parsed.tasks.length || parsed.properties.length;
         const subject = needsNote ? await io.readNote(hit.path).catch(() => null) : { tags: row?.tags ?? [] };
@@ -1000,6 +1175,9 @@ function acceptCompletion(title, from) {
 
 /** A note written without choosing where it goes. */
 async function quickNote() {
+  const folder = tree.join(archive.root, tree.folderName(settings.quickNoteNotebook));
+  // A locked notebook asks for its password before anything is written, not after.
+  if (await passwordFor(folder) === undefined) return;
   const confirmed = await showPanel('Quick note', `
     <label>Write it down<textarea data-field="text" rows="5" placeholder="Anything. File it later."></textarea></label>
     <p class="hint">Goes to the "${escapeHtml(settings.quickNoteNotebook)}" notebook.</p>
@@ -1009,7 +1187,6 @@ async function quickNote() {
   const text = String(readFields().text ?? '').trim();
   if (!text) return;
 
-  const folder = tree.join(archive.root, tree.folderName(settings.quickNoteNotebook));
   try {
     await io.createFolder(folder);
   } catch { /** it may already exist. */ }
@@ -1021,6 +1198,43 @@ async function quickNote() {
     title: firstLine.slice(0, 60),
     body: text,
   });
+}
+
+// A PDF's highlights
+
+/** The highlights and notes kept in a PDF, made into a note beside the one open. */
+async function importPdfHighlights() {
+  const what = 'Import Highlights from PDF';
+  const path = await io.pickPdf(what);
+  if (!path) return;
+  const fileName = tree.baseName(path);
+  let bytes;
+  try {
+    bytes = await io.readBytes(path);
+  } catch {
+    await io.notify(`${fileName} could not be read. GRT Notes reads files in your Documents and Downloads folders.`, what);
+    return;
+  }
+  // pdf-lib is large, so it is loaded only when a PDF is read.
+  const { readHighlights, highlightsNote, PdfRefused } = await import('./pdf-highlights.js');
+  let found;
+  try {
+    found = await readHighlights(bytes);
+  } catch (error) {
+    await io.notify(error instanceof PdfRefused ? `${fileName}: ${error.message}` : `${fileName} could not be read as a PDF.`, what);
+    return;
+  }
+  if (found.items.length === 0) {
+    await io.notify(`${fileName} keeps no highlights or notes as annotations. Highlights drawn into the page, as GRT Read saves them, are part of the page and cannot be read back.`, what);
+    return;
+  }
+  const { title, blocks } = highlightsNote(found, fileName);
+  await newNote({ title, blocks });
+  const count = found.items.length;
+  const said = [`${count} ${count === 1 ? 'highlight or note' : 'highlights and notes'} from ${fileName}`];
+  if (found.unread) said.push(`the text of ${found.unread} ${found.unread === 1 ? 'page' : 'pages'} could not be read`);
+  if (found.cut) said.push(`only the first ${count} were read`);
+  toast(said.join('; '), Boolean(found.unread || found.cut));
 }
 
 // Export
@@ -1103,7 +1317,7 @@ async function openVault() {
     await io.notify(String(error), 'That folder cannot be opened');
     return;
   }
-  await saveNow();
+  if (!await leaveNote()) return;
   settings.vault = checked;
   settingsStore.save(settings);
   notePath = null;
@@ -1115,7 +1329,7 @@ async function openVault() {
 }
 
 async function closeVault() {
-  await saveNow();
+  if (!await leaveNote()) return;
   settings.vault = null;
   settingsStore.save(settings);
   notePath = null;
@@ -1133,7 +1347,7 @@ async function editProperties() {
   const kept = note.properties.filter((p) => p.type === 'raw');
   const valueField = (p, i) => {
     if (p.type === 'checkbox') return `<input type="checkbox" data-field="value_${i}"${p.value ? ' checked' : ''}>`;
-    if (p.type === 'list') return `<input data-field="value_${i}" value="${escapeHtml((p.value ?? []).join(', '))}" placeholder="one, two">`;
+    if (p.type === 'list') return `<input data-field="value_${i}" value="${escapeHtml(tools.listText(p.value))}" placeholder="one, two">`;
     const type = { number: 'number', date: 'date', datetime: 'datetime-local' }[p.type] ?? 'text';
     return `<input type="${type}" data-field="value_${i}" value="${escapeHtml(p.value ?? '')}">`;
   };
@@ -1158,7 +1372,7 @@ async function editProperties() {
     let value = fields[`value_${i}`];
     if (type === 'checkbox') value = Boolean(value);
     else if (type === 'number') value = value === '' || value === null ? null : Number(value);
-    else if (type === 'list') value = String(value ?? '').split(',').map((v) => v.trim()).filter(Boolean);
+    else if (type === 'list') value = tools.listItems(value);
     else value = value === '' ? null : String(value);
     // A value left as it was keeps the type and form it came with.
     if (before && before.key === key && before.type === type && JSON.stringify(before.value) === JSON.stringify(value)) next.push(before);
@@ -1166,7 +1380,8 @@ async function editProperties() {
   }
   note.setProperties([...next, ...kept]);
   const tags = next.find((p) => p.key === 'tags');
-  if (tags) note.tags = parseTagInput((tags.value ?? []).join(' '));
+  if (tags) note.tags = parseTagInput([].concat(tags.value ?? []).join(' '));
+  keepHead();
   drawHeader();
   autoSave();
 }
@@ -1177,7 +1392,10 @@ async function exportArchive() {
 
   const pages = tree.allNotes(archive);
   const entries = [];
+  let locked = 0;
+  const unread = [];
   for (const page of pages) {
+    if (locks.isProtected(archive, page.path) && !keys.get(archive, page.path)) { locked += 1; continue; }
     try {
       entries.push({
         note: await io.readNote(page.path, keys.get(archive, page.path)),
@@ -1185,7 +1403,7 @@ async function exportArchive() {
         section: page.section,
         file: page.file,
       });
-    } catch { /** one unreadable note must not stop the export. */ }
+    } catch { unread.push(page.file); /** one unreadable note must not stop the export. */ }
   }
 
   const { files, lost } = archiveToMarkdown(entries);
@@ -1195,6 +1413,8 @@ async function exportArchive() {
 
   await io.notify(
     `${files.length} note(s) written, keeping the notebook and section folders.`
+    + (locked ? `\n\n${locked} note(s) in locked notebooks were left out: open those notebooks first.` : '')
+    + (unread.length ? `\n\nCould not be read: ${unread.join(', ')}.` : '')
     + (lost.length > 0 ? `\n\nMarkdown cannot carry: ${lost.join(', ')}.` : ''),
     'Archive exported',
   );
@@ -1246,6 +1466,25 @@ async function askNewPassword(title, hint) {
 }
 
 /** Seals every note of the notebook in front of you with a password. */
+/** The versions kept for notebooks of this archive that are gone or were renamed before their versions followed them; another archive's stay, as it may only be unplugged. */
+async function forgetGoneNotebooks() {
+  if (runtime.ephemeral || inVault() || !archive.root) return 0;
+  const here = archive.notebooks.map((each) => each.path);
+  const kept = settings.historyNotebooks.filter((path) => here.includes(path) || tree.parentOf(path) !== archive.root);
+  try {
+    const keep = await Promise.all([...new Set([...here, ...kept])].map((path) => io.historyKey('notebook', path)));
+    const gone = await io.historyPrune(keep) ?? 0;
+    if (kept.length !== settings.historyNotebooks.length) {
+      settings.historyNotebooks = kept;
+      await settingsStore.save(settings);
+    }
+    return gone;
+  } catch (error) {
+    console.warn(`Cannot clean the old versions: ${error}`);
+    return 0;
+  }
+}
+
 async function protectNotebook() {
   if (inVault()) {
     await io.notify('A vault is Markdown that Obsidian reads as it is, so its notes cannot carry a password.', 'Protect notebook');
@@ -1253,24 +1492,31 @@ async function protectNotebook() {
   }
   const notebook = locks.notebookOf(archive, notePath ?? currentFolder());
   if (!notebook) return;
-  if (notebook.protected) {
-    toast(`${notebook.name} is protected already`);
-    return;
-  }
-  const password = await askNewPassword(`Protect “${notebook.name}”`,
+  // Protecting it again seals the notes an earlier try left in the clear.
+  const password = notebook.protected ? await passwordFor(notebook.path) : await askNewPassword(`Protect “${notebook.name}”`,
     'Every note in it is sealed with this password, and its titles leave the file names and the search index. '
     + 'The names of the notebook and of its sections stay visible. Without the password nobody can open it, '
     + 'and there is no way to recover it. Copies written in the clear before may stay on the disk until it reuses that space.');
   if (!password) return;
-  await saveNow();
-
+  if (!await leaveNote()) return;
+  toast(`Sealing ${notebook.name}…`);
+  const failed = [];
+  let sealed = 0;
+  // One turn for the whole of it: what is typed meanwhile is saved after, sealed and under the new name.
+  await inTurn(async () => {
   // The marker goes first: a notebook left half sealed by a crash still asks for its password.
-  await io.writeMarker(tree.join(notebook.path, locks.MARKER), locks.MARKER_PARTS, password);
+  if (!notebook.protected) await io.writeMarker(tree.join(notebook.path, locks.MARKER), locks.MARKER_PARTS, password);
   const pages = tree.allNotes(archive).filter((page) => locks.notebookOf(archive, page.path) === notebook);
   let current = notePath;
   for (const page of pages) {
-    const read = await io.readNote(page.path);
-    await io.writeNote(page.path, read, password);
+    try {
+      await io.writeNote(page.path, await io.readNote(page.path, password), password);
+      sealed += 1;
+    } catch {
+      // One damaged note must not leave the others in the clear.
+      failed.push(tree.baseName(page.path));
+      continue;
+    }
     await io.indexRemove(page.path).catch(() => {});
     const folder = tree.parentOf(page.path);
     const { order } = tree.parseNoteFile(tree.baseName(page.path).replace(/\.grt$/, ''));
@@ -1294,8 +1540,11 @@ async function protectNotebook() {
     notePath = current;
   }
   if (notePath && locks.isProtected(archive, notePath)) notePassword = password;
+  });
+  const old = await forgetGoneNotebooks();
   refresh();
-  toast(`${notebook.name} is protected: ${pages.length} note(s) sealed`);
+  toast(`${notebook.name} is protected: ${sealed} note(s) sealed${old ? `; versions of ${old} notebook(s) that are no longer here deleted` : ''}`);
+  if (failed.length) await io.notify(`These notes could not be read, so they were not sealed and stay as they are:\n\n${failed.join('\n')}`, 'Protect notebook');
 }
 
 /** Takes the password off the notebook in front of you. */
@@ -1306,27 +1555,37 @@ async function unprotectNotebook() {
   if (!password) return;
   const sure = await io.confirm(`Take the password off “${notebook.name}”?\n\nIts notes are written in the clear and searched again.`, 'Remove protection');
   if (!sure) return;
-  await saveNow();
-  const pages = tree.allNotes(archive).filter((page) => locks.notebookOf(archive, page.path) === notebook);
-  for (const page of pages) {
-    const read = await io.readNote(page.path, password);
-    await io.writeNote(page.path, read, null);
-  }
-  await io.deleteEntry(tree.join(notebook.path, locks.MARKER));
+  if (!await leaveNote()) return;
+  const failed = [];
+  await inTurn(async () => {
+    const pages = tree.allNotes(archive).filter((page) => locks.notebookOf(archive, page.path) === notebook);
+    for (const page of pages) {
+      try {
+        await io.writeNote(page.path, await io.readNote(page.path, password), null);
+      } catch {
+        // One damaged note must not keep the others sealed.
+        failed.push(tree.baseName(page.path));
+      }
+    }
+    await io.deleteEntry(tree.join(notebook.path, locks.MARKER));
+    if (notePath && locks.notebookOf(archive, notePath) === notebook) notePassword = null;
+  });
   keys.drop(notebook.path);
   // Versions sealed with the password taken off could not be read again.
   await io.historyForget(await io.historyKey('notebook', notebook.path)).catch(() => {});
-  if (notePath && locks.notebookOf(archive, notePath) === notebook) notePassword = null;
   await loadArchive();
   await reindex();
   refresh();
   toast(`${notebook.name} is no longer protected`);
+  if (failed.length) await io.notify(`These notes could not be read and stay as they are:\n\n${failed.join('\n')}`, 'Remove protection');
 }
 
 /** Forgets every password given, and closes a protected note that is open. */
 async function lockNotebooks() {
-  await saveNow();
+  if (!await leaveNote()) return;
   keys.forget();
+  embeds.forget();
+  hidePreview();
   if (notePath && locks.isProtected(archive, notePath)) {
     note = new NoteDocument();
     notePath = null;
@@ -1334,6 +1593,8 @@ async function lockNotebooks() {
     editor.attach(note);
   }
   await rebuildCatalogue(tree.allNotes(archive));
+  editor.draw();
+  runSearch();
   refresh();
   toast('Protected notebooks locked');
 }
@@ -1385,21 +1646,16 @@ function wire() {
 
   el('note-title').oninput = (event) => {
     note.setTitle(event.target.value);
+    titleTouched = true;
+    keepHead();
     autoSave({ typed: true });
     refresh();
   };
-  el('note-title').onblur = async () => {
-    // Taken now, since a click elsewhere may open another note while this one saves.
-    const path = notePath;
-    const before = titleBefore;
-    const now = note?.title ?? '';
-    await saveNow();
-    await followRename(path, before, now);
-    await syncFileName();
-  };
+  el('note-title').onblur = () => settleTitle();
 
   el('note-tags').onchange = (event) => {
     note.setTags(parseTagInput(event.target.value));
+    keepHead();
     drawHeader();
     autoSave();
   };
@@ -1428,10 +1684,8 @@ function wire() {
     const kind = event.target.value;
     if (!kind) return;
     editor.edit(() => {
-      note.setBlockKind(editor.selection.anchor.blockId,
-        kind.startsWith('h') ? 'heading' : kind,
-        kind.startsWith('h') ? { level: Number(kind.slice(1)) } : {});
-      return editor.selection;
+      const at = collapsed(editor.selection.anchor);
+      return setBlockKind(note, at, kind.startsWith('h') ? 'heading' : kind, kind.startsWith('h') ? { level: Number(kind.slice(1)) } : {});
     });
     event.target.value = '';
     refresh();
@@ -1441,6 +1695,11 @@ function wire() {
   el('search-mode').onchange = (event) => { searchMode = event.target.value; runSearch(); };
 
   el('tree').addEventListener('click', onTreeClick);
+  el('tree').addEventListener('mousedown', () => { treePressed = true; }, true);
+  const released = () => setTimeout(() => { treePressed = false; if (treeStale) { treeStale = false; drawTree(); } }, 0);
+  for (const kind of ['mouseup', 'dragend']) window.addEventListener(kind, released, true);
+  // Not in the capture phase: the title losing the caret is a blur too.
+  window.addEventListener('blur', released);
   el('bookmark-list').addEventListener('click', onResultClick);
   surface().addEventListener('mouseover', onLinkHover);
   surface().addEventListener('mouseout', (event) => {
@@ -1472,6 +1731,8 @@ function wire() {
   document.addEventListener('keydown', onKey);
   window.addEventListener('pagehide', () => { saveNow(); });
   window.addEventListener('blur', () => { saveNow(); });
+  // Back from another window or program, the notes shown here are read again in case they changed there.
+  window.addEventListener('focus', () => { embeds?.refresh(); });
 }
 
 /** Inserts a block; one that holds text takes the caret. */
@@ -1518,18 +1779,19 @@ async function moveNote(path, folder) {
     await io.notify('A note in a protected notebook stays in it. To take it out, remove the notebook\'s password first.', 'Cannot move');
     return;
   }
-  if (path === notePath) await saveNow();
-  const siblings = tree.allNotes(archive).filter((page) => tree.parentOf(page.path) === folder).map((page) => page.file);
+  if (path === notePath && !await leaveNote()) return;
+  const password = toProtected && !fromProtected ? await passwordFor(folder) : null;
+  if (password === undefined) return;
+  const siblings = siblingsIn(folder);
   const row = catalogue.find((item) => item.path === path);
   let wanted;
   try {
+    await inTurn(async () => {
     if (inVault()) {
       wanted = tree.join(folder, tree.vaultFileName(tree.baseName(path).replace(/\.md$/i, ''), siblings));
       await io.renameEntry(path, wanted);
     } else if (toProtected && !fromProtected) {
       // Into a protected notebook: written sealed under a name without the title, then the clear file goes.
-      const password = await passwordFor(folder);
-      if (!password) return;
       const read = await io.readNote(path);
       wanted = tree.join(folder, locks.lockedFileName(tree.nextOrder(siblings)));
       await io.writeNote(wanted, read, password);
@@ -1540,20 +1802,24 @@ async function moveNote(path, folder) {
       wanted = tree.join(folder, toProtected ? locks.lockedFileName(tree.nextOrder(siblings)) : tree.noteFileName(tree.nextOrder(siblings), row?.title || slug || 'note'));
       await io.renameEntry(path, wanted);
     }
+    if (path === notePath) {
+      notePath = wanted;
+      if (toProtected) notePassword = keys.get(archive, folder) ?? notePassword;
+    }
+    });
   } catch (error) {
     await io.notify(`Cannot move that note.\n\n${error}`, 'Move failed');
     return;
   }
   await io.indexRemove(path).catch(() => {});
-  await pathChanged(path, wanted);
-  if (row) row.path = wanted;
-  if (path === notePath) {
-    notePath = wanted;
-    if (toProtected) notePassword = keys.get(archive, folder) ?? notePassword;
-  }
+  // Going under a password: the versions kept in the clear go, and so do the words the index still holds in its file.
+  const sealing = toProtected && !fromProtected;
+  await pathChanged(path, wanted, { dropVersions: sealing });
+  if (sealing) await io.indexPurge().catch((error) => console.warn(`Cannot compact the index: ${error}`));
+  if (row) Object.assign(row, { path: wanted, ...(sealing ? { body: '' } : {}) });
   await loadArchive();
   if (!toProtected) {
-    const moved = path === notePath ? note : await io.readNote(wanted).catch(() => null);
+    const moved = wanted === notePath ? note : await io.readNote(wanted).catch(() => null);
     if (moved) await io.indexUpsert({ path: wanted, title: moved.title, tags: moved.tags.join(' '), body: moved.plainText(), modified: Math.floor(Date.now() / 1000) }).catch(() => {});
   }
   titleIndex = links.buildTitleIndex(catalogue);
@@ -1620,22 +1886,48 @@ async function showFolderMenu(path, kind) {
   const wanted = tree.folderName(fields.name);
   if (!wanted || wanted === tree.baseName(path)) return;
 
+  const to = tree.join(tree.parentOf(path), wanted);
+  const moved = (each) => (each === path || each?.startsWith(`${path}/`) || each?.startsWith(`${path}\\`) ? to + each.slice(path.length) : each);
+  await saveNow();
   try {
-    await io.renameEntry(path, tree.join(tree.parentOf(path), wanted));
+    await inTurn(async () => {
+      await io.renameEntry(path, to);
+      notePath = moved(notePath);
+    });
   } catch (error) {
     await io.notify(`Cannot rename it.\n\n${error}`, 'Failed');
     return;
   }
 
+  // Versions, bookmarks, passwords and folded folders are kept by path: they move with it.
+  await folderMoved(path, moved);
   // Every note under it just moved, so the index now points at paths that no
   // longer exist.
   await loadArchive();
   await reindex();
-  if (notePath && notePath.startsWith(path)) {
-    notePath = null;
-    await openFirst({ create: false });
-  }
+  embeds.forget();
   refresh();
+}
+
+/** What is remembered by path follows a folder renamed. */
+async function folderMoved(path, moved) {
+  for (const notebook of archive.notebooks) {
+    const inside = tree.allNotes({ notebooks: [notebook] }).map((page) => page.path).filter((each) => moved(each) !== each);
+    if (!inside.length && moved(notebook.path) === notebook.path) continue;
+    const notebookKeys = [await io.historyKey('notebook', notebook.path), await io.historyKey('notebook', moved(notebook.path))];
+    if (settings.historyNotebooks.includes(notebook.path)) {
+      for (const each of inside) {
+        await io.historyMove([notebookKeys[0], await io.historyKey('note', each)], [notebookKeys[1], await io.historyKey('note', moved(each))])
+          .catch((error) => console.warn(`Cannot move the versions: ${error}`));
+      }
+      if (notebookKeys[0] !== notebookKeys[1]) await io.historyForget(notebookKeys[0]).catch(() => {});
+    }
+    const password = keys.get({ notebooks: [notebook] }, notebook.path);
+    if (password) { keys.drop(notebook.path); keys.set(moved(notebook.path), password); }
+  }
+  for (const key of ['bookmarks', 'historyNotebooks', 'collapsed']) settings[key] = settings[key].map(moved);
+  for (const row of catalogue) row.path = moved(row.path);
+  settingsStore.save(settings);
 }
 
 function onResultClick(event) {
@@ -1672,14 +1964,14 @@ async function keepVersion(written, path, password, force = false) {
 }
 
 /** A note's file moved or went: its versions and bookmark follow it, or go with it. */
-async function pathChanged(from, to) {
+async function pathChanged(from, to, { dropVersions = false } = {}) {
   if (settings.bookmarks.includes(from)) {
     settings.bookmarks = to ? settings.bookmarks.map((p) => (p === from ? to : p)) : settings.bookmarks.filter((p) => p !== from);
     settingsStore.save(settings);
   }
   if (!historyOn(from) || runtime.ephemeral) return;
   try {
-    await io.historyMove(await historyKeys(from), to && historyOn(to) ? await historyKeys(to) : null);
+    await io.historyMove(await historyKeys(from), to && !dropVersions && historyOn(to) ? await historyKeys(to) : null);
   } catch (error) {
     console.warn(`Cannot move the versions: ${error}`);
   }
@@ -1743,7 +2035,8 @@ async function showVersions() {
   note.blocks = version.blocks;
   note.dirty = true;
   editor.attach(note);
-  await saveNow();
+  titleTouched = true;
+  await settleTitle();
   refresh();
   toast(`Brought back the version of ${when(id)}`);
 }
@@ -1805,17 +2098,19 @@ function onLinkHover(event) {
 
 async function showPreview(link) {
   const title = link.dataset.title;
-  const path = links.resolve(title, titleIndex);
+  const path = title ? links.resolve(link.dataset.name ?? title, titleIndex) : notePath;
   const row = path ? catalogue.find((item) => item.path === path) : null;
-  let text = row?.body ?? '';
+  let text = path && path === notePath ? note.plainText() : row?.body ?? '';
   // A note in an open protected notebook is read for the moment; one in a closed notebook shows nothing.
   if (path && !text && locks.isProtected(archive, path) && keys.get(archive, path)) {
     text = await io.readNote(path, keys.get(archive, path)).then((n) => n.plainText()).catch(() => '');
   }
   if (previewFor !== link) return;
+  // A link to a block shows that block.
+  if (text && link.dataset.blockRef) text = blockRefs.lineWithId(text, link.dataset.blockRef) ?? `No block ^${link.dataset.blockRef} in this note.`;
   const box = el('link-preview');
   const heading = document.createElement('strong');
-  heading.textContent = row?.title || title;
+  heading.textContent = row?.title || title || note.title;
   const body = document.createElement('p');
   body.textContent = path
     ? (locks.isProtected(archive, path) && !keys.get(archive, path) ? 'In a locked notebook.' : (text.slice(0, 600) + (text.length > 600 ? '…' : '')) || 'Empty note.')
@@ -1861,6 +2156,16 @@ async function mergeNote() {
   const source = note;
   const sourcePath = notePath;
   try {
+    // Looked at first, without changing it: what this note alone says and the other will not keep.
+    let differing = null;
+    await editOtherNote(target, (other) => { differing = tools.addProperties({ properties: other.properties, tags: other.tags }, source); return false; });
+    if (differing === null) throw new Error('the note could not be opened');
+    if (differing.length) {
+      const choice = await showChoice('Properties that differ', `<p>Both notes have ${differing.map(escapeHtml).join(', ')}, with another value. The other note keeps its own, and this note's values go with its file.</p>`, [
+        { id: 'cancel', label: 'Cancel', primary: true }, { id: 'merge', label: 'Merge anyway' },
+      ]);
+      if (choice !== 'merge') return;
+    }
     if (!(await editOtherNote(target, (other) => { tools.mergeInto(other, source); return true; }))) throw new Error('the note could not be opened');
   } catch (error) {
     await io.notify(`Cannot merge these notes.\n\n${error}`, 'Merge failed');
@@ -1893,17 +2198,20 @@ async function splitNote() {
   const first = note.blocks[at];
   const firstText = runsText(first.runs ?? []).trim();
   const title = (first.kind === 'heading' && firstText) ? firstText.slice(0, 200) : `${note.title || 'Note'} (part 2)`;
+  const folder = tree.parentOf(notePath);
+  await loadArchive();
+  const name = inVault() ? tree.vaultFileName(title, siblingsIn(folder)).replace(/\.md$/, '') : title;
   const moved = tools.splitAt(note, at);
   if (!moved) return;
   // The heading that named the part becomes the new note's title rather than its first line.
   const blocks = first.kind === 'heading' && firstText && moved.length > 1 ? moved.slice(1) : moved;
   const link = makeBlock('paragraph');
-  link.runs = [{ text: `[[${title}]]` }];
+  link.runs = [{ text: `[[${links.linkName(name)}]]` }];
   note.blocks.push(link);
   editor.attach(note);
   await saveNow();
-  await newNote({ folder: tree.parentOf(notePath), title, blocks });
-  toast(`Split into ${title}`);
+  await newNote({ folder, title: name, blocks });
+  toast(`Split into ${name}`);
 }
 
 /** The open list of link completions answers the arrows, Enter, Tab and Escape before the text does. */
@@ -1957,19 +2265,117 @@ function onSurfaceClick(event) {
   }
 
   const embed = event.target.closest('[data-action="open-embed"]');
-  const embedded = embed ? note?.block(embed.dataset.block) : null;
-  if (embedded?.wiki) {
-    const target = links.resolve(String(embedded.target).split('#')[0].trim(), titleIndex);
-    if (target) openNote(target);
+  if (embed) {
+    // A note shown here goes to its original, at the heading or block shown.
+    const target = embed.dataset.target ?? (note?.block(embed.dataset.block)?.wiki ? note.block(embed.dataset.block).target : null);
+    if (target) followLink({ ...links.linkParts(target), name: links.linkPath(target), create: false });
     return;
   }
 
   const link = event.target.closest('[data-action="open-link"]');
-  if (link) {
-    const target = links.resolve(link.dataset.title, titleIndex);
-    if (target) openNote(target);
-    else newNote({ title: link.dataset.title });
+  if (link) followLink({ title: link.dataset.title, name: link.dataset.name, section: link.dataset.section ?? null, blockId: link.dataset.blockRef ?? null });
+}
+
+/** Goes where a link leads: the note, then its heading or block; a link to no note makes it, unless told not to. */
+async function followLink({ title, name = title, section = null, blockId = null, create = true }) {
+  let path = title ? links.resolve(name, titleIndex) : notePath;
+  if (!path && title && create) {
+    if (/\.(pdf|png|jpe?g|gif|webp|svg|avif|bmp|mp3|wav|ogg|m4a|flac|mp4|mov|mkv|webm|canvas|base|docx?|od[tsp]|xlsx?|pptx?|zip)$/i.test(title)) {
+      toast(`${title} is not a note: GRT Notes cannot open it`, true);
+      return;
+    }
+    // It may have been made since by another tab or program.
+    await freshen();
+    path = links.resolve(name, titleIndex);
   }
+  if (!path) {
+    if (title && create) await newNote({ title });
+    return;
+  }
+  if (path !== notePath) {
+    await openNote(path);
+    if (notePath !== path) return;
+  }
+  if (blockId) revealBlock(blockId);
+  else if (section) revealHeading(section);
+}
+
+/** Puts the caret at the start of the block an id names, and brings it into view. */
+function revealBlock(id) {
+  const found = blockRefs.findBlock(note.blocks, id);
+  if (!found) {
+    toast(`This note has no block ^${id}`, true);
+    return false;
+  }
+  return revealAt(found.block, found.itemIndex);
+}
+
+function revealHeading(section) {
+  const found = sectionBlocks(note.blocks, section.split('#').pop().trim());
+  if (!found) {
+    toast(`This note has no heading ${section}`, true);
+    return false;
+  }
+  return revealAt(found[0], null);
+}
+
+function revealAt(block, itemIndex) {
+  editor.selection = collapsed(point(block.id, 0, itemIndex ?? itemIndices(block)[0]));
+  editor.draw();
+  const element = [...surface().querySelectorAll('[data-block]')]
+    .find((node) => node.dataset.block === block.id && (itemIndex === null || node.dataset.item === String(itemIndex)));
+  element?.scrollIntoView?.({ block: 'center' });
+  element?.classList.add('block-reached');
+  return true;
+}
+
+/** The ids each note's indexed text gives its blocks, kept while that text stays the same. */
+const idCache = new Map();
+
+/** Whether a note has a block with an id: true, false, or null when it cannot be told, as for a locked note. */
+function hasBlock(title, id) {
+  const path = title ? links.resolve(title, titleIndex) : notePath;
+  if (!path) return null;
+  if (path === notePath) return Boolean(blockRefs.findBlock(note.blocks, id));
+  const row = catalogue.find((item) => item.path === path);
+  if (!row || locks.isProtected(archive, path)) return null;
+  let known = idCache.get(path);
+  if (!known || known.body !== row.body) {
+    known = { body: row.body, ids: blockRefs.idsInText(row.body) };
+    idCache.set(path, known);
+  }
+  return known.ids.has(String(id).toLowerCase());
+}
+
+/** Copies a link to the block at the caret, giving the block an id first when it has none. */
+async function copyBlockReference({ embed = false } = {}) {
+  if (!notePath || !editor) return;
+  const at = (editor.readSelection() ?? editor.selection)?.anchor;
+  if (!at) { toast('Put the caret in the paragraph to refer to'); return; }
+  const title = note.title.trim();
+  if (!title) { toast('Give this note a title first: the reference names the note by it', true); return; }
+  if (/[[\]|#^]/.test(title)) { toast('The title holds a character a link cannot: [ ] | # or ^', true); return; }
+  let target = blockRefs.existingTarget(note.blocks, at.blockId, at.itemIndex);
+  if (!target) {
+    if (!blockRefs.canTakeId(note.blocks, at.blockId, at.itemIndex)) { toast('This paragraph is empty: there is nothing to refer to yet'); return; }
+    let made = null;
+    editor.edit(() => {
+      made = blockRefs.addBlockId(note, at.blockId, at.itemIndex);
+      return editor.selection;
+    });
+    if (!made) return;
+    target = made;
+  }
+  const text = blockRefs.referenceText(title, target, { embed });
+  if (await io.copyText(text)) {
+    toast(links.isAmbiguous(title, titleIndex) ? `Copied ${text}; another note has the same title, so the link may reach it` : `Copied ${text}`);
+    return;
+  }
+  // Without the clipboard the reference is shown, chosen, to copy by hand.
+  const shown = showPanel(embed ? 'Embed of this block' : 'Reference to this block', `
+    <label>Copy it with Ctrl+C<input data-field="reference" readonly value="${escapeHtml(text)}"></label>`, 'Done');
+  document.querySelector('#panel-body [data-field="reference"]')?.select?.();
+  await shown;
 }
 
 function onKey(event) {
@@ -1978,6 +2384,7 @@ function onKey(event) {
   const control = event.ctrlKey || event.metaKey;
   if (!control) return;
 
+  if (event.altKey && event.key.toLowerCase() === 'w') { event.preventDefault(); writing.toggle(); return; }
   if (event.key === 'k') { event.preventDefault(); openPalette(commands()); return; }
   if (event.key === 'f') { event.preventDefault(); el('search').focus(); return; }
   if (event.key === 'p') { event.preventDefault(); printNote(); return; }
@@ -1990,9 +2397,37 @@ function onKey(event) {
   if (event.key === 'n') { event.preventDefault(); newNote(); }
 }
 
+const tabs = new Tabs({ pickFile: () => io.pickToOpen('Open in a new tab'), toast });
+
+/** The language of the note: its lang property, or the one most of its text is in. */
+function noteLanguage() {
+  const declared = note.properties?.find((p) => p.key === 'lang' || p.key === 'language')?.value;
+  return cleanLang(Array.isArray(declared) ? declared[0] : declared) ?? languageOf(note.blocks, settings.spelling?.language ?? 'en-US');
+}
+
+/** Writing mode: the note alone on screen, its options kept with the settings. */
+const writing = writingMode({
+  surface: surface(), scroll: () => document.querySelector('main > .editor'),
+  settings: () => settings, save: () => settingsStore.save(settings),
+  document: () => note,
+  words: () => note.counts().words,
+  blocks: () => note.blocks,
+  language: noteLanguage,
+  // Escape that closes the list of link completions is that list's first.
+  escapeFree: () => el('completions').classList.contains('hidden'),
+  busy: () => isPrintPreviewOpen(),
+  refuse: () => (basePath ? 'Open a note first: writing mode shows a note alone' : null),
+  changed: () => drawGoal(),
+  toast,
+});
+tabs.install().catch(() => {});
+installHelp({ name: 'GRT Notes', about: 'notes', commands });
+
 function commands() {
   const entry = (label, hint, run) => ({ id: label, label, hint, run });
   return [
+    ...tabs.commands(),
+    entry('Help', 'F1', () => openHelp()),
     entry('New note', 'Ctrl+N', () => newNote()),
     entry('Quick note', 'Ctrl+Shift+N', () => quickNote()),
     entry('New notebook', '', () => newFolder(null)),
@@ -2050,6 +2485,12 @@ function commands() {
     { ...entry('Split this note from the caret on', '', () => splitNote()), aliases: ['Split note', 'Extract to a new note'] },
     { ...entry('Show the graph', 'Ctrl+Shift+G', () => showGraph(false)), aliases: ['Graph view', 'Local graph', 'Links of this note'] },
     { ...entry('Show the graph of every note', '', () => showGraph(true)), aliases: ['Graph view', 'Global graph'] },
+    { ...entry(writing.on() ? 'Writing mode: leave' : 'Writing mode', 'Ctrl+Alt+W', () => writing.toggle()), aliases: ['Distraction-free mode', 'Focus mode', 'Zen mode', 'Hide the sidebar and toolbar', 'Clean screen'] },
+    { ...entry(writing.typewriterOn() ? 'Typewriter scrolling: turn off' : 'Typewriter scrolling: turn on', '', () => writing.toggleTypewriter()), aliases: ['Typewriter mode', 'Keep the line in the middle', 'Centre the current line'] },
+    { ...entry(writing.dimOn() ? 'Dim other paragraphs: turn off' : 'Dim other paragraphs: turn on', '', () => writing.toggleDim()), aliases: ['Focus paragraph', 'Fade other paragraphs', 'Highlight current paragraph'] },
+    { ...entry('Word goal…', '', () => writing.goalDialog()), aliases: ['Word target', 'Writing goal', 'Session goal', 'Word count goal'] },
+    { ...entry('Restart the session count', '', () => writing.restartSession()), aliases: ['Reset session words', 'New writing session'] },
+    { ...entry('Readability…', '', () => writing.readabilityDialog()), aliases: ['Readability index', 'Flesch reading ease', 'Gulpease', 'Reading level'] },
     entry('Export this note…', '', () => exportNote()),
     { ...entry('Open as a presentation…', '', () => exportNote('odp')), aliases: ['Presentation', 'Slides', 'Export as slides'] },
     entry('Print this note…', 'Ctrl+P', () => printNote()),
@@ -2080,6 +2521,9 @@ function commands() {
     { ...entry('Insert template…', '', () => insertTemplate()), aliases: ['Templates', 'Insert template'] },
     { ...entry('Insert a table', '', () => insertBlock(makeBlock('table', { rows: 3, cols: 3, header: true }))), aliases: ['Table', 'Insert Table'] },
     { ...entry('Insert a formula…', '', () => editor && insertFormula(editor)), aliases: ['Formula', 'Equation', 'Math', 'LaTeX'] },
+    { ...entry('Copy a reference to this block', '', () => copyBlockReference()), aliases: ['Block reference', 'Copy block link', 'Link to this paragraph'] },
+    { ...entry('Copy an embed of this block', '', () => copyBlockReference({ embed: true })), aliases: ['Block embed', 'Embed this paragraph', 'Transclusion'] },
+    { ...entry('Import Highlights from PDF…', '', () => importPdfHighlights()), aliases: ['PDF annotations', 'PDF notes', 'Highlights', 'Import annotations'] },
     entry('Insert a link to a document', '', async () => {
       const path = await io.pickToOpen('Choose a document');
       if (path) insertBlock(makeEmbed(path), { enter: false });

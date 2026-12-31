@@ -1,8 +1,9 @@
 /** The drawing layer: choosing, moving, sizing, turning and drawing objects with the pointer and the keyboard, for every program that holds drawings. */
 
 import { presetDefinition, shapeGeometry, dragHandle, insertedSquare, shapeLabel } from './geometry.js';
-import { corners, toPage, toLocal, gluePoints, scaleSubpaths, fitPathBox, fitGroup, outerBox, subpathsData, unionBox } from './objects.js';
-import { fitConnector } from './render.js';
+import { corners, toPage, toLocal, gluePoints, fitPathBox, carry, moveBy, outerBox, subpathsData, unionBox } from './objects.js';
+import { fitConnector, connectorPoints } from './render.js';
+import { snapTargets, snapOffset } from './view.js';
 
 const DRAG = 3;
 const HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
@@ -85,10 +86,21 @@ export class DrawLayer {
     surface.addEventListener('dblclick', (e) => { if (this.doubled) this.doubled = false; else this.doubleClick(e); });
   }
 
-  objects() { return this.scope.length ? this.scope[this.scope.length - 1].children : (this.host.objects() ?? []); }
+  /** The objects worked on: the page's, or those of the group entered, found again by id as Undo and another page put others in its place. */
+  objects() {
+    let list = this.host.objects() ?? [];
+    for (let i = 0; i < this.scope.length; i += 1) {
+      const group = list.find((o) => o.id === this.scope[i].id && o.kind === 'group');
+      if (!group) { this.scope.length = i; break; }
+      this.scope[i] = group;
+      list = group.children;
+    }
+    return list;
+  }
 
   /** Adds an object to the page, or to the group entered. */
   addObject(o) {
+    this.objects();
     if (this.scope.length) { this.scope[this.scope.length - 1].children.push(o); return o; }
     return this.host.add(o) ?? o;
   }
@@ -96,6 +108,7 @@ export class DrawLayer {
   /** Takes objects away from the page, or from the group entered. */
   removeObjects(ids) {
     const doomed = new Set(ids);
+    this.objects();
     if (this.scope.length) {
       const group = this.scope[this.scope.length - 1];
       group.children = group.children.filter((o) => !doomed.has(o.id));
@@ -115,6 +128,7 @@ export class DrawLayer {
 
   /** Exit Group: the group takes the box of its members again. */
   exitGroup() {
+    this.objects();
     const group = this.scope.pop();
     if (!group) return false;
     const box = unionBox(group.children);
@@ -124,6 +138,9 @@ export class DrawLayer {
   }
 
   find(id) { return this.objects().find((o) => o.id === id) ?? null; }
+
+  /** Whether an object can be chosen: one on a layer locked or hidden, as the program says, cannot. */
+  selectable(o) { return Boolean(o) && !this.host.locked?.(o); }
 
   chosen() { return this.objects().filter((o) => this.selection.has(o.id)); }
 
@@ -153,10 +170,31 @@ export class DrawLayer {
     return grid?.snap && grid.step > 0 ? Math.round(v / grid.step) * grid.step : v;
   }
 
+  /** A move drawn to the snap guides, the other objects' edges and points and the page's edges within reach, as View, Snap Guides asks. */
+  snapToTargets(g, dx, dy) {
+    const want = this.host.snapTo?.();
+    if (!want || !(want.guides || want.borders || want.points || want.margins)) return { dx, dy };
+    const moving = this.objects().filter((o) => g.ids.includes(o.id));
+    if (!moving.length) return { dx, dy };
+    const box = {
+      x: Math.min(...moving.map((o) => o.x - g.applied.dx)) + dx,
+      y: Math.min(...moving.map((o) => o.y - g.applied.dy)) + dy,
+      r: Math.max(...moving.map((o) => o.x + (o.w ?? 0) - g.applied.dx)) + dx,
+      b: Math.max(...moving.map((o) => o.y + (o.h ?? 0) - g.applied.dy)) + dy,
+    };
+    // A program may add boxes of its own to snap to, as Graphs adds its nodes, and a page with its margins.
+    const others = [...this.objects().filter((o) => !g.ids.includes(o.id)), ...(this.host.snapBoxes?.() ?? [])];
+    const page = this.host.snapPage ? this.host.snapPage() : this.host.page?.() ?? { w: 0, h: 0 };
+    const targets = snapTargets(want, { lines: this.host.snapLines?.() ?? [], page, boxes: others });
+    const s = snapOffset(box, targets, this.host.snapReach?.() ?? 8);
+    return { dx: dx + s.dx, dy: dy + s.dy };
+  }
+
   /** A point snapped to the grid, and then to a snap guide within reach, as Insert, Snap Guide places them. */
   snapPoint(p) {
     const out = { x: this.snap(p.x), y: this.snap(p.y) };
-    for (const g of this.host.snapLines?.() ?? []) {
+    const want = this.host.snapTo?.();
+    for (const g of want && !want.guides ? [] : this.host.snapLines?.() ?? []) {
       if (g.vertical && Math.abs(p.x - g.at) <= 8) out.x = g.at;
       if (!g.vertical && Math.abs(p.y - g.at) <= 8) out.y = g.at;
     }
@@ -193,7 +231,7 @@ export class DrawLayer {
       this.startHandle(hit, point, event);
       return;
     }
-    if (hit.kind === 'object' && this.find(hit.id)) {
+    if (hit.kind === 'object' && this.selectable(this.find(hit.id))) {
       event.preventDefault();
       if (this.mode === 'glue') {
         this.addGlue(hit.id, point);
@@ -249,6 +287,7 @@ export class DrawLayer {
       case 'move': {
         let dx = this.snap(point.x - g.origin.x);
         let dy = this.snap(point.y - g.origin.y);
+        ({ dx, dy } = this.snapToTargets(g, dx, dy));
         if (event.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
         if (!g.moved && Math.abs(dx) < DRAG && Math.abs(dy) < DRAG) return;
         if (!g.moved && g.copy) {
@@ -260,8 +299,7 @@ export class DrawLayer {
         }
         for (const o of this.objects()) {
           if (!g.ids.includes(o.id)) continue;
-          o.x += dx - g.applied.dx;
-          o.y += dy - g.applied.dy;
+          moveBy(o, dx - g.applied.dx, dy - g.applied.dy);
         }
         g.applied = { dx, dy };
         g.moved = true;
@@ -320,12 +358,14 @@ export class DrawLayer {
         const o = this.find(g.id);
         if (!o) return;
         const target = this.glueNear(point, o.id);
+        const points = connectorPoints(o, this.objects());
         o[g.which] = target;
         if (!target) {
-          if (g.which === 'from') { const right = o.x + o.w; const bottom = o.y + o.h; o.x = point.x; o.y = point.y; o.w = right - point.x; o.h = bottom - point.y; } else { o.w = point.x - o.x; o.h = point.y - o.y; }
+          const [a, b] = g.which === 'from' ? [point, points[points.length - 1]] : [points[0], point];
+          Object.assign(o, box(a, b), { flipH: a.x > b.x, flipV: a.y > b.y });
         }
         g.moved = true;
-        if (o.from || o.to) fitConnector(o, this.objects());
+        fitConnector(o, this.objects());
         this.host.redraw();
         return;
       }
@@ -367,8 +407,10 @@ export class DrawLayer {
     o.y = turned.y - h / 2;
     o.w = w;
     o.h = h;
-    if (o.kind === 'path' && s.subpaths) o.subpaths = scaleSubpaths(s.subpaths, w / s.w, h / s.h);
-    if (o.kind === 'group' && s.children) { o.children = s.children; fitGroup(o); }
+    // From how it was when the drag began, so nothing builds up from step to step.
+    if (s.subpaths) o.subpaths = structuredClone(s.subpaths);
+    if (s.children) o.children = structuredClone(s.children);
+    carry(o, s);
     if (x1 < x0 && o.kind === 'line') o.direction = o.direction === 'up' ? 'down' : 'up';
     g.moved = true;
     this.refitConnectors();
@@ -384,6 +426,7 @@ export class DrawLayer {
       const b = box(g.origin, g.current);
       if (b.w > 4 && b.h > 4) {
         for (const o of this.objects()) {
+          if (!this.selectable(o)) continue;
           const ob = outerBox(o);
           if (ob.x >= b.x && ob.y >= b.y && ob.x + ob.w <= b.x + b.w && ob.y + ob.h <= b.y + b.h) this.selection.add(o.id);
         }
@@ -474,13 +517,15 @@ export class DrawLayer {
       if (clicked || event.shiftKey) { const side = Math.max(b.w, b.h); b = { ...b, w: side, h: side }; }
       created = { kind: 'scene3d', solid: tool.solid, ...b, rotX: 20, rotY: -30, rotZ: 0, color: '#729fcf', depth: 0.3 };
     } else if (tool.kind === 'connector') {
-      created = { kind: 'connector', ...b, from: g.from, to: this.glueNear(g.current), routing: tool.routing ?? 'standard' };
+      created = { kind: 'connector', ...b, ...(g.origin.x > g.current.x ? { flipH: true } : {}), ...(g.origin.y > g.current.y ? { flipV: true } : {}), from: g.from, to: this.glueNear(g.current), routing: tool.routing ?? 'standard' };
     } else {
       created = this.host.create?.(tool, b) ?? null;
     }
     if (created) {
       created.id ??= this.host.makeId();
       created.rotation ??= 0;
+      // A tool may give what it draws a look of its own, as Redact's tools do.
+      if (tool.with) Object.assign(created, structuredClone(tool.with));
       const added = this.addObject(created);
       if (added.kind === 'connector') fitConnector(added, this.objects());
       this.selection = new Set([added.id]);
@@ -562,7 +607,7 @@ export class DrawLayer {
     }
     if (event.key === 'Enter' && this.pendingPath) { this.finishPath(); return true; }
     if (event.key === 'Tab' && !event.ctrlKey && !event.altKey) {
-      const list = [...this.objects()].sort((a, b) => (a.z ?? 0) - (b.z ?? 0));
+      const list = [...this.objects()].filter((o) => this.selectable(o)).sort((a, b) => (a.z ?? 0) - (b.z ?? 0));
       if (!list.length) return false;
       const current = list.findIndex((o) => this.selection.has(o.id));
       const next = (current + (event.shiftKey ? -1 : 1) + list.length) % list.length;
@@ -576,8 +621,7 @@ export class DrawLayer {
       const before = this.host.snapshot();
       for (const o of this.chosen()) {
         if (o.protect?.position) continue;
-        o.x += steps[0] * unit;
-        o.y += steps[1] * unit;
+        moveBy(o, steps[0] * unit, steps[1] * unit);
       }
       this.refitConnectors();
       this.host.commit(before);
@@ -663,7 +707,8 @@ export class DrawLayer {
       }
       if (o.kind === 'connector') {
         const all = this.objects();
-        const ends = [{ which: 'from', p: { x: o.x, y: o.y } }, { which: 'to', p: { x: o.x + o.w, y: o.y + o.h } }];
+        const points = connectorPoints(o, all);
+        const ends = [{ which: 'from', p: points[0] }, { which: 'to', p: points[points.length - 1] }];
         for (const e of ends) {
           const glued = o[e.which] && all.find((x) => x.id === o[e.which].id);
           const at = glued ? (gluePoints(glued)[o[e.which].glue] ?? e.p) : e.p;
@@ -707,7 +752,7 @@ export class DrawLayer {
       nodes.push(n);
     }
     const page = this.host.page?.() ?? { w: 0, h: 0 };
-    for (const line of this.host.snapLines?.() ?? []) {
+    for (const line of this.host.snapLinesShown?.() === false ? [] : this.host.snapLines?.() ?? []) {
       const n = doc.createElement('div');
       n.className = `snap-guide ${line.vertical ? 'vertical' : 'horizontal'}`;
       Object.assign(n.style, line.vertical ? { left: `${line.at}px` } : { top: `${line.at}px` });

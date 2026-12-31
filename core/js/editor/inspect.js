@@ -23,6 +23,7 @@ export function textFindings(json) {
     { id: 'links', label: 'Links to web addresses', count: links.length, detail: hosts.slice(0, 6).join(', '), keep: true },
     { id: 'paths', label: 'Paths of the spreadsheets charts are linked to', count: model.blocks.filter((b) => b.link?.path).length, detail: 'Full paths name your folders; the copy keeps the charts as they are now' },
     { id: 'protect', label: 'Password guarding the recording of changes', count: model.review?.protect ? 1 : 0, detail: 'A hash of it is in the file' },
+    { id: 'versions', label: 'Earlier versions of the document', count: model.versions?.length ?? 0, detail: 'Each is the whole document as it was, with whatever has been taken out since' },
   ];
 }
 
@@ -34,6 +35,7 @@ export function cleanTextCopy(json, out) {
     for (const change of listChanges(model).reverse()) settle(model, change, true);
     copy = model.toJSON();
   }
+  if (out.includes('versions')) delete copy.versions;
   if (out.includes('redact')) copy = redactedCopy(copy);
   const clean = (runs) => normaliseRuns((runs ?? []).filter((r) => !(out.includes('comments') && r.object?.type === 'comment')).map((run) => {
     const next = { ...run };

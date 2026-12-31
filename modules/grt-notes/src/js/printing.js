@@ -22,6 +22,7 @@ export async function printablePages(note, renderer, setup, images = new Map()) 
       title.textContent = note.title;
       column.append(title);
     }
+    renderer.resetEmbeds?.();
     for (const block of note.blocks) column.append(renderer.blockElement(block, note, images));
     // Nothing on paper can be typed into or clicked.
     for (const node of column.querySelectorAll('[contenteditable], button')) {

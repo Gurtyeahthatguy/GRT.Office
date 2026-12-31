@@ -1,7 +1,7 @@
 /** The month grid. */
 
 import { monthGrid, parseDate, today, dayNumber } from '../time.js';
-import { occurrencesBetween } from '../model.js';
+import { daysBetween } from '../model.js';
 
 /** How many entries fit in a cell before it collapses to "+n more". */
 export const CELL_CAPACITY = 3;
@@ -17,7 +17,7 @@ export function monthLayout(model, cursor, weekStart = 1) {
   const { year, month } = parseDate(cursor);
   const now = today();
 
-  const rows = occurrencesBetween(model, days[0], days[days.length - 1]);
+  const rows = daysBetween(model, days[0], days[days.length - 1]);
   const byDate = new Map();
   for (const row of rows) {
     if (!byDate.has(row.date)) byDate.set(row.date, []);

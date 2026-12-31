@@ -121,7 +121,7 @@ function biff5Xf(c) {
   const border1 = (kind(lines >>> 3) | (kind(lines >>> 6) << 4) | (kind(lines) << 8) | (kind(fillWord >>> 22) << 12)
     | (((lines >>> 16) & 0x7f) << 16) | (((lines >>> 23) & 0x7f) << 23)) >>> 0;
   const border2 = (((lines >>> 9) & 0x7f) | (((fillWord >>> 25) & 0x7f) << 7) | (((fillWord >>> 16) & 0x3f) << 26)) >>> 0;
-  return { font, format, style: Boolean(type & 4), align, rotation: [0, 255, 90, 180][orientation], indent: 0, border1, border2, fill: fillWord & 0x7f };
+  return { font, format, type, style: Boolean(type & 4), align, rotation: [0, 255, 90, 180][orientation], indent: 0, border1, border2, fill: fillWord & 0x7f };
 }
 
 /**
@@ -184,7 +184,7 @@ function readXlsUnsafe(bytes) {
         const border1 = c.u32();
         const border2 = c.u32();
         const fill = c.u16();
-        xfs.push({ font, format, style: Boolean(type & 4), align, rotation, indent: indent & 0x0f, border1, border2, fill });
+        xfs.push({ font, format, type, style: Boolean(type & 4), align, rotation, indent: indent & 0x0f, border1, border2, fill });
         break;
       }
       case 0x0092: { const count = c.u16(); for (let i = 0; i < count && i < 56; i += 1) { const r = c.u8(); const g = c.u8(); const b = c.u8(); c.u8(); palette[i] = [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join(''); } break; }
@@ -277,7 +277,8 @@ function readXlsUnsafe(bytes) {
           for (const [side, kind, color] of sides) if (kind) out[side] = { width: BORDER_STYLES[kind] ?? 1, color: colorOf(color) ?? '#000000' };
           return out;
         })(),
-        format: /^general$/i.test(fmt) ? null : fmt.replace(/\s*AM\/PM|\s*A\/P/gi, '').replace(/\[(h+|m+|s+)\]/gi, '$1'),
+        format: /^general$/i.test(fmt) ? null : fmt,
+        unlocked: !(xf.type & 1), hideFormula: Boolean(xf.type & 2),
       });
       if (Object.keys(look).length) {
         const key = JSON.stringify(look);
@@ -297,6 +298,8 @@ function readXlsUnsafe(bytes) {
     const rows = {};
     const merges = [];
     let frozen = null;
+    let protect = false;
+    let legacy = null;
     const start = byOffset.get(sheet.offset);
     if (start === undefined) { losses.add('Sheets that could not be found in the file'); return { name: sheet.name, cells }; }
     const shared = [];
@@ -416,13 +419,17 @@ function readXlsUnsafe(bytes) {
           if (x || y) frozen = { rows: y, cols: x };
           break;
         }
+        case 0x0012: protect = c.u16() !== 0; break;
+        case 0x0013: { const hash = c.u16(); if (hash) legacy = hash.toString(16).toUpperCase().padStart(4, '0'); break; }
+        case 0x01be: losses.add('Rules on what cells accept, in Excel 97 workbooks'); break;
+        case 0x01b0: losses.add('Conditional formats in Excel 97 workbooks'); break;
         case 0x001c: losses.add('Comments in Excel 97 workbooks'); break;
         case 0x01b8: losses.add('Links in Excel 97 workbooks'); break;
         case 0x00ec: losses.add('Pictures and drawings in Excel 97 workbooks'); break;
         default: break;
       }
     }
-    return { name: sheet.name, cells, cols, rows, ...(merges.length ? { merges } : {}), ...(frozen ? { frozen } : {}), ...(sheet.hidden ? { hidden: true } : {}) };
+    return { name: sheet.name, cells, cols, rows, ...(merges.length ? { merges } : {}), ...(frozen ? { frozen } : {}), ...(protect ? { protection: { lock: legacy ? { legacy } : {}, allow: { selectLocked: true, selectUnlocked: true } } } : {}), ...(sheet.hidden ? { hidden: true } : {}) };
   });
   if (date1904) losses.add('Dates counted from 1904, read as they are counted');
 
@@ -569,7 +576,7 @@ export function writeXls(document) {
     const fill = look.bg ? colourIndex(look.bg, palette) : 0;
     const border2 = ((col('top') & 0x7f) | ((col('bottom') & 0x7f) << 7) | ((look.bg ? 1 : 0) << 26)) >>> 0;
     const rotation = look.rotate ? (look.rotate > 0 ? Math.min(90, look.rotate) : 90 - Math.max(-90, look.rotate)) : 0;
-    xfs.push({ font, format: formatIndex(look.format), align: align | (look.wrap ? 0x08 : 0) | (valign << 4), rotation, indent: Math.min(15, Math.round(look.indent ?? 0)), border1, border2, fill: fill | (64 << 7) });
+    xfs.push({ type: (look.unlocked ? 0 : 1) | (look.hideFormula ? 2 : 0), font, format: formatIndex(look.format), align: align | (look.wrap ? 0x08 : 0) | (valign << 4), rotation, indent: Math.min(15, Math.round(look.indent ?? 0)), border1, border2, fill: fill | (64 << 7) });
     const index = 16 + xfs.length - 1 + 5;
     xfOf.set(name, index);
     return index;
@@ -601,6 +608,11 @@ export function writeXls(document) {
     const maxRow = cellEntries.reduce((m, e) => Math.max(m, e.r), -1);
     const maxCol = cellEntries.reduce((m, e) => Math.max(m, e.c), -1);
     w.record(0x0809, new Bytes().u16(0x0600).u16(0x0010).u16(0x0dbb).u16(0x07cc).u32(0x000100c1).u32(0x00000006).bytes);
+    if (sheet.protection) {
+      w.record(0x0012, new Bytes().u16(1).bytes);
+      if (sheet.protection.lock?.legacy) w.record(0x0013, new Bytes().u16(parseInt(sheet.protection.lock.legacy, 16)).bytes);
+      else if (sheet.protection.lock?.odf?.key || sheet.protection.lock?.office?.hash) losses.add('The password of a protected sheet, which Excel 97 cannot check: the protection stays without it');
+    }
     w.record(0x0055, new Bytes().u16(8).bytes);
     for (const [c, entry] of Object.entries(sheet.cols ?? {})) {
       const col = Number(c);
@@ -661,6 +673,8 @@ export function writeXls(document) {
   if ((document.charts ?? []).length) losses.add('Charts, which this writer of Excel 97 files leaves out');
   if ((document.drawings ?? []).length) losses.add('Drawings, which this writer of Excel 97 files leaves out');
   if (sheets.some((s) => Object.values(s.cells ?? {}).some((c) => c?.n))) losses.add('Comments, which this writer of Excel 97 files leaves out');
+  if (sheets.some((s) => (s.validations ?? []).length)) losses.add('Rules on what cells accept, which this writer of Excel 97 files leaves out');
+  if (sheets.some((s) => (s.conditions ?? []).length)) losses.add('Conditional formats, which this writer of Excel 97 files leaves out');
 
   // The globals, with each sheet's offset worked out from the size of what comes before.
   const globals = (offsets) => {
@@ -684,7 +698,7 @@ export function writeXls(document) {
     for (let i = 0; i < 15; i += 1) xf(0, 0, 0xfff5, 0x20, { rotation: 0, indent: 0, border1: 0, border2: 0, fill: 0x20c0 });
     xf(0, 0, 0x0001, 0x20);
     for (const format of [43, 41, 44, 42, 9]) xf(0, format, 0xfff5, 0x20);
-    for (const x of xfs) xf(x.font, x.format, 0x0001, x.align, x);
+    for (const x of xfs) xf(x.font, x.format, x.type, x.align, x);
     w.record(0x0293, new Bytes().u16(0x8000).u8(0).u8(0xff).bytes);
     sheets.forEach((sheet, i) => w.record(0x0085, new Bytes().u32(offsets[i] ?? 0).u8(sheet.hidden ? 1 : 0).u8(0).string(sheet.name ?? `Sheet${i + 1}`, 1).bytes));
     if (xti.length) {

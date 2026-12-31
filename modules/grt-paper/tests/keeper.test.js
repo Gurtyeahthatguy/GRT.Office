@@ -251,6 +251,22 @@ describe('autosave onto the file', () => {
   });
 });
 
+describe('leaving a document whose file cannot be written', () => {
+  it('asks the question instead of failing, so the work can still be kept or let go', async () => {
+    const doc = makeDoc('/docs/letter.grt', 'letter.grt');
+    const host = makeHost(doc, { save: async () => { throw new Error('read-only'); } });
+    const { keeper } = await started(doc, host, { mode: 'file' });
+    doc.model.dirty = true;
+    const leaving = keeper.confirmLeave();
+    await flush();
+    expect(dialogOpen()).toBe(true);
+    expect(dialogTitle()).toMatch(/Save changes/);
+    choice('cancel').click();
+    expect(await leaving).toBe(false);
+    expect(doc.model.dirty).toBe(true);
+  });
+});
+
 describe('a change that arrives while a save is writing', () => {
   it('counts every change to the open document, and none to an old one', async () => {
     const first = makeDoc('/docs/a.grt', 'a.grt');
@@ -511,7 +527,7 @@ describe('recovery after a crash', () => {
     expect(commands()).not.toContain('recovery_remove');
   });
 
-  it('says how many more wait for next time', async () => {
+  const recoverFirstOfThree = async () => {
     answers.recovery_list = [ORPHAN, { ...ORPHAN, id: 'bbbbbbbbbbbbbbbb' }, { ...ORPHAN, id: 'cccccccccccccccc' }];
     const doc = makeDoc();
     const host = makeHost(doc, { openRecovered: async () => { doc.model.dirty = true; } });
@@ -522,6 +538,49 @@ describe('recovery after a crash', () => {
     await flush();
     choice('recover').click();
     await recovered;
+    return toasts;
+  };
+
+  it('offers the next copy at once in a new tab, after this one is recovered and its copy gone', async () => {
+    const toasts = await recoverFirstOfThree();
+    expect(toasts).toContain('2 more unsaved documents: offered in a new tab');
+    const order = commands();
+    expect(order).toContain('tab_open');
+    expect(order.lastIndexOf('recovery_remove')).toBeLessThan(order.indexOf('tab_open'));
+  });
+
+  it('says how many more wait for next time where no tab can open', async () => {
+    answers.tab_open = new Error('A window holds at most 24 tabs');
+    const toasts = await recoverFirstOfThree();
     expect(toasts).toContain('2 more unsaved documents will be offered next time');
+  });
+});
+
+describe('close requests with tabs', () => {
+  beforeEach(() => { installBridge(); installPage(); });
+
+  it('are heard only from this page\'s own tab when the bridge knows tabs', async () => {
+    const heard = [];
+    window.__TAURI__.webview = { getCurrentWebview: () => ({ listen: async (name, fn) => { heard.push(name); closeHandler = fn; return () => {}; } }) };
+    window.__TAURI__.event.listen = async () => { throw new Error('listened to every tab'); };
+    const doc = makeDoc();
+    const keeper = new Keeper(makeHost(doc), { program: 'GRT Paper', extension: 'grt' });
+    await keeper.start({});
+    expect(heard).toEqual(['grt://close-requested']);
+  });
+
+  it('kept by Cancel tell the window, so a window closing tab by tab stops', async () => {
+    const doc = makeDoc();
+    const keeper = new Keeper(makeHost(doc), { program: 'GRT Paper', extension: 'grt' });
+    keeper.watch(doc.model);
+    await keeper.start({});
+    doc.model.dirty = true;
+    keeper.changed();
+    const asked = closeHandler();
+    await flush();
+    choice('cancel').click();
+    await asked;
+    expect(commands()).toContain('close_stay');
+    expect(commands()).not.toContain('close_window');
   });
 });

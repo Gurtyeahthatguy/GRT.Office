@@ -1,5 +1,13 @@
 /** The sheet, sparsely. */
 
+import { cleanVersions } from './core/formats/odf-versions.js';
+import { toBase64 } from './core/formats/odf.js';
+import { cleanSparklines } from './sparklines.js';
+import { cleanScenarios } from './scenarios.js';
+import { cleanSlicers } from './slicers.js';
+import { cleanSheetViews, cleanActiveView } from './sheet-views.js';
+import { cleanChanges } from './changes.js';
+import { cleanTheme } from './themes.js';
 import { key, parseKey, columnName } from './references.js';
 import { SHEET_PRINT_DEFAULTS } from './core/formats/sheet-print.js';
 import { cleanSheetDrawings } from './core/formats/sheet-drawings.js';
@@ -30,6 +38,18 @@ export const DEFAULT_STYLES = {
   footnote: { name: 'Footnote', italic: true, color: '#808080', size: 10 },
   note: { name: 'Note', color: '#333333', bg: '#ffffcc', borders: { top: { style: 'solid', width: 1, color: '#808080' }, bottom: { style: 'solid', width: 1, color: '#808080' }, left: { style: 'solid', width: 1, color: '#808080' }, right: { style: 'solid', width: 1, color: '#808080' } } },
 };
+
+/** A sheet's forms made safe: unique names, and a block of cells for the records when one is given. */
+export function cleanForms(list) {
+  const out = [];
+  for (const f of Array.isArray(list) ? list.slice(0, 100) : []) {
+    const name = typeof f?.name === 'string' ? f.name.trim().slice(0, 200) : '';
+    if (!name || out.some((x) => x.name === name)) continue;
+    const source = typeof f.source === 'string' && /^(?:(?:'[^']{1,100}'|[A-Za-z0-9_. ]{1,100})!)?[A-Z]{1,3}\d{1,7}:[A-Z]{1,3}\d{1,7}$/.test(f.source) ? f.source : null;
+    out.push({ name, ...(source ? { source } : {}) });
+  }
+  return out;
+}
 
 /** How a sheet prints, when nothing has been chosen; files read and write the same. */
 export const PRINT_DEFAULTS = SHEET_PRINT_DEFAULTS;
@@ -98,32 +118,117 @@ function shiftSpan(low, high, change) {
   return to >= from ? [from, to] : null;
 }
 
+/** A block of cells after the same, or null when all of it went. */
+function shiftBlock(area, change) {
+  const [low, high] = change.axis === 'row' ? ['top', 'bottom'] : ['left', 'right'];
+  const span = shiftSpan(area[low], area[high], change);
+  return span ? { ...area, [low]: span[0], [high]: span[1] } : null;
+}
+
+/** Where a column counted from the left of a block ends up counted from the left of the block after the same. */
+function shiftOffset(offset, before, after, change) {
+  if (change.axis === 'row') return offset;
+  const at = shiftIndex(before.left + offset, change);
+  return at === null ? null : at - after.left;
+}
+
+/** A filter after the same, each column's rule still on its column. */
+function shiftFilter(filter, change) {
+  const area = filter && shiftBlock(filter.area, change);
+  if (!area) return null;
+  const columns = {};
+  for (const [offset, rule] of Object.entries(filter.columns)) {
+    const to = shiftOffset(Number(offset), filter.area, area, change);
+    if (to !== null) columns[to] = rule;
+  }
+  const { advanced, ...rest } = filter;
+  const criteria = advanced && (advanced.sheet ? advanced.criteria : shiftBlock(advanced.criteria, change));
+  return { ...rest, area, columns, ...(criteria ? { advanced: { ...advanced, criteria } } : {}) };
+}
+
+/** A view's sort after the same, or null when nothing is left to sort by. */
+function shiftSort(sort, change) {
+  const area = sort && shiftBlock(sort.area, change);
+  if (!area) return null;
+  const keys = sort.keys.map((k) => ({ ...k, index: shiftOffset(k.index, sort.area, area, change) })).filter((k) => k.index !== null);
+  return keys.length ? { ...sort, area, keys } : null;
+}
+
 let counter = 0;
 const nextId = (prefix) => {
   counter += 1;
   return `${prefix}${counter}`;
 };
 
+/** Keeps the ids still to be given out past those a document came with, which another session counted. */
+function countPast(things) {
+  for (const { id } of things ?? []) {
+    const at = /^(?:sh|chart|d)(\d{1,9})$/.exec(id ?? '');
+    if (at) counter = Math.max(counter, Number(at[1]));
+  }
+}
+
+/** A split of the window as a sheet keeps it, or null when it splits nothing. */
+export function cleanSplit(split) {
+  if (!split || typeof split !== 'object') return null;
+  const size = (v) => (Number.isFinite(v) && v >= 1 ? Math.min(Math.round(v), 20_000) : 0);
+  const index = (v) => (Number.isInteger(v) && v >= 0 ? Math.min(v, 1_048_575) : 0);
+  const out = { x: size(split.x), y: size(split.y), top: index(split.top), left: index(split.left) };
+  if (!out.x) out.left = 0;
+  if (!out.y) out.top = 0;
+  return out.x || out.y ? out : null;
+}
+
+/** A plain object's entries as a Map, without the pairs Object.entries makes: a large sheet has a million cells. */
+function mapOf(object) {
+  const map = new Map();
+  const keys = Object.keys(object ?? {});
+  for (let i = 0; i < keys.length; i += 1) map.set(keys[i], object[keys[i]]);
+  return map;
+}
+
 /** One sheet. `cells` maps `"row,col"` to `{v, f, s}`, `i` on a formula that intersects instead of spilling, and `n` a comment. */
 export class Sheet {
-  constructor({
-    id = null, name = 'Sheet1', cells = {}, cols = {}, rows = {}, frozen = null, print = null,
-    merges = [], filter = null, conditions = [], validations = [], pivots = [], hidden = false, tab = null,
-  } = {}) {
+  constructor(spec = {}) {
+    // A sheet straight from a reader may carry its cells as a Map, taken as it is rather than copied.
+    const adopted = spec.grtCells instanceof Map ? spec.grtCells : null;
+    if (adopted) spec.grtCells = null;
+    const cells = adopted ?? spec.cells ?? {};
+    const {
+      id = null, name = 'Sheet1', cols = {}, rows = {}, frozen = null, split = null, print = null,
+      merges = [], filter = null, conditions = [], validations = [], pivots = [], hidden = false, tab = null, protection = null, groups = null, databases = [], sparklines = [], scenarios = [], rightToLeft = false, forms = [], slicers = [], sheetViews = [], activeSheetView = null,
+    } = spec;
     this.id = id ?? nextId('sh');
     this.name = name;
     this.hidden = Boolean(hidden);
     /** The colour of the sheet's tab, as `#rrggbb`, or null. */
     this.tab = /^#[0-9a-f]{6}$/i.test(tab ?? '') ? tab.toLowerCase() : null;
-    this.cells = new Map(Object.entries(cells));
+    /** Sheet › Right-To-Left: column A on the right, the columns running leftwards. */
+    this.rightToLeft = rightToLeft === true;
+    /** Form › Form Properties: the sheet's forms, each a name and the cells its records come from. */
+    this.forms = cleanForms(forms);
+    this.cells = cells instanceof Map ? cells : mapOf(cells);
     this.cols = new Map(Object.entries(cols).map(([k, v]) => [Number(k), v]));
     this.rows = new Map(Object.entries(rows).map(([k, v]) => [Number(k), v]));
     this.frozen = frozen ? { rows: frozen.rows ?? 0, cols: frozen.cols ?? 0 } : { rows: 0, cols: 0 };
+    /** View › Split Window: the sizes of the top and left panes in pixels, and the first row and column each shows. */
+    this.split = cleanSplit(split);
     this.print = normalisePrint(print ?? {});
     /** Blocks shown as one cell, the top-left one holding the content. */
     this.merges = (merges ?? []).filter(isArea).map((area) => ({ ...area }));
     /** The autofilter: the area it covers and, by column offset, what each column lets through. */
-    this.filter = filter && isArea(filter.area) ? { area: { ...filter.area }, columns: { ...(filter.columns ?? {}) } } : null;
+    this.filter = filter && isArea(filter.area) ? { area: { ...filter.area }, columns: { ...(filter.columns ?? {}) }, ...cleanAdvanced(filter.advanced) } : null;
+    /** Named database ranges, from Data, Define Range, each with whether its first row holds the labels. */
+    this.databases = cleanDatabases(databases);
+    /** Insert › Sparkline: groups of small charts in cells, each drawing a row or column of values. */
+    this.sparklines = cleanSparklines(sparklines);
+    /** Tools › Scenarios: named sets of values for some cells, the one shown marked active. */
+    this.scenarios = cleanScenarios(scenarios);
+    /** Insert › Slicer and Timeline: boxes of buttons that filter the sheet's table or a pivot table. */
+    this.slicers = cleanSlicers(slicers);
+    /** View › Sheet Views: filters and sorting kept under a name, and the one shown with how to go back to Default. */
+    this.sheetViews = cleanSheetViews(sheetViews);
+    this.activeSheetView = cleanActiveView(activeSheetView, this.sheetViews);
     /** Rows the filter hides, worked out again from the filter rather than saved. */
     this.filtered = new Set();
     /** Formatting that depends on a cell's value, in the order it is tried. */
@@ -132,6 +237,10 @@ export class Sheet {
     this.validations = structuredClone(validations ?? []);
     /** Pivot tables whose results sit on this sheet, each with the area it last filled. */
     this.pivots = structuredClone(pivots ?? []).filter((p) => p && typeof p.source === 'string' && (!p.area || isArea(p.area)));
+    /** Rows and columns grouped for the outline, each group with whether its details are hidden. */
+    this.groups = cleanGroups(groups);
+    /** Whether the sheet is protected: the lock on it, and what may still be done. */
+    this.protection = cleanProtection(protection);
     /** Values a formula spills into the cells beside it, worked out again rather than saved. */
     this.spills = new Map();
     /** The cells whose formula spills, with the size of the block. */
@@ -154,6 +263,8 @@ export class Sheet {
     else this.cols = moved;
 
     const frozen = change.axis === 'row' ? 'rows' : 'cols';
+    const first = change.axis === 'row' ? 'top' : 'left';
+    if (this.split?.[first] > 0) this.split = { ...this.split, [first]: shiftIndex(this.split[first], change) ?? change.at };
     if (this.frozen[frozen] > 0) {
       const span = shiftSpan(0, this.frozen[frozen] - 1, change);
       this.frozen = { ...this.frozen, [frozen]: span ? span[1] + 1 : 0 };
@@ -170,23 +281,89 @@ export class Sheet {
       print.repeatRows = span ? { top: span[0], bottom: span[1] } : null;
     }
     // Merged blocks, the filter and the areas of conditions and rules move with their cells.
-    const shiftArea = (area) => {
-      const span = shiftSpan(area[low], area[high], change);
-      return span ? { ...area, [low]: span[0], [high]: span[1] } : null;
-    };
+    const shiftArea = (area) => shiftBlock(area, change);
     this.merges = this.merges.map(shiftArea).filter(Boolean);
-    if (this.filter) {
-      const area = shiftArea(this.filter.area);
-      this.filter = area ? { ...this.filter, area } : null;
+    this.filter = shiftFilter(this.filter, change);
+    if (change.axis === 'row') this.filtered = new Set([...this.filtered].map((row) => shiftIndex(row, change)).filter((row) => row !== null));
+    // Views keep their filters and sorts on the same rows; rows put in or taken out while a view is sorted keep its order.
+    for (const view of this.sheetViews) {
+      view.filter = shiftFilter(view.filter, change);
+      view.sort = shiftSort(view.sort, change);
+    }
+    if (this.activeSheetView) {
+      const orders = change.axis === 'row' ? [] : this.activeSheetView.orders.map((order) => {
+        const span = shiftSpan(order.left, order.right, change);
+        return span ? { ...order, left: span[0], right: span[1] } : null;
+      }).filter(Boolean);
+      this.activeSheetView = { ...this.activeSheetView, base: shiftFilter(this.activeSheetView.base, change), orders };
     }
     for (const list of ['conditions', 'validations']) {
       this[list] = this[list].map((rule) => ({ ...rule, area: shiftArea(rule.area) })).filter((rule) => rule.area);
     }
     for (const pivot of this.pivots) if (pivot.area) pivot.area = shiftArea(pivot.area) ?? pivot.area;
+    this.databases = this.databases.map((d) => ({ ...d, area: shiftArea(d.area) })).filter((d) => d.area);
+    // A sparkline moves with its cell and goes with it; the data it draws on this sheet moves too.
+    const index = change.axis === 'row' ? 'row' : 'col';
+    this.sparklines = this.sparklines.map((group) => ({
+      ...group,
+      items: group.items.map((item) => {
+        const at = shiftIndex(item[index], change);
+        const area = item.sheet ? item.area : shiftArea(item.area);
+        return at === null || !area ? null : { ...item, [index]: at, area };
+      }).filter(Boolean),
+    })).filter((group) => group.items.length);
+    // A scenario's cells move with the sheet's, and those removed leave it.
+    this.scenarios = this.scenarios.map((scenario) => {
+      const areas = scenario.areas.map(shiftArea).filter(Boolean);
+      const cells = {};
+      for (const [at, cell] of Object.entries(scenario.cells)) {
+        const [row, col] = at.split(',').map(Number);
+        const moved = change.axis === 'row' ? [shiftIndex(row, change), col] : [row, shiftIndex(col, change)];
+        if (moved[0] !== null && moved[1] !== null) cells[`${moved[0]},${moved[1]}`] = cell;
+      }
+      return areas.length ? { ...scenario, areas, cells } : null;
+    }).filter(Boolean);
+    // A slicer stays by its cell, or by the line where its cell was.
+    this.slicers = this.slicers.map((slicer) => {
+      const anchor = { ...slicer.anchor };
+      const key = change.axis === 'row' ? 'row' : 'col';
+      anchor[key] = shiftIndex(anchor[key], change) ?? change.at;
+      return { ...slicer, anchor };
+    });
+
+
+    const axisGroups = change.axis === 'row' ? 'rows' : 'cols';
+    this.groups[axisGroups] = this.groups[axisGroups].map((g) => {
+      const span = shiftSpan(g.start, g.end, change);
+      return span ? { ...g, start: span[0], end: span[1] } : null;
+    }).filter(Boolean);
 
     const breaks = change.axis === 'row' ? 'rowBreaks' : 'colBreaks';
     print[breaks] = print[breaks].map((at) => shiftIndex(at, change)).filter((at) => at !== null && at > 0);
     this.print = normalisePrint(print);
+  }
+
+  /** Moves what this sheet keeps of another sheet's cells when rows or columns are put in or taken out there. */
+  shiftElsewhere(name, change) {
+    this.sparklines = this.sparklines.map((group) => ({
+      ...group,
+      items: group.items.map((item) => {
+        if (item.sheet !== name) return item;
+        const area = shiftBlock(item.area, change);
+        return area ? { ...item, area } : null;
+      }).filter(Boolean),
+    })).filter((group) => group.items.length);
+    for (const filter of this.filters()) {
+      if (filter.advanced?.sheet !== name) continue;
+      const criteria = shiftBlock(filter.advanced.criteria, change);
+      if (criteria) filter.advanced = { ...filter.advanced, criteria };
+      else delete filter.advanced;
+    }
+  }
+
+  /** Every filter the sheet keeps: the one shown, Default's while a view is shown, and the views'. */
+  filters() {
+    return [this.filter, this.activeSheetView?.base, ...this.sheetViews.map((view) => view.filter)].filter(Boolean);
   }
 
   cell(row, col) {
@@ -285,7 +462,10 @@ export class Sheet {
     for (const [at, cell] of this.cells) {
       // A cell with formatting alone holds nothing.
       if (cell.f === undefined && (cell.v === undefined || cell.v === null || cell.v === '')) continue;
-      const { row, col } = parseKey(at);
+      // The key read in place: a large sheet has a million of them.
+      const comma = at.indexOf(',');
+      const row = +at.slice(0, comma);
+      const col = +at.slice(comma + 1);
       if (row < top) top = row;
       if (col < left) left = col;
       if (row > bottom) bottom = row;
@@ -319,14 +499,25 @@ export class Sheet {
       cols: Object.fromEntries([...this.cols.entries()].sort((a, b) => a[0] - b[0])),
       rows: Object.fromEntries([...this.rows.entries()].sort((a, b) => a[0] - b[0])),
       frozen: this.frozen,
+      ...(this.split ? { split: { ...this.split } } : {}),
       ...(this.hidden ? { hidden: true } : {}),
       ...(this.tab ? { tab: this.tab } : {}),
+      ...(this.rightToLeft ? { rightToLeft: true } : {}),
+      ...(this.forms.length ? { forms: structuredClone(this.forms) } : {}),
       ...(printJson(this.print) ? { print: printJson(this.print) } : {}),
       ...(this.merges.length > 0 ? { merges: this.merges.map((m) => ({ ...m })) } : {}),
       ...(this.filter ? { filter: structuredClone(this.filter) } : {}),
       ...(this.conditions.length > 0 ? { conditions: structuredClone(this.conditions) } : {}),
       ...(this.validations.length > 0 ? { validations: structuredClone(this.validations) } : {}),
       ...(this.pivots.length > 0 ? { pivots: structuredClone(this.pivots) } : {}),
+      ...(this.protection ? { protection: structuredClone(this.protection) } : {}),
+      ...(this.groups.rows.length || this.groups.cols.length ? { groups: structuredClone(this.groups) } : {}),
+      ...(this.databases.length ? { databases: structuredClone(this.databases) } : {}),
+      ...(this.sparklines.length ? { sparklines: structuredClone(this.sparklines) } : {}),
+      ...(this.slicers.length ? { slicers: structuredClone(this.slicers) } : {}),
+      ...(this.sheetViews.length ? { sheetViews: structuredClone(this.sheetViews) } : {}),
+      ...(this.activeSheetView ? { activeSheetView: structuredClone(this.activeSheetView) } : {}),
+      ...(this.scenarios.length ? { scenarios: structuredClone(this.scenarios) } : {}),
     };
   }
 }
@@ -348,6 +539,18 @@ export class GridModel {
     this.drawings = [];
     /** Defined names: upper-case name to the text of what it stands for, such as `=Sheet1!$A$1:$A$9`. */
     this.names = {};
+    /** The lock on the order, names and number of sheets, or null. */
+    this.structure = null;
+    /** Tools › Language › For All Text: the document's language, as `it-IT`, or null for the program's own. */
+    this.language = null;
+    /** Edit › Track Changes: whether changes are recorded, and those waiting to be accepted or rejected. */
+    this.changes = cleanChanges(null);
+    /** Format › Theme: the document's twelve colours, or null for LibreOffice's own. */
+    this.theme = null;
+    /** Form › Open in Design Mode and Automatic Control Focus. */
+    this.formOptions = { openInDesign: false, autoFocus: false };
+    // File › Versions: whole earlier states kept in the file, left out of undo for their size.
+    this.versions = [];
     this.path = null;
     this.dirty = false;
     this.activeSheetId = null;
@@ -359,12 +562,29 @@ export class GridModel {
   }
 
   load(document) {
-    this.sheets = (document.sheets ?? []).map((sheet) => new Sheet(sheet));
+    countPast(document.sheets);
+    countPast(document.charts);
+    countPast(document.drawings);
+    const given = new Set();
+    this.sheets = (document.sheets ?? []).map((spec) => {
+      const sheet = new Sheet(spec);
+      if (given.has(sheet.id)) sheet.id = nextId('sh');
+      given.add(sheet.id);
+      return sheet;
+    });
     this.styles = { ...structuredClone(DEFAULT_STYLES), ...(document.styles ?? {}) };
     // A chart read from a file names its sheet by position.
     this.charts = structuredClone(document.charts ?? []).map((chart) => (typeof chart.sheet === 'number'
       ? { ...chart, sheet: this.sheets[chart.sheet]?.id ?? this.sheets[0]?.id } : chart));
     this.names = { ...(document.names ?? {}) };
+    this.structure = cleanLock(document.structure);
+    this.language = cleanLanguage(document.language);
+    // A file names a change's sheet by its place, as `#0`; the document by the sheet's id.
+    const byPlace = (id) => (typeof id === 'string' && /^#\d+$/.test(id) ? this.sheets[Number(id.slice(1))]?.id ?? null : id);
+    this.changes = cleanChanges(document.changes ? { ...document.changes, items: (document.changes.items ?? []).map((c) => ({ ...c, sheet: byPlace(c.sheet) })) } : null);
+    this.theme = cleanTheme(document.theme);
+    this.formOptions = { openInDesign: document.formOptions?.openInDesign === true, autoFocus: document.formOptions?.autoFocus === true };
+    this.versions = cleanVersions(document.versions);
     this.drawings = cleanSheetDrawings(document.drawings, this.sheets);
     // One sheet at least stays in view.
     if (this.sheets.length && this.sheets.every((s) => s.hidden)) this.sheets[0].hidden = false;
@@ -481,7 +701,13 @@ export class GridModel {
     if (!cleaned || this.sheets.some((s) => s !== sheet && s.name.toLowerCase() === cleaned.toLowerCase())) {
       return false;
     }
+    const before = sheet.name;
     sheet.name = cleaned;
+    // Sparklines drawing this sheet's data and filters with their criteria on it follow the new name.
+    for (const other of this.sheets) {
+      for (const group of other.sparklines) for (const item of group.items) if (item.sheet === before) item.sheet = cleaned;
+      for (const filter of other.filters()) if (filter.advanced?.sheet === before) filter.advanced.sheet = cleaned;
+    }
     this.dirty = true;
     return true;
   }
@@ -495,6 +721,11 @@ export class GridModel {
       charts: structuredClone(this.charts),
       drawings: structuredClone(this.drawings),
       names: { ...this.names },
+      structure: structuredClone(this.structure),
+      language: this.language,
+      changes: structuredClone(this.changes),
+      theme: structuredClone(this.theme),
+      formOptions: { ...this.formOptions },
       activeSheetId: this.activeSheetId,
       dirty: this.dirty,
     };
@@ -506,6 +737,11 @@ export class GridModel {
     this.charts = structuredClone(state.charts);
     this.drawings = structuredClone(state.drawings ?? []);
     this.names = { ...(state.names ?? {}) };
+    this.structure = structuredClone(state.structure ?? null);
+    this.language = state.language ?? null;
+    this.changes = cleanChanges(state.changes);
+    this.theme = cleanTheme(state.theme);
+    this.formOptions = { ...(state.formOptions ?? { openInDesign: false, autoFocus: false }) };
     this.activeSheetId = state.activeSheetId;
     this.dirty = state.dirty;
   }
@@ -544,8 +780,93 @@ export class GridModel {
       charts: this.charts,
       ...(this.drawings.length ? { drawings: this.drawings } : {}),
       ...(Object.keys(this.names).length > 0 ? { names: Object.fromEntries(Object.entries(this.names).sort()) } : {}),
+      ...(this.structure ? { structure: this.structure } : {}),
+      ...(this.language ? { language: this.language } : {}),
+      ...(this.changes.record || this.changes.items.length || this.changes.lock ? { changes: structuredClone(this.changes) } : {}),
+      ...(this.theme ? { theme: structuredClone(this.theme) } : {}),
+      ...(this.formOptions.openInDesign || this.formOptions.autoFocus ? { formOptions: { ...this.formOptions } } : {}),
+      ...(this.versions.length ? { versions: this.versions.map((v) => ({ comment: v.comment, data: toBase64(v.data) })) } : {}),
     };
   }
+}
+
+/** A language tag as `it-IT`, `la` or `zxx` for no checking, or null. */
+export function cleanLanguage(tag) {
+  return typeof tag === 'string' && /^([a-z]{2,3}(-[A-Z]{2})?|zxx)$/.test(tag) ? tag : null;
+}
+
+/** A database range's name: a letter or underscore, then letters, digits, underscores and dots. */
+export const DATABASE_NAME = /^[A-Za-z_][A-Za-z0-9_.]{0,254}$/;
+
+/** Named database ranges, each name once, with where its data came from when it was imported. */
+export function cleanDatabases(list) {
+  const seen = new Set();
+  const out = [];
+  for (const d of Array.isArray(list) ? list.slice(0, 256) : []) {
+    if (!d || !DATABASE_NAME.test(String(d.name ?? '')) || !isArea(d.area) || seen.has(d.name.toUpperCase())) continue;
+    seen.add(d.name.toUpperCase());
+    const provider = d.provider && ['csv', 'json', 'xml', 'html'].includes(d.provider.kind)
+      ? {
+        kind: d.provider.kind, name: String(d.provider.name ?? '').slice(0, 255),
+        ...(typeof d.provider.element === 'string' && d.provider.element ? { element: d.provider.element.slice(0, 1024) } : {}),
+        ...(Number.isInteger(d.provider.table) && d.provider.table > 0 ? { table: Math.min(d.provider.table, 500) } : {}),
+      } : null;
+    out.push({ name: d.name, area: { top: d.area.top, left: d.area.left, bottom: d.area.bottom, right: d.area.right }, header: d.header !== false, ...(provider ? { provider } : {}) });
+  }
+  return out;
+}
+
+/** An advanced filter's criteria: their range, on this sheet or a named one, and its options. */
+export function cleanAdvanced(advanced) {
+  if (!advanced || !isArea(advanced.criteria)) return {};
+  return { advanced: {
+    criteria: { top: advanced.criteria.top, left: advanced.criteria.left, bottom: advanced.criteria.bottom, right: advanced.criteria.right },
+    ...(typeof advanced.sheet === 'string' && advanced.sheet ? { sheet: advanced.sheet.slice(0, 255) } : {}),
+    ...(advanced.caseSensitive ? { caseSensitive: true } : {}),
+    ...(advanced.unique ? { unique: true } : {}),
+  } };
+}
+
+/** The outline's groups, each a run of rows or columns, at most seven deep as Calc and Excel allow. */
+export function cleanGroups(groups) {
+  const clean = (list) => (Array.isArray(list) ? list : [])
+    .filter((g) => Number.isInteger(g?.start) && Number.isInteger(g?.end) && g.start >= 0 && g.end >= g.start && g.end < 1_048_576)
+    .slice(0, 10_000)
+    .map((g) => ({ start: g.start, end: g.end, ...(g.hidden ? { hidden: true } : {}) }))
+    .sort((a, b) => a.start - b.start || b.end - a.end);
+  return { rows: clean(groups?.rows), cols: clean(groups?.cols) };
+}
+
+/** How deep each group sits: 1 for one inside no other. */
+export function groupDepth(list, group) {
+  return list.filter((g) => g.start <= group.start && g.end >= group.end).length;
+}
+
+/** What a protected sheet still lets anyone do, as Calc and Excel name it; selecting is allowed unless said otherwise. */
+export const PROTECTION_ALLOWS = ['selectLocked', 'selectUnlocked', 'formatCells', 'formatColumns', 'formatRows', 'insertColumns', 'insertRows', 'insertLinks', 'deleteColumns', 'deleteRows', 'sort', 'autoFilter', 'pivotTables'];
+
+const text = (value, most = 4096) => (typeof value === 'string' && value.length <= most ? value : null);
+
+/** A lock as kept in the document: only hashes, never a password, each of a sane size. */
+export function cleanLock(lock) {
+  if (!lock || typeof lock !== 'object') return null;
+  const out = {};
+  if (text(lock.odf?.key, 512)) out.odf = { key: lock.odf.key, algorithm: text(lock.odf.algorithm, 200) ?? '' };
+  if (text(lock.office?.hash, 512)) {
+    out.office = { hash: lock.office.hash, algorithm: text(lock.office.algorithm, 40) ?? 'SHA-512', salt: text(lock.office.salt, 512) ?? '', spins: Math.max(0, Math.min(1_000_000, Math.floor(Number(lock.office.spins) || 0))) };
+  }
+  if (/^[0-9a-f]{1,4}$/i.test(lock.legacy ?? '')) out.legacy = lock.legacy.toUpperCase();
+  return out;
+}
+
+function cleanProtection(protection) {
+  if (!protection || typeof protection !== 'object') return null;
+  const allow = {};
+  for (const name of PROTECTION_ALLOWS) {
+    const given = protection.allow?.[name];
+    allow[name] = typeof given === 'boolean' ? given : name.startsWith('select');
+  }
+  return { lock: cleanLock(protection.lock) ?? {}, allow };
 }
 
 /** `A1` style label for a column header. */

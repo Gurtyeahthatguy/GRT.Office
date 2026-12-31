@@ -23,6 +23,19 @@ export async function deleteSheetDialog(controller, id) {
   if (confirmed) controller.deleteSheet(id);
 }
 
+/** Selects several sheets at once, so a change made on one goes to each. */
+export async function selectSheetsDialog(controller) {
+  const shown = controller.model.sheets.filter((s) => !s.hidden);
+  const chosen = new Set(controller.groupedSheets.map((s) => s.id));
+  const confirmed = await showPanel('Select Sheets', `
+    <p class="hint">What is typed or formatted then goes to the same cells of every sheet selected.</p>
+    ${shown.map((s, i) => `<label class="inline"><input type="checkbox" data-field="s${i}"${chosen.has(s.id) ? ' checked' : ''}> ${escapeHtml(s.name)}</label>`).join('')}`, 'Select');
+  if (!confirmed) return;
+  const fields = readFields();
+  const ids = shown.filter((s, i) => fields[`s${i}`]).map((s) => s.id);
+  if (ids.length) controller.selectSheets(ids);
+}
+
 /** Lists the hidden sheets and shows the ones chosen. */
 export async function showSheetsDialog(controller, toast) {
   const hidden = controller.model.sheets.filter((s) => s.hidden);

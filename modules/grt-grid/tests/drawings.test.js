@@ -7,6 +7,7 @@ import { readOds, writeOds } from '../src/js/core/formats/ods.js';
 import { readXlsx, writeXlsx } from '../src/js/core/formats/xlsx.js';
 import { decodeBlock, encodeBlock } from '../src/js/core/package.js';
 import { GridModel } from '../src/js/model.js';
+import { drawingPrimitives } from '../src/js/core/draw/print.js';
 
 const through = (entries) => decodeBlock(encodeBlock(entries));
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -78,5 +79,18 @@ describe('drawings of a workbook', () => {
     expect(names).toContain('xl/drawings/drawing1.xml');
     expect(names.some((n) => /^xl\/media\/image1\.png$/.test(n))).toBe(true);
     check(readXlsx(through(entries)).document);
+  });
+
+  it('keep a picture larger than 2000 characters whole, through the model, .ods and the PDF, and leave out a damaged one', () => {
+    const big = `data:image/png;base64,${Buffer.concat([Buffer.from(PNG.split(',')[1], 'base64'), Buffer.alloc(30000, 7)]).toString('base64')}`;
+    const model = new GridModel({ sheets: [{ id: 's1', name: 'Data', cells: {} }], drawings: [{ id: 'p', kind: 'image', resource: big, x: 0, y: 0, w: 80, h: 60, sheet: 's1' }] });
+    expect(model.drawings[0].resource).toBe(big);
+    const back = new GridModel(readOds(through(writeOds(model.toJSON()).entries)).document);
+    expect(back.drawings[0].resource).toBe(big);
+    const [image] = drawingPrimitives(back.drawings[0]);
+    expect(image.bytes.length).toBe(Buffer.from(big.split(',')[1], 'base64').length);
+    expect(drawingPrimitives({ ...back.drawings[0], resource: big.slice(0, 1999) })).toEqual([]);
+    const odd = new GridModel({ sheets: [{ id: 's1', name: 'Data', cells: {} }], drawings: [{ id: 'q', kind: 'image', resource: `data:text/html;base64,${'A'.repeat(4000)}`, x: 0, y: 0, w: 8, h: 6, sheet: 's1' }] });
+    expect(odd.drawings[0].resource).toHaveLength(2000);
   });
 });

@@ -1,4 +1,14 @@
 import { clipboardItems } from './core/clipboard.js';
+import { whatsThis } from './core/whats-this.js';
+import { showTip } from './core/tips.js';
+import { FILTER_MENU } from './core/draw/image-filters.js';
+import { FORM_CONTROLS } from './form-tools.js';
+
+const SLIDES_TIPS = [
+  'Slide, Expand Slide makes a slide of each first-level point of the outline.',
+  'Insert, Field, Slide Title shows the name Slide, Rename Slide gives.',
+  'Edit, Edit Mode makes the presentation read-only, so a slide show cannot be changed by a stray key.',
+];
 /** Slides' menus, in the order and with the names of LibreOffice Impress's; PowerPoint's names and GRT's older ones are aliases. */
 
 /**
@@ -8,6 +18,21 @@ export function slidesMenus({ a, has }) {
   const t = a.text;
   const d = a.drawing.act;
   const dm = a.drawing.menus;
+  const m = a.slideTools;
+  const v = a.views;
+  const o = a.objects;
+  const l = a.language;
+  const f = a.forms;
+  // Format, Image: the drawing core's entries, with Impress's Filter submenu and Graphic Size Check.
+  const image = dm.image();
+  image.items.splice(image.items.findIndex((x) => x?.label === 'Color'), 0,
+    { label: 'Filter', items: FILTER_MENU.map(([label, name]) => ({ label, run: () => d.filter(name), aliases: [`${label} filter`, `Image filter ${label}`] })) });
+  image.items.push({ label: 'Graphic Size Check…', run: d.sizeCheck, aliases: ['Graphic Size Check', 'Image resolution', 'Picture DPI'] });
+  // Format, Convert: To 3D and To 3D Rotation Object go after To Contour, as in Impress.
+  const convert = dm.convert();
+  convert.items.splice(convert.items.findIndex((x) => x?.label === 'To Contour') + 1, 0,
+    { label: 'To 3D', run: () => o.convert3d('extrude'), aliases: ['Extrude', 'Make 3D'] },
+    { label: 'To 3D Rotation Object', run: () => o.convert3d('lathe'), aliases: ['Lathe', 'Rotation object'] });
   return [
     {
       label: 'File',
@@ -15,24 +40,32 @@ export function slidesMenus({ a, has }) {
         { label: 'New', shortcut: 'Ctrl+N', run: a.newFile, aliases: ['New presentation'] },
         { label: 'Start Center…', run: a.startCenter, aliases: ['Start Center', 'Start screen', 'Home'] },
         { label: 'Open…', shortcut: 'Ctrl+O', run: a.open },
+        { label: 'Wizards', items: [
+          { label: 'Presentation…', run: a.presentationWizard, aliases: ['Presentation Wizard', 'AutoPilot Presentation', 'New presentation from an outline'] },
+          { label: 'Document Converter…', run: a.converter, aliases: ['Convert presentations', 'Batch convert', 'Convert to ODP', 'Convert to PPTX'] },
+        ] },
         { label: 'Templates', items: [
           { label: 'Manage Templates', shortcut: 'Ctrl+Shift+N', run: a.templates, aliases: ['Templates…', 'Templates', 'New from template'] },
           { label: 'Save as Template…', run: a.saveTemplate, aliases: ['Save as template…', 'Edit Template…'] },
         ] },
         { label: 'Reload', run: a.reload, aliases: ['Revert'] },
+        { label: 'Versions…', run: a.versions, aliases: ['Versions', 'Save new version', 'Version history', 'Restore version'] },
         'separator',
         { label: 'Save', shortcut: 'Ctrl+S', run: a.save },
         { label: 'Save As…', shortcut: 'Ctrl+Shift+S', run: a.saveAs, aliases: ['Save as…'] },
         { label: 'Save a Copy…', run: a.saveCopy, aliases: ['Save a copy…'] },
         'separator',
-        { label: 'Export…', run: a.exportDocument, aliases: ['Export', 'Export as PDF', 'Export as HTML', 'Export Directly as PDF'] },
+        { label: 'Export…', run: a.exportDocument, aliases: ['Export', 'Export as PDF', 'Export as HTML', 'Export Directly as PDF', 'Export as PNG', 'Export as image'] },
         { label: 'Redacted Export…', run: a.redactedExport, aliases: ['Redacted Export (Black)', 'Export redacted', 'Share a redacted copy'] },
         'separator',
         { label: 'Print…', shortcut: 'Ctrl+P', run: a.print },
         'separator',
         { label: 'Properties…', run: () => a.comments.properties(), aliases: ['Document properties', 'Statistics'] },
         { label: 'Inspect Document…', run: a.inspect, aliases: ['Document inspector', 'Remove personal information', 'Clean copy', 'Prepare for sharing'] },
-        { label: 'Digital Signatures…', run: a.signatures, aliases: ['Digital signatures', 'Signatures', 'Verify signature', 'Signed document'] },
+        { label: 'Digital Signatures', items: [
+          { label: 'Digital Signatures…', run: a.signatures, aliases: ['Digital signatures', 'Signatures', 'Verify signature', 'Signed document', 'Digital Signature… (macros)', 'Macro signature'] },
+          { label: 'Sign Existing PDF…', run: a.signPdf, aliases: ['Sign PDF', 'Sign a PDF', 'Sign with certificate', 'Sign with .p12', 'PAdES signature'] },
+        ] },
       ],
     },
     {
@@ -42,6 +75,10 @@ export function slidesMenus({ a, has }) {
         { label: 'Redo', shortcut: 'Ctrl+Y', run: a.redo },
         'separator',
         ...clipboardItems(),
+        { label: 'Paste Special', items: [
+          { label: 'Paste Unformatted Text', shortcut: 'Ctrl+Alt+Shift+V', run: m.pasteUnformatted, aliases: ['Paste unformatted text', 'Paste as plain text', 'Paste without formatting'] },
+          { label: 'Paste Special…', shortcut: 'Ctrl+Shift+V', run: m.pasteSpecial, aliases: ['Paste special…'] },
+        ] },
         'separator',
         dm.selectFirst(),
         'separator',
@@ -57,22 +94,71 @@ export function slidesMenus({ a, has }) {
         { label: 'Find and Replace…', shortcut: 'Ctrl+H', run: () => a.finder.dialog(), aliases: ['Find & Replace', 'Replace', 'Replace all'] },
         'separator',
         { label: 'Hyperlink', run: t.hyperlink, aliases: ['Edit Hyperlink', 'Edit link'] },
+        { label: 'Fields…', run: m.editFields, aliases: ['Edit Fields', 'Edit field', 'Field options'] },
+        'separator',
+        { label: 'Edit Mode', shortcut: 'Ctrl+Shift+M', run: a.toggleEditMode, checked: () => !a.readOnly(), aliases: ['Read-only', 'Edit document', 'Make editable'] },
       ],
     },
     {
       label: 'View',
       items: [
-        { label: 'Normal', run: a.normalView, checked: () => !has.sorter(), aliases: ['Normal view'] },
+        { label: 'Normal', run: a.normalView, checked: () => !has.sorter() && !has.outline(), aliases: ['Normal view'] },
+        { label: 'Outline', run: a.outlineView, checked: has.outline, aliases: ['Outline view', 'Outline mode', 'Titles and points'] },
         { label: 'Slide Sorter', run: a.sorterView, checked: has.sorter, aliases: ['Slide sorter'] },
         { label: 'Master Slide', run: a.masters, aliases: ['Master', 'Slide Master', 'Master Elements', 'Change Slide Master', 'Delete Master'] },
+        { label: 'Master Notes', run: () => a.printMasters.notes(), aliases: ['Notes master', 'Notes header and footer', 'Notes page layout'] },
+        { label: 'Master Handout', run: () => a.printMasters.handout(), aliases: ['Handout master', 'Handout layout', 'Slides per handout page'] },
         'separator',
-        { label: 'Comments', run: a.toggleComments, checked: a.commentsShown, aliases: ['Show comments'] },
-        'separator',
-        { label: 'Sidebar', run: a.toggleSidebar, aliases: ['Properties sidebar'] },
+        { label: 'Toolbars', items: [
+          { label: 'Standard', run: () => v.bars.toggle('standard'), checked: () => v.bars.shown('standard'), aliases: ['Standard toolbar'] },
+          { label: 'Presentation and Formatting', run: () => v.bars.toggle('presentation'), checked: () => v.bars.shown('presentation'), aliases: ['Presentation toolbar', 'Formatting toolbar', 'Text Formatting'] },
+        ] },
+        { label: 'Status Bar', run: () => v.bars.toggle('status'), checked: () => v.bars.shown('status'), aliases: ['Show status bar'] },
+        { label: 'Rulers', shortcut: 'Ctrl+Shift+R', run: () => a.view('rulers'), checked: () => a.viewOn('rulers'), aliases: ['Ruler', 'Show rulers'] },
         { label: 'Grid and Helplines', items: [
           { label: 'Display Grid', run: () => a.view('showGrid'), checked: () => a.viewOn('showGrid'), aliases: ['Grid', 'Show grid'] },
-          { label: 'Snap to Grid', run: () => a.view('snapToGrid'), checked: () => a.viewOn('snapToGrid') },
+          { label: 'Grid to Front', run: () => a.view('gridFront'), checked: () => a.viewOn('gridFront'), aliases: ['Grid in front'] },
           { label: 'Helplines While Moving', run: () => a.view('helplines'), checked: () => a.viewOn('helplines'), aliases: ['Guides while moving'] },
+        ] },
+        { label: 'Snap Guides', items: [
+          { label: 'Display Snap Guides', run: () => a.view('showSnapGuides'), checked: () => a.viewOn('showSnapGuides'), aliases: ['Show snap lines'] },
+          { label: 'Snap Guides to Front', run: () => a.view('snapGuidesFront'), checked: () => a.viewOn('snapGuidesFront'), aliases: ['Snap lines to front'] },
+          'separator',
+          { label: 'Snap to Grid', run: () => a.view('snapToGrid'), checked: () => a.viewOn('snapToGrid') },
+          { label: 'Snap to Snap Guides', run: () => a.view('snapGuides'), checked: () => a.viewOn('snapGuides'), aliases: ['Snap to snap lines'] },
+          { label: 'Snap to Object Border', run: () => a.view('snapBorders'), checked: () => a.viewOn('snapBorders'), aliases: ['Snap to object frame'] },
+          { label: 'Snap to Object Points', run: () => a.view('snapPoints'), checked: () => a.viewOn('snapPoints') },
+          { label: 'Snap to Page Margins', run: () => a.view('snapMargins'), checked: () => a.viewOn('snapMargins'), aliases: ['Snap to slide edges'] },
+        ] },
+        { label: 'Comments', run: a.toggleComments, checked: a.commentsShown, aliases: ['Show comments'] },
+        { label: 'Color/Grayscale', items: [
+          { label: 'Color', run: () => a.quality('color'), checked: () => v.quality.is('color'), aliases: ['Display in colour'] },
+          { label: 'Grayscale', run: () => a.quality('grayscale'), checked: () => v.quality.is('grayscale'), aliases: ['Display in greys'] },
+          { label: 'Black and White', run: () => a.quality('bw'), checked: () => v.quality.is('bw'), aliases: ['Display in black and white'] },
+        ] },
+        'separator',
+        { label: 'Sidebar', run: a.toggleSidebar, aliases: ['Properties sidebar'] },
+        { label: 'Slide Transition', run: a.slideSetup, aliases: ['Transition deck', 'Slide transitions'] },
+        { label: 'Animation', run: () => a.deck('animation'), checked: () => a.deckOn('animation'), aliases: ['Custom Animation', 'Animation deck', 'Object effects', 'Entrance effect'] },
+        { label: 'Styles', shortcut: 'F11', run: () => a.deck('styles'), checked: () => a.deckOn('styles'), aliases: ['Sidebar Styles', 'Styles deck'] },
+        { label: 'Gallery', run: () => a.deck('gallery'), checked: () => a.deckOn('gallery'), aliases: ['Shapes gallery', 'Clip art'] },
+        { label: 'Navigator', shortcut: 'Ctrl+Shift+F5', run: () => a.deck('navigator'), checked: () => a.deckOn('navigator'), aliases: ['Go to slide', 'Slides and objects'] },
+        'separator',
+        { label: 'Color Bar', run: () => v.bars.toggle('colors'), checked: () => v.bars.shown('colors'), aliases: ['Colour bar', 'Palette'] },
+        { label: 'Shift', run: () => v.mode('hand'), checked: () => v.modeIs('hand'), aliases: ['Pan', 'Hand tool', 'Move the view'] },
+        { label: 'Zoom', items: [
+          { label: 'Entire Page', run: v.zoom.entire, aliases: ['Whole slide', 'Fit slide'] },
+          { label: 'Page Width', run: v.zoom.pageWidth, aliases: ['Slide width'] },
+          { label: 'Optimal View', run: v.zoom.optimal, aliases: ['Fit objects'] },
+          'separator',
+          ...[50, 75, 100, 150, 200].map((n) => ({ label: `${n}%`, run: () => v.zoom.percent(n), checked: () => v.zoom.is(n), aliases: [`Zoom ${n}%`] })),
+          'separator',
+          { label: 'Zoom & Pan', run: () => v.mode('zoom'), checked: () => v.modeIs('zoom'), aliases: ['Zoom tool', 'Zoom Mode'] },
+          { label: 'Zoom Previous', run: v.zoom.previous, aliases: ['Previous zoom'] },
+          { label: 'Zoom Next', run: v.zoom.next, aliases: ['Next zoom'] },
+          { label: 'Object Zoom', run: v.zoom.objects, aliases: ['Zoom to the objects chosen'] },
+          'separator',
+          { label: 'Zoom…', run: v.zoom.dialog, aliases: ['Zoom and View Layout'] },
         ] },
       ],
     },
@@ -80,10 +166,18 @@ export function slidesMenus({ a, has }) {
       label: 'Insert',
       items: [
         { label: 'Image…', run: a.addImage, aliases: ['Insert Image', 'Picture'] },
+        { label: 'Audio or Video…', run: o.media, aliases: ['Insert audio', 'Insert video', 'Sound', 'Movie', 'Media file'] },
         { label: 'Chart…', run: a.addChart, aliases: ['Insert Chart', 'Graph'] },
         { label: 'Table…', run: a.addTable, aliases: ['Table', 'Insert Table'] },
+        { label: 'Media', items: [
+          { label: 'Gallery', run: () => a.deck('gallery'), checked: () => a.deckOn('gallery'), aliases: ['Insert from Gallery', 'Clip art gallery'] },
+          { label: 'Photo Album', run: a.photoAlbum, aliases: ['Photo album', 'Pictures one per slide', 'Insert pictures as slides'] },
+          { label: 'Animated Image…', run: a.animatedImage, aliases: ['Animation…', 'Animated GIF', 'Make an animated picture'] },
+        ] },
         { label: 'OLE Object', items: [
           { label: 'Formula Object…', run: a.addFormula, aliases: ['Formula…', 'Equation', 'Math'] },
+          { label: 'QR and Barcode…', run: o.barcode, aliases: ['QR Code', 'Barcode', 'Insert QR code', 'Code 128'] },
+          { label: 'Chart…', run: a.addChart, aliases: ['Chart Object', 'Object chart'] },
         ] },
         dm.shape(),
         'separator',
@@ -92,11 +186,25 @@ export function slidesMenus({ a, has }) {
         'separator',
         { label: 'Special Character…', run: t.special, aliases: ['Special character', 'Symbol'] },
         { label: 'Comment', shortcut: 'Ctrl+Alt+C', run: () => a.comments.comment(), aliases: ['Insert Comment', 'Note', 'Annotation'] },
+        { label: 'Fontwork…', run: o.fontwork, aliases: ['Fontwork', 'WordArt', 'Text along curve', 'Insert Fontwork'] },
         { label: 'Hyperlink…', run: t.hyperlink, aliases: ['Insert Hyperlink', 'Link', 'URL'] },
         // Marks go into the text being edited; otherwise their keys move the object chosen, as in Impress.
         { label: 'Formatting Mark', items: t.marks.map((m) => ({ label: m.label, shortcut: m.shortcut, run: () => t.insertChars(m.char), enabled: () => !!document.querySelector('.editing') })) },
         'separator',
-        { label: 'Header and Footer…', run: a.footer, aliases: ['Header and footer…', 'Slide Number', 'Footer', 'Date and time', 'Page number'] },
+        { label: 'Header and Footer…', run: a.footer, aliases: ['Header and footer…', 'Footer', 'Date and time', 'Page number'] },
+        { label: 'Form Control', items: FORM_CONTROLS.map(([type, label]) => ({ label, run: () => f.insert(type), aliases: [`Insert ${label}`, `${label} control`, `Form ${label}`] })) },
+        { label: 'Field', items: [
+          { label: 'Date (fixed)', run: () => m.insertField('date', true), aliases: ['Fixed date', 'Insert date'] },
+          { label: 'Date (variable)', run: () => m.insertField('date'), aliases: ['Variable date', 'Current date'] },
+          { label: 'Time (fixed)', run: () => m.insertField('time', true), aliases: ['Fixed time', 'Insert time'] },
+          { label: 'Time (variable)', run: () => m.insertField('time'), aliases: ['Variable time', 'Current time'] },
+          'separator',
+          { label: 'Slide Number', run: () => m.insertField('page'), aliases: ['Page Number field', 'Insert slide number'] },
+          { label: 'Slide Title', run: () => m.insertField('slide-name'), aliases: ['Slide Name', 'Page title'] },
+          { label: 'Slide Count', run: () => m.insertField('pages'), aliases: ['Number of slides', 'Page Count'] },
+          'separator',
+          { label: 'File Name', run: () => m.insertField('filename'), aliases: ['Insert file name'] },
+        ] },
       ],
     },
     {
@@ -127,6 +235,11 @@ export function slidesMenus({ a, has }) {
           { label: 'tOGGLE cASE', run: () => t.textCase('toggle'), aliases: ['Toggle case'] },
           'separator',
           { label: 'Small capitals', shortcut: 'Ctrl+Shift+K', run: () => t.mark('smallcaps'), checked: () => t.markOn('smallcaps'), aliases: ['Small caps'] },
+          'separator',
+          { label: 'Half-width', run: () => t.textCase('halfwidth'), aliases: ['Half width', 'Hankaku'] },
+          { label: 'Full-width', run: () => t.textCase('fullwidth'), aliases: ['Full width', 'Zenkaku'] },
+          { label: 'Hiragana', run: () => t.textCase('hiragana'), aliases: ['To hiragana'] },
+          { label: 'Katakana', run: () => t.textCase('katakana'), aliases: ['To katakana'] },
         ] },
         { label: 'Spacing', items: [
           { label: 'Line Spacing: 1', run: () => t.lineSpacing(1), aliases: ['Single spacing'] },
@@ -153,10 +266,9 @@ export function slidesMenus({ a, has }) {
         { label: 'Character…', run: t.characterDialog, aliases: ['Font', 'Font effects'] },
         { label: 'Paragraph…', run: t.paragraphDialog, aliases: ['Indents and spacing'] },
         { label: 'Bullets and Numbering…', run: () => t.list('bullet'), aliases: ['Bullets and numbering'] },
+        { label: 'Theme…', run: o.theme, aliases: ['Colour theme', 'Color theme', 'Document theme', 'Theme colors'] },
         'separator',
-        { label: 'Styles', items: [
-          { label: 'Manage Styles', run: a.design, aliases: ['Design: colours and fonts…', 'Edit Style…', 'Update Selected Style', 'New Style from Selection', 'Styles', 'Theme'] },
-        ] },
+        { label: 'Manage Styles…', run: a.design, aliases: ['Styles', 'Manage Styles', 'Design: colours and fonts…', 'Edit Style…', 'Update Selected Style', 'New Style from Selection'] },
         { label: 'Area and Line…', run: a.elementLook, aliases: ['Colour of the selection…', 'Area', 'Line', 'Colour'] },
         { label: 'Table', items: [
           { label: 'Minimal Row Height', run: a.table.minimalRows },
@@ -189,14 +301,16 @@ export function slidesMenus({ a, has }) {
           { label: 'Bottom', run: () => a.valign('bottom'), aliases: ['Align text to bottom'] },
         ] },
         'separator',
-        dm.image(),
+        image,
         dm.textBoxAndShape({ points: false }),
-        { label: 'Text along Path', run: d.textPath, aliases: ['Fontwork', 'Text on a curve'] },
+        { label: 'Shadow', run: o.shadow, checked: o.shadowOn, aliases: ['Object shadow', 'Drop shadow'] },
+        { label: 'Text along Path', run: d.textPath, aliases: ['Text on a curve', 'Fontwork on a shape'] },
+        { label: 'Interaction…', run: o.interaction, aliases: ['Interaction', 'Action at mouse click', 'Action settings'] },
         ...dm.nameItems(),
         'separator',
         { label: 'Rotate', run: d.rotateDialog, aliases: ['Rotation'] },
         dm.flip('Flip', 'impress'),
-        dm.convert(),
+        convert,
         dm.alignObjects(),
         { label: 'Distribute Selection', run: d.distribute, aliases: ['Distribute…', 'Distribute'] },
         dm.arrange('impress'),
@@ -209,8 +323,10 @@ export function slidesMenus({ a, has }) {
       items: [
         { label: 'New Slide', shortcut: 'Ctrl+M', run: a.addSlide, aliases: ['New slide', 'Add slide'] },
         { label: 'Duplicate Slide', run: a.duplicateSlide, aliases: ['Duplicate slide'] },
-        { label: 'Layout…', run: a.chooseLayout, aliases: ['Layout', 'Slide Layout', 'Blank Slide', 'Title and Subtitle', 'One Box', 'Centered Text', 'Two Boxes', 'Three Boxes (1 Left, 2 Right)', 'Three Boxes (2 Left, 1 Right)', 'Two Boxes (1 over 1)', 'Three Boxes (2 on Top over 1)', 'Four Boxes', 'Six Boxes'] },
+        { label: 'Layout…', run: a.chooseLayout, aliases: ['Layout', 'Slide Layout', 'Blank Slide', 'Title and Subtitle', 'One Box', 'Centered Text', 'Two Boxes', 'Three Boxes (1 Left, 2 Right)', 'Three Boxes (2 Left, 1 Right)', 'Two Boxes (1 over 1)', 'Three Boxes (2 on Top over 1)', 'Four Boxes', 'Six Boxes', 'Vertical Title, Vertical Text', 'Vertical Title, Text, Chart', 'Title, Vertical Text', 'Title, Two Vertical Boxes'] },
+        { label: 'Insert Slide from File…', run: m.insertFromFile, aliases: ['Insert slides from file', 'Import slides', 'Reuse slides'] },
         { label: 'Delete Slide', run: a.deleteSlide, aliases: ['Delete slide'] },
+        { label: 'Rename Slide…', run: m.renameSlide, aliases: ['Rename slide', 'Slide name'] },
         'separator',
         { label: 'Slide Properties…', run: a.slideSetup, aliases: ['Slide properties…', 'Background', 'Transition', 'Master Background'] },
         { label: 'Slide Size…', run: a.slideSize, aliases: ['Slide size…', 'Page size'] },
@@ -228,6 +344,10 @@ export function slidesMenus({ a, has }) {
           { label: 'To Previous Slide', shortcut: 'PageUp', run: () => a.stepSlide(-1), aliases: ['Previous slide'] },
           { label: 'To Next Slide', shortcut: 'PageDown', run: () => a.stepSlide(1), aliases: ['Next slide'] },
         ] },
+        { label: 'Jump to Last Edited Slide', run: m.jumpToLastEdited, aliases: ['Last edited slide', 'Go back to the last change'] },
+        'separator',
+        { label: 'Summary Slide', run: m.summarySlide, aliases: ['Summary slide', 'Agenda slide', 'Table of contents slide'] },
+        { label: 'Expand Slide', run: m.expandSlide, aliases: ['Expand slide', 'Outline to slides'] },
       ],
     },
     {
@@ -235,18 +355,45 @@ export function slidesMenus({ a, has }) {
       items: [
         { label: 'Start from First Slide', shortcut: 'F5', run: () => a.present(0), aliases: ['From the first slide', 'Present'] },
         { label: 'Start from Current Slide', shortcut: 'Shift+F5', run: () => a.present(null), aliases: ['From this slide'] },
+        { label: 'Rehearse Timings', run: () => a.shows.rehearse(), aliases: ['Rehearse timings', 'Slide timings', 'Time the slides'] },
         { label: 'Presenter Console', run: a.presenter, aliases: ['Presenter view'] },
+        'separator',
+        { label: 'Custom Slide Show…', run: () => a.shows.customShows(), aliases: ['Custom slide show', 'Custom shows', 'Define custom slide show'] },
+        { label: 'Slide Show Settings…', run: () => a.shows.settingsDialog(), aliases: ['Slide show settings', 'Set Up Slide Show', 'Loop slide show', 'Presentation settings'] },
       ],
     },
     {
       label: 'Tools',
       items: [
         { label: 'Spelling…', shortcut: 'F7', run: a.spelling, aliases: ['Spellcheck', 'Check spelling', 'Spelling and Grammar'] },
+        { label: 'Automatic Spell Checking', shortcut: 'Shift+F7', run: a.toggleAutoSpelling, checked: a.autoSpellingOn, aliases: ['Spell check as you type', 'Online spelling', 'Red wavy lines'] },
+        { label: 'Language', items: [
+          { label: 'For All Text…', run: l.forAllText, aliases: ['Document language', 'Set language', 'Language for all text'] },
+          'separator',
+          { label: 'Hyphenation', run: l.hyphenation, checked: l.hyphenationOn, aliases: ['Hyphenate', 'Hyphenation active', 'Break words at line ends'] },
+        ] },
+        { label: 'AutoCorrect Options…', run: l.options, aliases: ['AutoCorrect', 'Replace while typing', 'Autocorrect options'] },
         'separator',
         { label: 'Redact', run: a.redact, aliases: ['Cover text', 'Black out'] },
         { label: 'Auto-Redact…', run: a.autoRedact, aliases: ['Find sensitive data', 'Redact automatically'] },
         'separator',
         { label: 'Minimize Presentation…', run: a.minimize, aliases: ['Compress pictures', 'Make smaller', 'Presentation Minimizer'] },
+        { label: 'ImageMap', run: o.imageMap, aliases: ['Image Map', 'Hotspots', 'Clickable areas of a picture'] },
+        { label: 'Color Replacer', run: o.colorReplacer, aliases: ['Colour Replacer', 'Eyedropper', 'Replace colours in a picture'] },
+        { label: 'Media Player', run: o.mediaPlayer, aliases: ['Media player', 'Sound and film details', 'Save Audio or Video…'] },
+        { label: 'Forms', items: [
+          { label: 'Design Mode', run: f.toggleDesign, checked: f.design, aliases: ['Design mode', 'Form design mode', 'Edit form'] },
+          { label: 'Control Wizards', run: f.toggleWizards, checked: f.wizards, aliases: ['Control wizards', 'Form wizards'] },
+          'separator',
+          { label: 'Control Properties…', run: f.controlProperties, enabled: () => Boolean(f.chosen()), aliases: ['Control properties', 'Form control properties'] },
+          { label: 'Form Properties…', run: f.formProperties, aliases: ['Form properties', 'Rename form', 'Form submission'] },
+          { label: 'Form Navigator…', run: f.navigator, aliases: ['Form navigator', 'Form controls list', 'New form'] },
+          { label: 'Activation Order…', run: f.activationOrder, aliases: ['Activation order', 'Tab order'] },
+          { label: 'Add Field…', run: f.addField, aliases: ['Add field', 'Insert field control', 'Database field'] },
+          'separator',
+          { label: 'Open in Design Mode', run: f.toggleOpenInDesign, checked: f.openInDesign, aliases: ['Open in design mode'] },
+          { label: 'Automatic Control Focus', run: f.toggleAutoFocus, checked: f.autoFocus, aliases: ['Automatic control focus', 'Focus first control'] },
+        ] },
         'separator',
         { label: 'Customize…', run: a.customize, aliases: ['Customize', 'Keyboard shortcuts', 'Shortcut keys', 'Key bindings'] },
         { label: 'Options…', shortcut: 'Ctrl+,', run: a.settings, aliases: ['Settings…', 'Preferences'] },
@@ -255,6 +402,10 @@ export function slidesMenus({ a, has }) {
     {
       label: 'Help',
       items: [
+        { label: 'GRT Slides Help', shortcut: 'F1', run: a.help, aliases: ['Help', 'LibreOffice Help', '%PRODUCTNAME Help', 'Guide', 'Manual'] },
+        { label: 'What\'s This?', shortcut: 'Shift+F1', run: () => whatsThis(), aliases: ['What is this', 'Explain button', 'Context help'] },
+        { label: 'Show Tip of the Day', run: () => showTip('slides', SLIDES_TIPS), aliases: ['Tip of the Day', 'Tips', 'Hint'] },
+        'separator',
         { label: 'Search Commands', shortcut: 'Ctrl+K', run: a.palette ?? (() => {}), aliases: ['Commands…', 'Command palette'] },
         'separator',
         { label: 'License Information', run: a.licences, aliases: ['Licences', 'Licenses'] },

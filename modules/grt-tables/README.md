@@ -21,6 +21,9 @@ Part of [GRT Suite](../../README.md). Design document:
   Excel
 - Printing a table or a query's result, the column names on every page
 - A readable `.grt` archive of schema and data
+- Forms, reports, a visual query designer and relationships; a table also seen
+  as a kanban board, a gallery, a calendar or a form
+- Opens and saves LibreOffice Base files (`.odb`)
 - "Prepare for sharing", which compacts the file so deleted rows are gone
 
 ## What makes this module different
@@ -74,12 +77,6 @@ Coarser than the document imagines, and it errs towards asking.
 - **No server, no replication, no network.** SQLite is local, and so is this.
 - **No connections to MySQL or PostgreSQL.**
 
-## Not yet
-
-Forms, reports and the visual query builder, from §7 of the design document.
-Steps 1 to 10 are done, plus 13 and 14, which is past the milestone the document
-names, and printing and spreadsheet import and export have joined them.
-
 ## Building
 
 ```bash
@@ -91,8 +88,8 @@ npm run build          # runs the Rust tests as part of the build
 ## Testing
 
 ```bash
-npm test                      # 89 tests, the interface and the designer
-cd src-tauri && cargo test    # 27 tests, the engine
+npm test                      # the interface and the designer
+cd src-tauri && cargo test    # the engine
 ```
 
 The split is deliberate. What the engine actually did to a file can only be

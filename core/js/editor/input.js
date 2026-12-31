@@ -89,7 +89,8 @@ export class InputCapture {
     }
     if (type === 'insertLineBreak') {
       event.preventDefault();
-      (this.handlers.lineBreak ?? this.handlers.splitBlock)();
+      if (this.handlers.lineBreak) this.handlers.lineBreak();
+      else this.handlers.splitBlock();
       return;
     }
 

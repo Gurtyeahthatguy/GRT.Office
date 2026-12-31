@@ -2,7 +2,7 @@
 
 import { NS, kids, kid, attr, tag } from '../xml.js';
 import { fromOpenFormula, toOpenFormula } from './formulas.js';
-import { odfArea } from './sheet-print.js';
+import { odfArea, splitOutsideQuotes } from './sheet-print.js';
 
 /** An OpenFormula expression without its namespace, for inside a condition. */
 const bare = (formula) => toOpenFormula(String(formula ?? '').startsWith('=') ? formula : `=${formula}`).replace(/^of:=/, '');
@@ -111,7 +111,7 @@ export function readOdsConditions(table, lookOf, addressOf, losses) {
   const out = [];
   for (const holder of kids(table, NS.calcext, 'conditional-formats')) {
     for (const format of kids(holder, NS.calcext, 'conditional-format')) {
-      const areas = String(attr(format, NS.calcext, 'target-range-address') ?? '').split(' ').map(addressOf).filter(Boolean).map((a) => a.area);
+      const areas = splitOutsideQuotes(attr(format, NS.calcext, 'target-range-address') ?? '', ' ').map(addressOf).filter(Boolean).map((a) => a.area);
       for (const child of kids(format)) {
         let rule = null;
         if (child.localName === 'condition') {

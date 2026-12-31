@@ -10,8 +10,8 @@ const PX_PER_MM = 96 / 25.4;
 const px = (text) => { const mm = parseLength(text); return mm === null ? null : mm * PX_PER_MM; };
 const cm = (pixels) => formatLength(pixels / PX_PER_MM, 'cm');
 
-/** The draw elements that are drawings of the text, besides frames. */
-const SHAPES = new Set(['custom-shape', 'rect', 'ellipse', 'circle', 'line', 'path', 'polygon', 'polyline', 'g', 'connector']);
+/** The draw elements that are drawings of the text, besides frames; a form control is placed by one too. */
+const SHAPES = new Set(['custom-shape', 'rect', 'ellipse', 'circle', 'line', 'path', 'polygon', 'polyline', 'g', 'connector', 'control']);
 
 const WRAP_FROM = { none: 'none', left: 'before', right: 'after', parallel: 'parallel', dynamic: 'optimal', biggest: 'optimal', 'run-through': 'through' };
 const WRAP_TO = { none: 'none', parallel: 'parallel', optimal: 'dynamic', before: 'left', after: 'right', through: 'run-through', background: 'run-through', contour: 'dynamic' };
@@ -20,7 +20,7 @@ const WRAP_TO = { none: 'none', parallel: 'parallel', optimal: 'dynamic', before
 export function isTextDrawing(node) {
   if (node?.namespaceURI !== NS.draw) return false;
   if (SHAPES.has(node.localName)) return true;
-  return node.localName === 'frame' && Boolean(kid(node, NS.draw, 'image') || kid(node, NS.draw, 'text-box'));
+  return node.localName === 'frame' && Boolean(kid(node, NS.draw, 'image') || kid(node, NS.draw, 'text-box') || kid(node, NS.draw, 'plugin'));
 }
 
 /** How a drawing is anchored, as the file says. */
@@ -57,9 +57,15 @@ export function readTextDrawing(node, ctx) {
     if (props['fill-hatch-name']) props.hatch = ctx.fills?.hatches?.[props['fill-hatch-name']];
     return lookFromProperties(props, px);
   };
-  const reading = { box: (n) => odfBox(n, px), toPx: px, id: ctx.id, losses: ctx.losses, picture: ctx.picture, look, text: plainText };
+  const reading = { box: (n) => odfBox(n, px), toPx: px, id: ctx.id, losses: ctx.losses, picture: ctx.picture, media: ctx.media, look, text: plainText };
   let o;
-  if (node.localName === 'frame' && kid(node, NS.draw, 'text-box') && !kid(node, NS.draw, 'image')) {
+  if (node.localName === 'control') {
+    // A form control: its shape places it, office:forms says what it is.
+    const control = ctx.controls?.get(attr(node, NS.draw, 'control') ?? '');
+    if (!control) { ctx.losses?.add?.('Form controls whose control is missing, left out'); return null; }
+    const box = odfBox(node, px);
+    o = { id: ctx.id(), kind: 'control', x: box?.x ?? 0, y: box?.y ?? 0, w: box?.w ?? 120, h: box?.h ?? 24, rotation: 0, control };
+  } else if (node.localName === 'frame' && kid(node, NS.draw, 'text-box') && !kid(node, NS.draw, 'image')) {
     // A frame of text: a box with its words, drawn as Writer draws a frame.
     const box = odfBox(node, px);
     const props = styleOf(node);
@@ -74,6 +80,10 @@ export function readTextDrawing(node, ctx) {
     };
     const name = attr(node, NS.draw, 'name');
     if (name) o.name = name.slice(0, 200);
+    // The frame the text runs on into, found by its name once every drawing is read.
+    // LibreOffice keeps the link in the frame's style, the standard on its text box.
+    const next = attr(kid(node, NS.draw, 'text-box'), NS.draw, 'chain-next-name') ?? props['chain-next-name'];
+    if (next) o.chainName = next.slice(0, 200);
     if (kids(kid(node, NS.draw, 'text-box')).some((k) => k.namespaceURI === NS.text && k.localName === 'p' && kids(k).length)) ctx.losses?.add?.('Formatting of the text in frames, kept as plain text');
   } else {
     o = readOdfDrawing(node, reading);
@@ -159,7 +169,11 @@ export function writeTextDrawing(o, ctx) {
   };
   const paragraphs = (text) => String(text ?? '').split('\n').map((line) => tag('text:p', { 'text:style-name': o.frame ? 'Frame_20_contents' : 'Standard' }, line));
   let element;
-  if (o.frame) {
+  if (o.kind === 'control') {
+    const id = ctx.controlId?.(o.id);
+    if (!id) return null;
+    element = tag('draw:control', { 'draw:style-name': ctx.style(wrapProps, null), ...placement(o), 'draw:control': id });
+  } else if (o.frame) {
     const style = ctx.style({
       ...wrapProps,
       'fo:background-color': o.fillLook?.type === 'solid' ? o.fillLook.color : 'transparent',
@@ -167,8 +181,9 @@ export function writeTextDrawing(o, ctx) {
       'fo:border': o.line?.style === 'none' ? 'none' : `${cm(o.line?.width ?? 1)} solid ${o.line?.color ?? '#000000'}`,
       'fo:padding': cm(4),
     }, 'Frame');
-    element = tag('draw:frame', { 'draw:style-name': style, 'draw:name': o.name ?? null, ...placement(o) },
-      tag('draw:text-box', {}, paragraphs(o.text)),
+    element = tag('draw:frame', { 'draw:style-name': style, 'draw:name': ctx.frameName?.(o.id) ?? o.name ?? null, ...placement(o) },
+      // A frame the text runs on into holds none of its own, as Writer writes it.
+      tag('draw:text-box', { 'draw:chain-next-name': o.chain ? ctx.frameName?.(o.chain) ?? null : null }, ctx.chained?.(o.id) ? [] : paragraphs(o.text)),
       o.title ? tag('svg:title', {}, o.title) : null, o.description ? tag('svg:desc', {}, o.description) : null);
   } else {
     element = writeOdfDrawing(look, {
@@ -176,6 +191,7 @@ export function writeTextDrawing(o, ctx) {
       placement,
       len: cm,
       picture: (resource) => ctx.picture(resource)?.href ?? null,
+      media: ctx.media,
       text: (x) => (x.text ? paragraphs(x.text) : null),
       odfId: ctx.odfId,
     });

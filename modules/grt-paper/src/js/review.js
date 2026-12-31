@@ -76,10 +76,13 @@ export function reviewTools(app) {
     let count = 0;
     app.edit(() => {
       // From the end, so the places of the others hold.
-      for (const change of listChanges(model()).reverse()) {
-        if (how === 'track') rejectButTrack(model(), change);
-        else settle(model(), change, how === 'accept');
-        count += 1;
+      // A second time for what a deletion refused gave back as an insertion.
+      for (let round = 0; round < (how === 'reject' ? 2 : 1); round += 1) {
+        for (const change of listChanges(model()).reverse()) {
+          if (how === 'track') rejectButTrack(model(), change);
+          else settle(model(), change, how === 'accept');
+          count += 1;
+        }
       }
       return app.editor.selection;
     }, { read: false });

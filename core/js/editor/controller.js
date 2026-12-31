@@ -10,8 +10,9 @@ import {
   applyFormat, PARTNER_MARKS, hasFormat, indentList, insertBlockAt, insertBlocks,
 } from './commands.js';
 import { TypingGroup } from './input.js';
-import { runsText, splitRuns, makeBlock, itemsOf, itemIndices, normaliseRuns } from './model.js';
+import { runsText, splitRuns, sliceRuns, makeBlock, itemsOf, itemIndices, normaliseRuns, OBJECT } from './model.js';
 import { blocksFromHtml, blocksFromText } from './paste.js';
+import { ownCopies } from './own-copy.js';
 import { UndoStack } from '../undo.js';
 import { correctOnType, editsBetween, applyEdits } from '../autocorrect.js';
 
@@ -48,8 +49,19 @@ export class EditorController {
 
     this.lineBreaks = !!options.lineBreaks;
 
+    // What this window last copied, so pasting it here loses nothing HTML cannot say.
+    this.copies = ownCopies();
+
+    // Edit Mode off leaves the text to read; a guard may refuse an edit, such as one deleting a protected field.
+    this.readOnly = false;
+    this.guard = options.guard ?? (() => null);
+    this.onRefused = options.onRefused ?? (() => {});
+
     // AutoCorrect's options and table while typing, or null for none.
     this.autocorrect = options.autocorrect ?? (() => null);
+
+    // Overwrite mode, which the Insert key switches in Writer: a character typed takes the place of the one after the caret.
+    this.overwrite = false;
 
     this.model = null;
     this.undo = null;
@@ -90,6 +102,31 @@ export class EditorController {
     }
   }
 
+  /** WebKit on Wayland can drop a selection a script made after a key a moment later: it is put back, unless a key or the mouse comes first. */
+  keepChosen(ms = 400) {
+    this.dropKept?.();
+    const doc = this.surface.ownerDocument;
+    const chosen = this.selection;
+    let left = 3;
+    const again = () => {
+      if (!this.getSelection()?.isCollapsed) return;
+      left -= 1;
+      if (left < 0) { this.dropKept?.(); return; }
+      toDom(this.surface, chosen);
+      this.readSelection();
+    };
+    const drop = () => {
+      doc.removeEventListener('selectionchange', again);
+      for (const kind of ['keydown', 'mousedown']) doc.removeEventListener(kind, drop, true);
+      clearTimeout(timer);
+      this.dropKept = null;
+    };
+    const timer = setTimeout(drop, ms);
+    doc.addEventListener('selectionchange', again);
+    for (const kind of ['keydown', 'mousedown']) doc.addEventListener(kind, drop, true);
+    this.dropKept = drop;
+  }
+
   /** Reads where the caret is. */
   readSelection() {
     const read = fromDom(this.surface, this.getSelection());
@@ -112,12 +149,24 @@ export class EditorController {
 
   /** Applies a change, records undo, redraws; `read: false` keeps a selection the caller set, such as cells chosen together. */
   edit(mutate, { merge = false, typed = false, read = true } = {}) {
+    if (this.readOnly) {
+      this.onRefused('The document is read-only: Edit, Edit Mode makes it editable');
+      return false;
+    }
     if (!(read ? this.ensureSelection() : this.selection)) return false;
 
     const before = this.model.snapshot();
     const selectionBefore = this.selection;
 
     const after = mutate();
+    const refusal = this.guard(before, this.model);
+    if (refusal) {
+      this.model.restore(before);
+      this.selection = selectionBefore;
+      this.draw();
+      this.onRefused(refusal);
+      return false;
+    }
     this.selection = clampSelection(after ?? this.selection, this.model);
     this.model.dirty = true;
 
@@ -165,6 +214,7 @@ export class EditorController {
   /** Undo when direction is negative, redo when positive. */
   step(direction) {
     this.typing.end();
+    if (this.readOnly) return false;
 
     const stack = direction > 0 ? this.undo.future : this.undo.past;
     const entry = stack[stack.length - 1];
@@ -194,11 +244,20 @@ export class EditorController {
 
     if (samePoint(this.pendingAt, at)) {
       for (const [mark, on] of Object.entries(this.pending)) {
-        if (on) format[mark] = true;
+        if (on) format[mark] = on;
         else delete format[mark];
       }
     }
     return format;
+  }
+
+  /** Keeps a mark, or a look such as a size, for the next character typed at the caret; false or empty takes it off. */
+  hold(field, value) {
+    this.typing.end();
+    if (!samePoint(this.pendingAt, this.selection.anchor)) this.pending = {};
+    this.pending[field] = value;
+    if (value && PARTNER_MARKS[field]) this.pending[PARTNER_MARKS[field]] = false;
+    this.pendingAt = this.selection.anchor;
   }
 
   /** Whether a mark is on, across the selection or at the caret. */
@@ -248,12 +307,35 @@ export class EditorController {
     return collapsed(this.cut({ anchor: at, focus: other }));
   }
 
-  /** The blocks a selection covers, copied. */
+  /** What text typed in overwrite mode takes the place of: as many characters after the caret as were typed, in its paragraph, line breaks and objects such as fields left alone. */
+  overwritten(text) {
+    if (!isCollapsed(this.selection)) return this.selection;
+    const at = this.selection.anchor;
+    const old = runsText(this.model.runsOf(at.blockId, at.itemIndex) ?? []);
+    let end = at.offset;
+    for (let typed = [...text].length; typed > 0 && end < old.length && old[end] !== '\n' && old[end] !== OBJECT; typed -= 1) {
+      end += old.codePointAt(end) > 0xffff ? 2 : 1;
+    }
+    return end === at.offset ? this.selection : { anchor: { ...at }, focus: point(at.blockId, end, at.itemIndex) };
+  }
+
+  /** What a selection covers, copied: the first and last paragraph only as far as chosen, a table whole unless the choice is inside one cell. */
   selectedBlocks() {
+    const parts = containersInRange(this.selection, this.model);
+    const chosen = (c) => sliceRuns(this.model.runsOf(c.blockId, c.itemIndex), c.from, c.to);
+    if (parts.length === 1) {
+      const block = this.model.block(parts[0].blockId);
+      if (!itemsOf(block) && (parts[0].whole || LINE_KINDS.has(block.kind))) return [{ ...structuredClone(block), ...(block.runs ? { runs: chosen(parts[0]) } : {}) }];
+      return [{ ...makeBlock('paragraph'), runs: chosen(parts[0]) }];
+    }
     const seen = new Map();
-    for (const container of containersInRange(this.selection, this.model)) {
+    for (const container of parts) {
       const block = this.model.block(container.blockId);
-      if (block && !seen.has(block.id)) seen.set(block.id, structuredClone(block));
+      if (!block) continue;
+      if (!seen.has(block.id)) seen.set(block.id, { ...structuredClone(block), ...(block.kind === 'list' ? { items: [] } : {}) });
+      const copy = seen.get(block.id);
+      if (block.kind === 'list') copy.items.push({ ...structuredClone(block.items[container.itemIndex]), runs: chosen(container) });
+      else if (block.kind !== 'table' && block.runs) copy.runs = chosen(container);
     }
     return [...seen.values()];
   }
@@ -307,11 +389,14 @@ export class EditorController {
         const merge = !options.composed
           && isCollapsed(self.selection)
           && !self.typing.shouldStartNew(text, self.selection.anchor);
+        // The selection was read just now, so the characters overwritten are not read away again.
+        const over = self.overwrite && !options.composed;
+        if (over) self.selection = self.overwritten(text);
         self.edit(
           () => (self.recording
             ? trackedInsert(self.model, self.selection, text, self.activeMarks())
             : insertText(self.model, self.selection, text, self.activeMarks())),
-          { merge, typed: true },
+          { merge, typed: true, read: !over },
         );
         // The characters that follow take their formatting from this one.
         self.pending = {};
@@ -376,11 +461,7 @@ export class EditorController {
         if (isCollapsed(self.selection)) {
           // With nothing selected the mark waits for the next character,
           // which is what pressing Ctrl+B before typing means.
-          const on = !self.markIsOn(mark);
-          if (!samePoint(self.pendingAt, self.selection.anchor)) self.pending = {};
-          self.pending[mark] = on;
-          if (on && PARTNER_MARKS[mark]) self.pending[PARTNER_MARKS[mark]] = false;
-          self.pendingAt = self.selection.anchor;
+          self.hold(mark, !self.markIsOn(mark));
           self.onChange({});
           return;
         }
@@ -435,14 +516,16 @@ export class EditorController {
           focus: point(last.id, runsText(lastRuns).length, lastItem),
         };
         toDom(self.surface, self.selection);
+        self.keepChosen();
         self.onChange({});
       },
 
       /** Pasting HTML or text as blocks. */
       paste({ html, text }) {
         self.typing.end();
-        const result = html
-          ? blocksFromHtml(html, self.surface.ownerDocument)
+        const own = html ? self.copies.take(html, self.model) : null;
+        const result = own ? { blocks: own, dropped: [] } : html
+          ? blocksFromHtml(html, self.surface.ownerDocument, { lineBreaks: self.lineBreaks })
           : { blocks: blocksFromText(text ?? ''), dropped: [] };
 
         if (result.blocks.length === 0) return;
@@ -450,12 +533,12 @@ export class EditorController {
         if (result.dropped.length > 0) self.onChange({ dropped: result.dropped });
       },
 
-      /** Copying. Whole blocks that the selection touches. */
+      /** Copying what is chosen. */
       copy() {
         if (!self.readSelection() || isCollapsed(self.selection)) return null;
         const blocks = self.selectedBlocks();
         if (blocks.length === 0) return null;
-        return self.serialiseCopy(blocks, self.model);
+        return self.copies.keep(self.serialiseCopy(blocks, self.model), blocks, self.model);
       },
 
       movingCursor() {

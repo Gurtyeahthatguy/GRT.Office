@@ -42,7 +42,7 @@ pub struct Database {
 impl Database {
     /// A new database, writable from the start because this program made it.
     pub fn create(path: Option<&Path>) -> Result<Self, String> {
-        let connection = match path {
+        let mut connection = match path {
             Some(path) => Connection::open(path)
                 .map_err(|e| format!("Cannot create {}: {e}", path.display()))?,
             // Ephemeral mode gets a database that never touches the disk.
@@ -50,7 +50,7 @@ impl Database {
                 .map_err(|e| format!("Cannot create a database in memory: {e}"))?,
         };
 
-        let from_user = prepare(&connection)?;
+        let from_user = prepare(&mut connection)?;
 
         Ok(Database {
             connection,
@@ -64,13 +64,13 @@ impl Database {
 
     /// An existing database.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let connection = Connection::open_with_flags(
+        let mut connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
         )
         .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
 
-        let from_user = prepare(&connection)?;
+        let from_user = prepare(&mut connection)?;
 
         Ok(Database {
             connection,
@@ -91,7 +91,7 @@ impl Database {
 }
 
 /// Settings applied to every connection, and the guard on what a database from elsewhere may do.
-fn prepare(connection: &Connection) -> Result<Arc<AtomicBool>, String> {
+fn prepare(connection: &mut Connection) -> Result<Arc<AtomicBool>, String> {
     // Foreign keys are off by default in SQLite, which makes every foreign
     // key in the schema decorative until this runs.
     connection
@@ -341,6 +341,30 @@ fn column_names(connection: &Connection, table: &str) -> Result<Vec<String>, Str
     names.collect::<Result<_, _>>().map_err(|e| format!("Cannot read {table}: {e}"))
 }
 
+/// Whether the rows of a table have a rowid, which a view and a WITHOUT ROWID table do not.
+pub fn has_rowid(connection: &Connection, table: &str) -> bool {
+    connection.prepare(&format!("SELECT rowid FROM {} LIMIT 0", quote_ident(table))).is_ok()
+}
+
+/// The order a table's rows are written out in: by rowid, or by primary key where there is none.
+pub fn stable_order(connection: &Connection, table: &str) -> Result<String, String> {
+    if has_rowid(connection, table) {
+        return Ok(" ORDER BY rowid".to_string());
+    }
+    let cannot = |e: rusqlite::Error| format!("Cannot read {table}: {e}");
+    let mut statement = connection
+        .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")
+        .map_err(cannot)?;
+    let keys = statement
+        .query_map([table], |row| row.get::<_, String>(0))
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(cannot)?;
+    if keys.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!(" ORDER BY {}", keys.iter().map(|key| quote_ident(key)).collect::<Vec<_>>().join(", ")))
+}
+
 /// One page of a table.
 #[allow(clippy::too_many_arguments)] // Each is one part of the page asked for; a struct would only name them twice.
 pub fn select_page(
@@ -359,7 +383,7 @@ pub fn select_page(
     let mut where_clause = String::new();
     let mut params: Vec<Value> = Vec::new();
 
-    // An empty value filters nothing; no column means any of them.
+    // An empty value filters nothing; no column means any of them, and % and _ are looked for as they are.
     if let Some(value) = filter_value.filter(|value| !value.is_empty()) {
         let columns = match filter_column {
             Some(column) => {
@@ -371,10 +395,11 @@ pub fn select_page(
         // The column names are quoted; the value is bound.
         let tests: Vec<String> = columns
             .iter()
-            .map(|column| format!("CAST({} AS TEXT) LIKE ?1", quote_ident(column)))
+            .map(|column| format!("CAST({} AS TEXT) LIKE ?1 ESCAPE '\\'", quote_ident(column)))
             .collect();
         where_clause = if tests.is_empty() { " WHERE 0".to_string() } else { format!(" WHERE {}", tests.join(" OR ")) };
-        params.push(Value::Text(format!("%{value}%")));
+        let plain = value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        params.push(Value::Text(format!("%{plain}%")));
     }
 
     let order = match order_by {
@@ -399,7 +424,8 @@ pub fn select_page(
             .map_err(|e| format!("Cannot count {table}: {e}"))?
     };
 
-    let sql = format!("SELECT rowid, * FROM {quoted}{where_clause}{order} LIMIT ?{} OFFSET ?{}",
+    let first = if has_rowid(connection, table) { "rowid" } else { "NULL AS rowid" };
+    let sql = format!("SELECT {first}, * FROM {quoted}{where_clause}{order} LIMIT ?{} OFFSET ?{}",
         params.len() + 1, params.len() + 2);
 
     let mut statement = connection
@@ -408,8 +434,7 @@ pub fn select_page(
 
     let names: Vec<String> = statement
         .column_names()
-        .iter()
-        .map(|name| (*name).to_string())
+        .map(str::to_string)
         .collect();
 
     let mut all = params.clone();
@@ -440,11 +465,37 @@ pub fn select_page(
     }))
 }
 
+/// The largest whole number a window holds exactly.
+const EXACT: i64 = (1 << 53) - 1;
+
+/// A whole number as JSON: one a window would round goes as its digits.
+pub fn whole(n: i64) -> serde_json::Value {
+    if (-EXACT..=EXACT).contains(&n) {
+        serde_json::json!(n)
+    } else {
+        serde_json::json!(n.to_string())
+    }
+}
+
+/// An infinity by the name JavaScript reads, as JSON has no number for it.
+fn endless(n: f64) -> &'static str {
+    if n < 0.0 { "-Infinity" } else { "Infinity" }
+}
+
+/// A rowid as the window sends it back: a number, or the digits of one it could not hold.
+pub fn rowid_of(value: &serde_json::Value) -> Result<i64, String> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|digits| digits.parse().ok()))
+        .ok_or_else(|| "That row has no number to find it by".to_string())
+}
+
 /// A SQLite value as JSON.
 fn json_of(value: ValueRef<'_>) -> serde_json::Value {
     match value {
         ValueRef::Null => serde_json::Value::Null,
-        ValueRef::Integer(n) => serde_json::json!(n),
+        ValueRef::Integer(n) => whole(n),
+        ValueRef::Real(n) if !n.is_finite() => serde_json::json!(endless(n)),
         ValueRef::Real(n) => serde_json::json!(n),
         ValueRef::Text(bytes) => {
             serde_json::Value::String(String::from_utf8_lossy(bytes).to_string())
@@ -455,19 +506,28 @@ fn json_of(value: ValueRef<'_>) -> serde_json::Value {
     }
 }
 
-/// Every row of a table in rowid order, files as their bytes in hex, for writing it into another format.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Every row of a table in a stable order, for writing it into another format: files as their bytes in hex, and what JSON or a window would change as an object that says what it is.
 pub fn all_rows(connection: &Connection, table: &str) -> Result<serde_json::Value, String> {
     check_ident(table)?;
     let columns = column_names(connection, table)?;
     let names: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
-    let sql = format!("SELECT {} FROM {} ORDER BY rowid", names.join(", "), quote_ident(table));
+    let sql = format!("SELECT {} FROM {}{}", names.join(", "), quote_ident(table), stable_order(connection, table)?);
     let mut statement = connection.prepare(&sql).map_err(|e| format!("Cannot read {table}: {e}"))?;
     let rows = statement
         .query_map([], |row| {
             let mut values = Vec::new();
             for i in 0..columns.len() {
                 values.push(match row.get_ref(i)? {
-                    ValueRef::Blob(bytes) => serde_json::json!({ "hex": bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() }),
+                    ValueRef::Blob(bytes) => serde_json::json!({ "hex": hex(bytes) }),
+                    ValueRef::Integer(n) if whole(n).is_string() => serde_json::json!({ "number": n.to_string() }),
+                    ValueRef::Real(n) if !n.is_finite() => serde_json::json!({ "number": endless(n) }),
+                    // A window has one kind of number, so 5.0 would go back as the whole number 5.
+                    ValueRef::Real(n) if n.fract() == 0.0 => serde_json::json!({ "number": format!("{n:?}") }),
+                    ValueRef::Text(bytes) if std::str::from_utf8(bytes).is_err() => serde_json::json!({ "text": hex(bytes) }),
                     other => json_of(other),
                 });
             }
@@ -533,6 +593,23 @@ pub fn insert_row(
     Ok(connection.last_insert_rowid())
 }
 
+/// Makes a table and fills it, for an import: all of it or nothing.
+pub fn import_rows(connection: &Connection, create: &str, table: &str, columns: &[String], rows: &[Vec<serde_json::Value>]) -> Result<usize, String> {
+    check_ident(table)?;
+    connection.execute_batch(create).map_err(|e| format!("{e}"))?;
+    let names: Vec<String> = columns.iter().map(|name| quote_ident(name)).collect();
+    let holes: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
+    let mut statement = connection
+        .prepare(&format!("INSERT INTO {} ({}) VALUES ({})", quote_ident(table), names.join(", "), holes.join(", ")))
+        .map_err(|e| format!("Cannot insert into {table}: {e}"))?;
+    for (at, row) in rows.iter().enumerate() {
+        statement
+            .execute(rusqlite::params_from_iter(row.iter().map(value_of)))
+            .map_err(|e| format!("Row {} was refused, so nothing was imported: {e}", at + 1))?;
+    }
+    Ok(rows.len())
+}
+
 /// Updates one row, found by rowid.
 pub fn update_row(
     connection: &Connection,
@@ -584,23 +661,44 @@ pub fn delete_row(connection: &Connection, table: &str, rowid: i64) -> Result<us
 
 // Running what the user wrote.
 
+/// The verb of a statement in capitals: its first word, or the one after the queries a WITH names.
+fn verb(sql: &str) -> String {
+    let words = crate::undo::words(sql);
+    let first = words.first().map(|word| word.to_uppercase()).unwrap_or_default();
+    if first != "WITH" {
+        return first;
+    }
+    let mut depth = 0;
+    for word in &words {
+        match word.as_str() {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ if depth == 0 => {
+                let word = word.to_uppercase();
+                if matches!(word.as_str(), "SELECT" | "VALUES" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE") {
+                    return word;
+                }
+            }
+            _ => {}
+        }
+    }
+    "SELECT".to_string()
+}
+
 /// Whether a statement changes anything.
 pub fn is_write(sql: &str) -> bool {
-    let head = sql
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_uppercase();
-    let reading_pragma = head == "PRAGMA" && !sql.contains('=');
-    !(matches!(head.as_str(), "SELECT" | "WITH" | "EXPLAIN") || reading_pragma)
+    let verb = verb(sql);
+    let reading_pragma = verb == "PRAGMA" && !sql.contains('=');
+    !(matches!(verb.as_str(), "SELECT" | "VALUES" | "EXPLAIN") || reading_pragma)
 }
 
 /// Whether a statement would change every row, which deserves a warning.
 pub fn is_unbounded_write(sql: &str) -> bool {
-    let text = sql.trim().to_uppercase();
-    let unbounded = (text.starts_with("DELETE") || text.starts_with("UPDATE"))
-        && !text.contains(" WHERE ");
-    unbounded || text.starts_with("DROP ") || text.starts_with("TRUNCATE")
+    match verb(sql).as_str() {
+        "DELETE" | "UPDATE" => !crate::undo::words(sql).iter().any(|word| word.eq_ignore_ascii_case("where")),
+        "DROP" | "TRUNCATE" => true,
+        _ => false,
+    }
 }
 
 /// Runs a statement and returns either rows or a count.
@@ -612,17 +710,25 @@ pub fn run(
     let bound: Vec<Value> = params.iter().map(value_of).collect();
 
     if is_write(sql) {
-        let changed = connection
+        let before = connection.total_changes();
+        let mut changed = connection
             .execute(sql, rusqlite::params_from_iter(bound.iter()))
             .map_err(|e| format!("{e}"))?;
+        // SQLite answers for the last statement that changed rows, whichever that was.
+        if connection.total_changes() == before {
+            changed = 0;
+        }
         return Ok(serde_json::json!({ "changed": changed, "columns": [], "rows": [] }));
     }
 
     let mut statement = connection.prepare(sql).map_err(|e| format!("{e}"))?;
+    // Whatever it was taken for, a statement that writes never runs outside a step.
+    if !statement.readonly() && statement.is_explain() == 0 {
+        return Err("That statement changes the database, and was read as one that does not".to_string());
+    }
     let names: Vec<String> = statement
         .column_names()
-        .iter()
-        .map(|name| (*name).to_string())
+        .map(str::to_string)
         .collect();
 
     let rows = statement
@@ -652,16 +758,34 @@ pub fn vacuum(connection: &Connection) -> Result<(), String> {
         .map_err(|e| format!("Cannot compact the database: {e}"))
 }
 
-/// Removes the journal files SQLite may have left beside the database.
+/// Removes the journal files SQLite may have left beside the database, unless another program is using them.
 pub fn remove_side_files(path: &Path) -> Vec<String> {
+    let beside: Vec<PathBuf> = ["-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        })
+        .collect();
+    if !beside.iter().any(|file| file.exists()) || !settled(path) {
+        return Vec::new();
+    }
     let mut removed = Vec::new();
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut beside = path.as_os_str().to_os_string();
-        beside.push(suffix);
-        let beside = PathBuf::from(beside);
-        if beside.exists() && std::fs::remove_file(&beside).is_ok() {
-            removed.push(beside.to_string_lossy().to_string());
+    for file in beside {
+        if file.exists() && std::fs::remove_file(&file).is_ok() {
+            removed.push(file.to_string_lossy().to_string());
         }
     }
     removed
+}
+
+/// Whether nobody else has the database open for a change, with whatever its journals held put into the file or taken back.
+fn settled(path: &Path) -> bool {
+    let Ok(connection) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) else { return false };
+    connection.busy_timeout(Duration::ZERO).is_ok()
+        && connection
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get::<_, String>(0))
+            .is_ok_and(|mode| mode.eq_ignore_ascii_case("delete"))
+        && connection.execute_batch("BEGIN EXCLUSIVE; COMMIT;").is_ok()
 }

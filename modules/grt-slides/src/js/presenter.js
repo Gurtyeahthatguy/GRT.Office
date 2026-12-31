@@ -1,8 +1,9 @@
 /** The second screen. */
 
 import { SlidesModel } from './model.js';
-import { elementMarkup } from './export.js';
+import { elementMarkup, backgroundCss } from './export.js';
 import { applyTheme } from './core/theme.js';
+import { showFonts } from './fonts.js';
 
 const { listen, emit } = window.__TAURI__.event;
 const { invoke } = window.__TAURI__.core;
@@ -29,7 +30,7 @@ function preview(container, slideIndex) {
   surface.className = 'stage-surface';
   surface.style.width = `${model.canvas.w}px`;
   surface.style.height = `${model.canvas.h}px`;
-  surface.style.background = model.slideBackground(slide.id);
+  surface.style.background = backgroundCss(model, slide.id, images);
   surface.innerHTML = model.renderList(slide.id)
     .map((element) => elementMarkup(element, model, images))
     .join('');
@@ -123,6 +124,7 @@ listen('grt://deck', (event) => {
   if (sent) images = new Map(Object.entries(sent));
   if (typeof at === 'number') index = at;
   if (theme) applyTheme(theme);
+  if (model) showFonts(model.fonts, images, () => render());
   render();
 });
 

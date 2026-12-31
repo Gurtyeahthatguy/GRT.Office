@@ -3,7 +3,9 @@
 import { svgToPrimitives } from './core/svg-primitives.js';
 import { drawingPrimitives } from './core/draw/print.js';
 import { drawingHolder, TEXT_DRAWING_DEFAULTS } from './core/editor/drawings.js';
-import { formatValue, alignmentFor } from './format.js';
+import { controlHtml } from './core/draw/controls.js';
+import { drawingSvg } from './core/draw/render.js';
+import { formatValue, formatColor, alignmentFor } from './format.js';
 import { parseRef, parseRange, formatRange, a1 } from './references.js';
 import { makePage, paperSize } from './core/print.js';
 import { runningLine } from './core/formats/sheet-print.js';
@@ -159,7 +161,7 @@ function pageCells(sheet, styles, page) {
       cells.push({
         x: xs[c], y: ys[r], w: xs[c + 1] - xs[c], h: ys[r + 1] - ys[r],
         text, align: style.align ?? alignmentFor(value),
-        bold: !!style.bold, italic: !!style.italic, color: style.color ?? null, bg: style.bg ?? null,
+        bold: !!style.bold, italic: !!style.italic, color: formatColor(value, style.format) ?? style.color ?? null, bg: style.bg ?? null,
       });
     });
   });
@@ -237,7 +239,7 @@ function pageElement(sheet, styles, page, layout, setup, running, charts = []) {
   for (const chart of pageCharts(sheet, page, charts)) {
     if (chart.object) {
       // A drawing of the sheet: over the cells, or under them when it is in the background.
-      const holder = drawingHolder(chart.object, { image: (o) => o.resource });
+      const holder = drawingHolder(chart.object, { image: (o) => o.resource, control: (o) => controlHtml(o, o.printed ?? { design: true }) });
       holder.classList.add('sheet-drawing');
       Object.assign(holder.style, { left: `${chart.object.x}px`, top: `${chart.object.y}px` });
       if (chart.object.background) { holder.style.zIndex = '0'; canvas.prepend(holder); } else canvas.append(holder);
@@ -368,4 +370,63 @@ export function pdfPages(planned, styles, charts = []) {
     }
     return { width, height, primitives };
   });
+}
+
+const xml = (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/**
+ * Part of a sheet as an SVG picture, as it prints: the cells with their looks and borders, its charts and drawings, no grid.
+ * @param {{top: number, left: number, bottom: number, right: number}} area
+ * @returns {{svg: string, width: number, height: number, drawings: number}}
+ */
+export function areaSvg(sheet, styles, area, items = []) {
+  const rows = range(area.top, area.bottom).filter((r) => sheet.rowHeight(r) > 0);
+  const cols = range(area.left, area.right).filter((c) => sheet.columnWidth(c) > 0);
+  const page = { rows, cols, repeat: [] };
+  const { xs, ys, cells } = pageCells(sheet, styles, page);
+  const width = Math.max(1, xs[xs.length - 1]);
+  const height = Math.max(1, ys[ys.length - 1]);
+  const parts = [`<rect width="${width}" height="${height}" fill="#ffffff"/>`];
+  for (const cell of cells) if (cell.bg) parts.push(`<rect x="${cell.x}" y="${cell.y}" width="${cell.w}" height="${cell.h}" fill="${xml(cell.bg)}"/>`);
+  rows.forEach((row, r) => cols.forEach((col, c) => {
+    const borders = styles[sheet.cell(row, col)?.s]?.borders;
+    if (!borders) return;
+    const [x0, x1, y0, y1] = [xs[c], xs[c + 1], ys[r], ys[r + 1]];
+    const sides = { top: [x0, y0, x1, y0], bottom: [x0, y1, x1, y1], left: [x0, y0, x0, y1], right: [x1, y0, x1, y1] };
+    for (const [side, [a, b, cc, d]] of Object.entries(sides)) {
+      const line = borders[side];
+      if (line) parts.push(`<line x1="${a}" y1="${b}" x2="${cc}" y2="${d}" stroke="${xml(line.color ?? '#000000')}" stroke-width="${line.width ?? 1}"${line.style === 'dashed' ? ' stroke-dasharray="4 2"' : line.style === 'dotted' ? ' stroke-dasharray="1 2"' : ''}/>`);
+    }
+  }));
+  // Text runs on into empty cells beside it, and stops at one that has something, as on screen.
+  const written = cells.filter((cell) => cell.text !== '');
+  const starts = new Set(written.map((cell) => `${cell.x},${cell.y}`));
+  const ends = new Set(written.map((cell) => `${cell.x + cell.w},${cell.y}`));
+  for (const cell of cells) {
+    if (cell.text === '') continue;
+    const anchor = cell.align === 'right' ? 'end' : cell.align === 'center' ? 'middle' : 'start';
+    const x = anchor === 'end' ? cell.w - PAD_X : anchor === 'middle' ? cell.w / 2 : PAD_X;
+    const look = `font-family="sans-serif" font-size="${FONT_PX}"${cell.bold ? ' font-weight="bold"' : ''}${cell.italic ? ' font-style="italic"' : ''} fill="${xml(cell.color ?? '#000000')}"`;
+    const text = `<text x="${x}" y="${cell.h - PAD_Y - 3}" text-anchor="${anchor}" ${look}>${xml(cell.text.replace(/\n/g, ' '))}</text>`;
+    const closed = anchor === 'middle' || (anchor === 'end' ? ends.has(`${cell.x},${cell.y}`) : starts.has(`${cell.x + cell.w},${cell.y}`));
+    parts.push(closed
+      ? `<svg x="${cell.x}" y="${cell.y}" width="${cell.w}" height="${cell.h}">${text}</svg>`
+      : `<g transform="translate(${cell.x} ${cell.y})">${text}</g>`);
+  }
+  let drawings = 0;
+  for (const item of pageCharts(sheet, page, items)) {
+    if (item.svg) {
+      parts.push(`<g transform="translate(${item.x} ${item.y})">${item.svg}</g>`);
+      continue;
+    }
+    const o = item.object;
+    if (!o) continue;
+    drawings += 1;
+    const turn = o.rotation ? ` rotate(${o.rotation} ${o.w / 2} ${o.h / 2})` : '';
+    const words = String(o.text ?? '').split('\n').filter((line) => line.trim());
+    const text = words.map((line, i) => `<text x="${o.w / 2}" y="${o.h / 2 + (i - (words.length - 1) / 2) * FONT_PX * 1.2 + FONT_PX / 3}" text-anchor="middle" font-family="sans-serif" font-size="${FONT_PX}">${xml(line)}</text>`).join('');
+    parts.push(`<g transform="translate(${o.x} ${o.y})${turn}">${drawingSvg(o, { image: (x) => x.resource ?? null, defaults: TEXT_DRAWING_DEFAULTS, idPrefix: 'pic' })}${text}</g>`);
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${parts.join('')}</svg>`;
+  return { svg, width, height, drawings };
 }

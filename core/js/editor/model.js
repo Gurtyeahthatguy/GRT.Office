@@ -1,9 +1,20 @@
 /** The document, and the only thing that is true about it. */
 
+import { cleanContentControl } from './content-controls.js';
+import { cleanFormSettings } from '../draw/controls.js';
+import { cleanLineNumbering } from './line-numbers.js';
+import { cleanFormulaFormat } from '../formula-format.js';
+import { cleanWatermark } from './watermark.js';
+import { cleanCellNumber } from './table-cells.js';
 import { makeId } from './ids.js';
 import { normaliseChartData } from '../formats/chart-object.js';
 import { CHART_TYPES as CHART_KINDS } from '../charts.js';
 import { cleanTextDrawings, drawingResources } from './drawings.js';
+import { cleanImageMap } from '../draw/image-map.js';
+import { cleanVersions } from '../formats/odf-versions.js';
+import { cleanField, cleanUserFields } from './doc-fields.js';
+import { cleanTheme } from '../color-themes.js';
+import { toBase64 } from '../formats/odf.js';
 
 export const FORMAT_VERSION = 1;
 
@@ -14,6 +25,84 @@ export const isSolid = (block) => ['image', 'toc', 'index', 'chart', 'section'].
 
 /** The most rows and columns a table may have, so a file cannot ask for millions. */
 export const TABLE_LIMITS = { rows: 2000, cols: 64 };
+/** A table inside a cell: how deep tables may go and how large an inner one may be. */
+export const NESTED_TABLES = { depth: 3, rows: 500, cols: 32 };
+// How many tables deep the runs being cleaned stand, so tables inside cells cannot nest without end.
+let tableDepth = 0;
+
+/** Runs outside a table's cell: a table among them is kept as its text, since only a cell holds one. */
+export function withoutTables(runs) {
+  if (!(runs ?? []).some((run) => run?.object?.type === 'table')) return runs;
+  return runs.map((run) => {
+    if (run?.object?.type !== 'table') return run;
+    const { object, ...rest } = run;
+    return { ...rest, text: nestedTableText(object) || ' ' };
+  });
+}
+
+/** A cell's text split at the tables inside it, without the line breaks that set them apart: [{runs}] or [{table}] pieces, empty text left out beside a table. */
+export function cellPieces(runs) {
+  if (!(runs ?? []).some((run) => run.object?.type === 'table')) return [{ runs: runs ?? [] }];
+  const pieces = [];
+  let current = [];
+  for (const run of runs) {
+    if (run.object?.type === 'table') { pieces.push({ runs: current }, { table: run.object }); current = []; } else current.push(run);
+  }
+  pieces.push({ runs: current });
+  const dropBreak = (list, atEnd) => {
+    const out = [...list];
+    const k = atEnd ? out.length - 1 : 0;
+    const run = out[k];
+    if (run && !run.object && (atEnd ? run.text.endsWith('\n') : run.text.startsWith('\n'))) out[k] = { ...run, text: atEnd ? run.text.slice(0, -1) : run.text.slice(1) };
+    return out.filter((r) => r.object || r.text !== '');
+  };
+  return pieces.map((piece, i) => {
+    if (piece.table) return piece;
+    let list = piece.runs;
+    if (pieces[i - 1]?.table) list = dropBreak(list, false);
+    if (pieces[i + 1]?.table) list = dropBreak(list, true);
+    return { runs: list };
+  }).filter((piece) => piece.table || piece.runs.length);
+}
+
+/** The document with each table inside a cell turned into its text, for formats that cannot hold one, and whether there was any. */
+export function flattenNestedTables(document) {
+  let found = false;
+  const flat = (runs) => (runs ?? []).map((run) => {
+    if (run.object?.type !== 'table') return run;
+    found = true;
+    const { object, ...rest } = run;
+    return { ...rest, text: nestedTableText(object) || ' ' };
+  });
+  const blocks = (document?.blocks ?? []).map((block) => (block.kind === 'table'
+    ? { ...block, rows: block.rows.map((row) => ({ ...row, cells: row.cells.map((cell) => ({ ...cell, runs: flat(cell.runs) })) })) }
+    : block));
+  return { document: found ? { ...document, blocks } : document, found };
+}
+
+/** A table inside a cell as plain text: a line a row, its cells apart by tabs. */
+export function nestedTableText(object) {
+  const cell = (runs) => (runs ?? []).map((run) => (run.object?.type === 'table' ? nestedTableText(run.object).replace(/\n/g, ' ') : run.text === OBJECT ? '' : run.text ?? '')).join('');
+  return (object?.rows ?? []).map((row) => (row?.cells ?? []).filter((c) => !c?.covered).map((c) => cell(c?.runs).replace(/[\t\n]/g, ' ')).join('\t')).join('\n');
+}
+
+/** A document without the text recorded changes took out, for formats that cannot mark it: paragraphs, items, cells, captions, notes and tables inside cells. */
+export function withoutDeletions(document) {
+  const clean = (runs) => runs.filter((run) => !run.del).map((run) => {
+    const { object } = run;
+    if (object?.type === 'note') return { ...run, object: { ...object, runs: clean(object.runs ?? []) } };
+    if (object?.type === 'table') return { ...run, object: { ...object, rows: rowsOf(object.rows) } };
+    return run;
+  });
+  const rowsOf = (rows) => rows.map((row) => ({ ...row, cells: row.cells.map((cell) => ({ ...cell, runs: clean(cell.runs ?? []) })) }));
+  return { ...document, blocks: (document.blocks ?? []).map((block) => ({
+    ...block,
+    ...(Array.isArray(block.runs) ? { runs: clean(block.runs) } : {}),
+    ...(Array.isArray(block.caption) ? { caption: clean(block.caption) } : {}),
+    ...(block.kind === 'list' ? { items: block.items.map((item) => ({ ...item, runs: clean(item.runs ?? []) })) } : {}),
+    ...(block.kind === 'table' ? { rows: rowsOf(block.rows) } : {}),
+  })) };
+}
 
 /** The containers of text a block holds besides its own runs: list items, or a table's cells row by row. */
 export function itemsOf(block) {
@@ -45,6 +134,7 @@ export function normaliseTable(block) {
       const cell = row?.cells?.[c] ?? {};
       const out = { runs: normaliseRuns(cell.runs) };
       for (const key of ['bg', 'align', 'valign']) if (typeof cell[key] === 'string') out[key] = cell[key];
+      cleanCellNumber(cell, out);
       if (cell.colspan > 1) out.colspan = Math.floor(cell.colspan);
       if (cell.rowspan > 1) out.rowspan = Math.floor(cell.rowspan);
       return out;
@@ -104,7 +194,7 @@ export function normaliseStyle(style) {
 }
 
 /** A paragraph's own spacing, over its style's: line height as a multiple, the rest in points. */
-const PARA_LIMITS = { lineHeight: [0.5, 4], spaceBefore: [0, 200], spaceAfter: [0, 200], indent: [0, 400] };
+const PARA_LIMITS = { lineHeight: [0.5, 10], spaceBefore: [0, 200], spaceAfter: [0, 200], indent: [0, 400], firstLine: [-200, 200] };
 
 /** A paragraph's own spacing as stored, or null when it sets nothing. */
 export function normalisePara(para) {
@@ -183,18 +273,37 @@ export function normaliseRunning(running) {
   return out;
 }
 
-/** The slot drawn on page `number` (from 1), with its fields filled in; null when empty. */
-export function slotFor(running, part, number, total) {
+/** The slot drawn on page `number` (from 1), with its fields filled in; null when empty. A page numbered afresh shows `shown`. */
+export function slotFor(running, part, number, total, shown = number, title = false) {
   const slots = running?.[part];
   if (!slots) return null;
   let slot = slots.default;
-  if (running.firstDifferent && number === 1) slot = slots.first;
-  else if (running.evenDifferent && number % 2 === 0) slot = slots.even;
+  // A title page takes the first page's header and footer, which are most often none.
+  if (title || (running.firstDifferent && number === 1)) slot = slots.first;
+  else if (running.evenDifferent && shown % 2 === 0) slot = slots.even;
   if (!slot) return null;
   return {
     align: slot.align,
-    text: slot.text.replaceAll('{pages}', String(total)).replaceAll('{page}', String(number)),
+    text: slot.text.replaceAll('{pages}', String(total)).replaceAll('{page}', String(shown)),
   };
+}
+
+/** The number each page shows, from 1, where a block that starts a page may number it afresh. */
+export function pageNumbers(firstBlocks, model) {
+  let shown = 0;
+  return firstBlocks.map((id) => {
+    const block = id ? model.block(id) : null;
+    shown = block?.breakBefore === true && block.pageNumber ? block.pageNumber : shown + 1;
+    return shown;
+  });
+}
+
+/** Which pages are title pages: those a title page block starts; a title page's text going on past it goes on a plain page. */
+export function titlePages(firstBlocks, model) {
+  return firstBlocks.map((id, index) => {
+    const block = id ? model.block(id) : null;
+    return Boolean(block?.titlePage && (index === 0 || block.breakBefore === true));
+  });
 }
 
 /** Page sizes in millimetres, portrait. */
@@ -249,12 +358,12 @@ const DEFAULT_STYLES = {
 /** The character an object in the text stands on: a note, a bookmark, a reference, a field. */
 export const OBJECT = '\uFFFC';
 
-export const OBJECT_TYPES = ['note', 'bookmark', 'ref', 'seq', 'field', 'index', 'math', 'comment', 'cite', 'merge', 'drawing'];
+export const OBJECT_TYPES = ['note', 'bookmark', 'ref', 'seq', 'field', 'index', 'math', 'comment', 'cite', 'merge', 'drawing', 'table'];
 
 /** The kinds of source a citation names, as Writer's bibliography has them. */
 export const CITE_KINDS = ['book', 'article', 'website', 'thesis', 'report', 'misc'];
 export const CITE_FIELDS = ['author', 'title', 'year', 'publisher', 'url'];
-export const FIELDS = ['page', 'pages', 'date', 'time', 'chapter'];
+export { FIELDS } from './doc-fields.js';
 
 const word = (value, limit = 200) => (typeof value === 'string' ? value.slice(0, limit) : null);
 
@@ -277,23 +386,83 @@ export function normaliseObject(object) {
       return { type: 'ref', target: word(object.target), show };
     }
     case 'seq': return { type: 'seq', name: word(object.name, 60) || 'Figure', id: word(object.id, 60) || `seq${Math.random().toString(36).slice(2, 10)}` };
-    case 'field': return FIELDS.includes(object.field) ? { type: 'field', field: object.field } : null;
+    case 'field': return cleanField(object);
+    case 'ruby': return cleanRuby(object);
+    case 'content': return cleanContentControl(object);
     case 'math': {
       // A formula keeps its TeX when it has one, and the MathML the files carry.
       const tex = typeof object.tex === 'string' && object.tex.trim() ? object.tex.slice(0, 5000) : null;
       const mathml = typeof object.mathml === 'string' && /^\s*<math[\s>]/.test(object.mathml) ? object.mathml.slice(0, 100000) : null;
       if (!tex && !mathml) return null;
-      return { type: 'math', ...(tex ? { tex } : {}), ...(mathml ? { mathml } : {}), ...(object.display ? { display: true } : {}) };
+      const format = cleanFormulaFormat(object.format);
+      return { type: 'math', ...(tex ? { tex } : {}), ...(mathml ? { mathml } : {}), ...(object.display ? { display: true } : {}), ...(format ? { format } : {}) };
     }
     case 'index': return word(object.term) ? { type: 'index', term: word(object.term), ...(word(object.sub) ? { sub: word(object.sub) } : {}) } : null;
     case 'comment': return normaliseComment(object);
     case 'cite': return normaliseCite(object);
     // A mail merge field: the column of the data whose value takes its place, record by record.
-    case 'merge': return word(object.name, 100)?.trim() ? { type: 'merge', name: word(object.name, 100).trim() } : null;
+    // Edit › Exchange Database names the file and table its records come from; GRT never opens either by itself.
+    case 'merge': {
+      const name = word(object.name, 100)?.trim();
+      if (!name) return null;
+      const database = typeof object.database === 'string' ? object.database.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 200) : '';
+      const table = typeof object.table === 'string' ? object.table.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 200) : '';
+      return { type: 'merge', name, ...(database ? { database } : {}), ...(table ? { table } : {}) };
+    }
+    // A table inside a table's cell, cleaned as a table is and kept smaller.
+    case 'table': {
+      if (!Array.isArray(object.rows) || !object.rows.length) return null;
+      const rows = object.rows.slice(0, NESTED_TABLES.rows).map((row) => ({ ...(row?.header ? { header: true } : {}), cells: (row?.cells ?? []).slice(0, NESTED_TABLES.cols) }));
+      tableDepth += 1;
+      try {
+        const inner = normaliseTable({ rows, widths: object.widths, borders: ['all', 'outer', 'rows', 'none'].includes(object.borders) ? object.borders : 'all' });
+        return { type: 'table', rows: inner.rows, widths: inner.widths, borders: inner.borders };
+      } finally {
+        tableDepth -= 1;
+      }
+    }
     // A drawing anchored as a character: the document's drawing of that id stands here in the line.
     case 'drawing': return typeof object.id === 'string' && /^[\w.:-]{1,60}$/.test(object.id) ? { type: 'drawing', id: object.id } : null;
     default: return null;
   }
+}
+
+/** Form › Form Properties and the two form switches: each form's name and settings, and whether the document opens in design mode and focuses its first control. */
+export function cleanForms(list) {
+  const out = [];
+  for (const f of Array.isArray(list) ? list.slice(0, 100) : []) {
+    const name = typeof f?.name === 'string' ? f.name.trim().slice(0, 200) : '';
+    if (name && !out.some((x) => x.name === name)) out.push({ name, ...cleanFormSettings(f) });
+  }
+  return out;
+}
+
+export function cleanFormOptions(o) {
+  const out = { ...(o?.openInDesign === true ? { openInDesign: true } : {}), ...(o?.autoFocus === true ? { autoFocus: true } : {}) };
+  return Object.keys(out).length ? out : null;
+}
+
+/** Tools › Protect Document: fields and bookmarks that an edit may not take away; null when neither is protected. */
+export function cleanProtection(p) {
+  const out = { ...(p?.fields === true ? { fields: true } : {}), ...(p?.bookmarks === true ? { bookmarks: true } : {}) };
+  return Object.keys(out).length ? out : null;
+}
+
+/** Format › Asian Phonetic Guide: where the guide stands to its base text, and how it is spread over it. */
+export const RUBY_POSITIONS = ['above', 'below'];
+export const RUBY_ALIGNS = ['left', 'center', 'right', 'distribute-letter', 'distribute-space'];
+
+/** A reading guide over base text, one character of the line holding both. */
+export function cleanRuby(object) {
+  const text = (value) => (typeof value === 'string' ? value.replaceAll(OBJECT, '').replace(/[\n\r\t]/g, ' ').slice(0, 200) : '');
+  const base = text(object.base);
+  const guide = text(object.text);
+  if (!base.trim() || !guide.trim()) return null;
+  return {
+    type: 'ruby', base, text: guide,
+    ...(RUBY_POSITIONS.includes(object.position) && object.position !== 'above' ? { position: object.position } : {}),
+    ...(RUBY_ALIGNS.includes(object.align) && object.align !== 'center' ? { align: object.align } : {}),
+  };
 }
 
 /** A link is kept when it goes to a place in the document, or to a web or mail address. */
@@ -307,7 +476,9 @@ const safeLink = (href) => (typeof href === 'string' && /^(#[^\s]{1,200}|https?:
 export function normaliseRuns(runs) {
   const out = [];
 
-  for (const run of runs ?? []) {
+  for (const given of runs ?? []) {
+    // A table inside a cell may hold tables a few deep; a deeper one is kept as its text.
+    const run = given?.object?.type === 'table' && tableDepth >= NESTED_TABLES.depth ? { ...given, object: null, text: nestedTableText(given.object) || ' ' } : given;
     if (typeof run?.text !== 'string' || run.text === '') continue;
 
     // An object is one character of its own; the character alone, without its object, means nothing.
@@ -380,6 +551,20 @@ function changeId(value) {
 }
 
 /** A citation: the short name it shows, the kind of source, and what is known of it. */
+/** Tools › Bibliography Database: the sources kept with the program, each as a citation would carry it, one to a short name. */
+export function cleanSources(list) {
+  const seen = new Set();
+  const out = [];
+  for (const given of (Array.isArray(list) ? list : []).slice(0, 5000)) {
+    const cite = given && typeof given === 'object' ? normaliseCite(given) : null;
+    if (!cite || seen.has(cite.key)) continue;
+    seen.add(cite.key);
+    const { type, ...source } = cite;
+    out.push(source);
+  }
+  return out.sort((a, b) => a.key.localeCompare(b.key));
+}
+
 function normaliseCite(object) {
   const key = typeof object.key === 'string' ? object.key.trim().replace(/[^\p{L}\p{N}_.:-]/gu, '').slice(0, 60) : '';
   if (!key) return null;
@@ -524,7 +709,8 @@ export class DocumentModel {
 
   setRuns(id, runs, itemIndex = null) {
     const block = this.block(id);
-    if (!block) return;
+    // Text put on a picture or a contents would never show.
+    if (!block || isSolid(block)) return;
 
     const items = itemsOf(block);
     if (items) {
@@ -536,13 +722,21 @@ export class DocumentModel {
     this.dirty = true;
   }
 
+  /** Where text asked for at a point goes: a picture or a contents has none of its own, so a paragraph after it takes it. */
+  textPlace(at) {
+    if (!isSolid(this.block(at.blockId))) return at;
+    const made = this.insertBlock(makeBlock('paragraph'), this.indexOf(at.blockId) + 1);
+    return { blockId: made.id, offset: 0, itemIndex: null };
+  }
+
   /** The whole document as plain text, for the word count and text export. */
   text() {
     return this.blocks.map((block) => {
       if (block.kind === 'list') {
         return block.items.map((item) => runsText(item.runs)).join('\n');
       }
-      if (block.kind === 'table') return block.rows.map((row) => row.cells.map((cell) => runsText(cell.runs)).join('\t')).join('\n');
+      // A table inside a cell counts with its own words.
+      if (block.kind === 'table') return block.rows.map((row) => row.cells.map((cell) => cell.runs.map((run) => (run.object?.type === 'table' ? nestedTableText(run.object) : run.text)).join('')).join('\t')).join('\n');
       if (isSolid(block)) return '';
       return runsText(block.runs);
     }).join('\n');
@@ -591,6 +785,8 @@ export class DocumentModel {
   setBlockKind(id, kind, options = {}) {
     const block = this.block(id);
     if (!block || !BLOCK_KINDS.includes(kind)) return;
+    // A table, a picture or a contents has no text of its own to restyle, and would be lost.
+    if (isSolid(block) || block.kind === 'table') return block;
 
     const text = block.kind === 'list'
       ? block.items.map((item) => item.runs)
@@ -600,14 +796,26 @@ export class DocumentModel {
     rebuilt.id = block.id;
     rebuilt.align = block.align;
     if (block.para) rebuilt.para = { ...block.para };
+    // The page or column the block starts is not part of its style.
+    for (const key of ['breakBefore', 'pageNumber', 'titlePage']) if (block[key] !== undefined) rebuilt[key] = block[key];
 
-    if (kind === 'list') {
+    if (kind === 'list' && block.kind === 'list') {
+      // Bullets turned to numbers, or back, keep every item's level and marks.
+      rebuilt.items = block.items;
+      for (const key of ['format', 'bullet']) if (block[key] !== undefined) rebuilt[key] = block[key];
+    } else if (kind === 'list') {
       rebuilt.items = text.map((runs) => ({ level: 0, runs: normaliseRuns(runs) }));
+    } else if (kind === 'code') {
+      rebuilt.runs = normaliseRuns(text.flatMap((runs, i) => (i === 0 ? runs : [{ text: '\n' }, ...runs])));
     } else {
-      // Collapsing a list into a paragraph joins its items rather than losing
-      // all but the first.
-      rebuilt.runs = normaliseRuns(text.flatMap((runs, i) =>
-        (i === 0 ? runs : [{ text: ' ' }, ...runs])));
+      rebuilt.runs = normaliseRuns(text[0] ?? [{ text: '' }]);
+      // Every other item of a list becomes a paragraph of its own after the first.
+      const others = text.slice(1).map((runs) => {
+        const next = Object.assign(makeBlock(kind, options), { align: block.align, runs: normaliseRuns(runs) });
+        if (block.para) next.para = { ...block.para };
+        return next;
+      });
+      this.blocks.splice(this.indexOf(id) + 1, 0, ...others);
     }
 
     this.blocks[this.indexOf(id)] = rebuilt;
@@ -735,6 +943,14 @@ export class DocumentModel {
       ...(this.headingNumbers ? { headingNumbers: { ...this.headingNumbers } } : {}),
       ...(JSON.stringify(this.noteSettings) !== JSON.stringify(NOTE_DEFAULTS) ? { noteSettings: structuredClone(this.noteSettings) } : {}),
       ...(this.review?.recording || this.review?.protect ? { review: { ...this.review } } : {}),
+      // File › Versions: each the whole document as it was, as base64 so a .grt file holds it as text.
+      ...(Object.keys(this.userFields ?? {}).length ? { userFields: { ...this.userFields } } : {}),
+      ...(this.theme ? { theme: structuredClone(this.theme) } : {}),
+      ...(this.protection ? { protection: { ...this.protection } } : {}),
+      ...(this.forms?.length ? { forms: structuredClone(this.forms) } : {}),
+      ...(this.formOptions ? { formOptions: { ...this.formOptions } } : {}),
+      ...(this.lineNumbering ? { lineNumbering: { ...this.lineNumbering } } : {}),
+      ...(this.versions?.length ? { versions: this.versions.map((v) => ({ comment: v.comment, data: toBase64(v.data) })) } : {}),
     };
   }
 
@@ -749,6 +965,9 @@ export class DocumentModel {
       margins: { ...DEFAULT_PAGE.margins, ...(document.page?.margins ?? {}) },
       running: normaliseRunning(document.page?.running),
     };
+    const watermark = cleanWatermark(document.page?.watermark);
+    if (watermark) this.page.watermark = watermark;
+    else delete this.page.watermark;
     this.styles = Object.fromEntries(Object.entries(DEFAULT_STYLES).map(([key, style]) => [key, normaliseStyle(style)]));
     for (const [key, style] of Object.entries(document.styles ?? {}).slice(0, 500)) this.styles[key] = normaliseStyle({ ...(this.styles[key] ?? {}), ...style });
     this.charStyles = {};
@@ -757,14 +976,29 @@ export class DocumentModel {
     this.blocks = Array.isArray(document.blocks) ? structuredClone(document.blocks) : [];
     this.headingNumbers = normaliseHeadingNumbers(document.headingNumbers);
     this.noteSettings = normaliseNoteSettings(document.noteSettings);
+    this.userFields = cleanUserFields(document.userFields);
+    this.protection = cleanProtection(document.protection);
+    this.forms = cleanForms(document.forms);
+    this.formOptions = cleanFormOptions(document.formOptions);
+    this.lineNumbering = cleanLineNumbering(document.lineNumbering);
+    this.theme = cleanTheme(document.theme);
     this.review = normaliseReview(document.review);
 
     // Missing fields are filled in rather than rejected.
-    for (const block of this.blocks) {
+    for (const [index, block] of this.blocks.entries()) {
       block.id ??= makeId('b');
       block.kind ??= 'paragraph';
       block.style ??= defaultStyleFor(block);
       block.align ??= 'left';
+      // A break before the block: a new page, which may number its pages afresh, or a new column.
+      if (block.breakBefore !== 'column') block.breakBefore = block.breakBefore === true ? true : undefined;
+      if (block.breakBefore === undefined) delete block.breakBefore;
+      const restart = Math.trunc(Number(block.pageNumber));
+      if (block.breakBefore === true && restart >= 1 && restart <= 9999) block.pageNumber = restart;
+      else delete block.pageNumber;
+      // Format › Title Page: the page this block starts is a title page.
+      if (block.titlePage === true && (index === 0 || block.breakBefore === true)) block.titlePage = true;
+      else delete block.titlePage;
       if (block.para !== undefined) {
         const para = normalisePara(block.para);
         if (para) block.para = para;
@@ -777,7 +1011,7 @@ export class DocumentModel {
         if (!BULLETS.includes(block.bullet)) delete block.bullet;
         block.items = (block.items ?? []).map((item) => ({
           level: Math.max(0, Math.min(item.level ?? 0, 5)),
-          runs: normaliseRuns(item.runs),
+          runs: normaliseRuns(withoutTables(item.runs)),
           // An item shown without its number or bullet, and one numbering starts again from.
           ...(item.unnumbered ? { unnumbered: true } : {}),
           ...(item.restart ? { restart: true } : {}),
@@ -788,6 +1022,7 @@ export class DocumentModel {
         block.h = Math.max(60, Math.min(2000, Number(block.h) || 300));
         block.data = normaliseChartData(block.data);
         block.type = CHART_KINDS.includes(block.type) ? block.type : 'column';
+        cleanAltText(block);
         block.legend = ['right', 'left', 'top', 'bottom', 'none'].includes(block.legend) ? block.legend : 'right';
         if (block.link && (typeof block.link.path !== 'string' || typeof block.link.range !== 'string')) delete block.link;
       } else if (block.kind === 'section') {
@@ -800,16 +1035,21 @@ export class DocumentModel {
       } else if (block.kind === 'image') {
         block.w ??= 400;
         block.h ??= 260;
-        block.caption = normaliseRuns(block.caption ?? []);
+        block.caption = normaliseRuns(withoutTables(block.caption ?? []));
+        cleanAltText(block);
+        const map = cleanImageMap(block.imageMap);
+        if (map.length) block.imageMap = map;
+        else delete block.imageMap;
       } else if (block.kind === 'table') {
         normaliseTable(block);
       } else {
-        block.runs = normaliseRuns(block.runs);
+        block.runs = normaliseRuns(withoutTables(block.runs));
         if (block.kind === 'heading') block.level ??= 1;
       }
     }
 
     this.drawings = cleanTextDrawings(document.drawings, this.blocks);
+    this.versions = cleanVersions(document.versions);
     this.dirty = false;
   }
 
@@ -825,6 +1065,12 @@ export class DocumentModel {
       drawings: structuredClone(this.drawings ?? []),
       headingNumbers: this.headingNumbers ? { ...this.headingNumbers } : null,
       noteSettings: structuredClone(this.noteSettings),
+      userFields: { ...(this.userFields ?? {}) },
+      protection: this.protection ? { ...this.protection } : null,
+      forms: structuredClone(this.forms ?? []),
+      formOptions: this.formOptions ? { ...this.formOptions } : null,
+      lineNumbering: this.lineNumbering ? { ...this.lineNumbering } : null,
+      theme: this.theme ? structuredClone(this.theme) : null,
       review: { ...this.review },
       dirty: this.dirty,
     };
@@ -839,6 +1085,12 @@ export class DocumentModel {
     this.drawings = structuredClone(snapshot.drawings ?? []);
     this.headingNumbers = snapshot.headingNumbers ? { ...snapshot.headingNumbers } : null;
     this.noteSettings = normaliseNoteSettings(snapshot.noteSettings);
+    this.userFields = cleanUserFields(snapshot.userFields);
+    this.protection = cleanProtection(snapshot.protection);
+    this.forms = cleanForms(snapshot.forms);
+    this.formOptions = cleanFormOptions(snapshot.formOptions);
+    this.lineNumbering = cleanLineNumbering(snapshot.lineNumbering);
+    this.theme = cleanTheme(snapshot.theme);
     this.review = normaliseReview(snapshot.review);
     this.dirty = snapshot.dirty;
   }
@@ -856,6 +1108,16 @@ function normaliseReview(review) {
 export { DocumentModel as PaperModel };
 
 /** A new block of a kind, with the fields that kind needs. */
+/** A picture's or chart's text alternative and longer description, for those who cannot see it; plain text, without control characters. */
+export function cleanAltText(block) {
+  for (const [field, limit] of [['alt', 500], ['description', 5000]]) {
+    const value = typeof block[field] === 'string' ? block[field].replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim().slice(0, limit) : '';
+    if (value) block[field] = value;
+    else delete block[field];
+  }
+  return block;
+}
+
 export function makeBlock(kind = 'paragraph', options = {}) {
   const block = {
     id: makeId('b'),

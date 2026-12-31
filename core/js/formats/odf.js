@@ -3,6 +3,7 @@
 import { NS, parseXml, kids, kid, attr, tag, xmlDocument } from '../xml.js';
 import { parseLength } from '../units.js';
 import { cleanColours } from './colour.js';
+import { cleanLineNumbering } from '../editor/line-numbers.js';
 
 export const MIMETYPES = {
   text: 'application/vnd.oasis.opendocument.text',
@@ -27,6 +28,9 @@ export const ROOT_NAMESPACES = {
   'xmlns:presentation': NS.presentation,
   'xmlns:of': NS.of,
   'xmlns:drawooo': 'http://openoffice.org/2010/draw',
+  // Writer's formulas and conditions name this namespace, and LibreOffice drops a field whose prefix is not declared.
+  'xmlns:ooow': 'http://openoffice.org/2004/writer',
+  'xmlns:loext': NS.loext,
 };
 
 /**
@@ -77,6 +81,7 @@ const PROPERTY_KINDS = {
   'header-footer-properties': 'headerFooter',
   'list-level-properties': 'listLevel',
   'section-properties': 'section',
+  'ruby-properties': 'ruby',
 };
 
 /** Every attribute of a properties element, by local name. */
@@ -165,6 +170,8 @@ export class OdfStyles {
         this.outline = element;
       } else if (element.namespaceURI === NS.text && element.localName === 'notes-configuration') {
         this.notes.set(attr(element, NS.text, 'note-class'), element);
+      } else if (element.namespaceURI === NS.text && element.localName === 'linenumbering-configuration') {
+        this.lineNumbering = element;
       } else if (element.namespaceURI === NS.style && element.localName === 'page-layout') {
         this.layouts.set(attr(element, NS.style, 'name'), element);
       } else if (element.namespaceURI === NS.number) {
@@ -289,6 +296,10 @@ export const MEDIA_TYPES = {
   gif: 'image/gif',
   svg: 'image/svg+xml',
   webp: 'image/webp',
+  emf: 'image/x-emf',
+  wmf: 'image/x-wmf',
+  emz: 'image/x-emz',
+  wmz: 'image/x-wmz',
   bmp: 'image/bmp',
   ttf: 'application/x-font-ttf',
   otf: 'application/x-font-otf',
@@ -299,6 +310,9 @@ export const MEDIA_TYPES = {
 
 /** Images the webview can draw. */
 export const DRAWABLE = new Set(['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp']);
+
+/** Pictures a document keeps as they came and the programs show through GRT's own reading: the webview's, and Windows metafiles. */
+export const KEPT_PICTURES = new Set([...DRAWABLE, 'emf', 'wmf', 'emz', 'wmz']);
 
 export const extensionOf = (name) => (/\.([a-z0-9]+)$/i.exec(name ?? '')?.[1] ?? '').toLowerCase();
 
@@ -328,7 +342,7 @@ export function manifestXml(mimetype, files) {
 export function odfPackage(mimetype, files) {
   return [
     { name: 'mimetype', data: mimetype, store: true },
-    ...files.filter((file) => !file.manifestOnly).map((file) => ({ name: file.name, data: file.data })),
+    ...files.filter((file) => !file.manifestOnly).map((file) => ({ name: file.name, data: file.data, ...(file.store ? { store: true } : {}) })),
     { name: 'META-INF/manifest.xml', data: manifestXml(mimetype, files) },
   ];
 }
@@ -415,6 +429,22 @@ export function noteSettingsOf(styles) {
     return { format: FROM_ODF_NUMBER[attr(element, NS.style, 'num-format') ?? ''], start: Number(attr(element, NS.text, 'start-value') ?? 0) + 1 };
   };
   return { foot: one('footnote'), end: one('endnote') };
+}
+
+/** Tools › Line Numbering from the line numbering configuration, or null when lines are not numbered. */
+export function lineNumberingOf(styles) {
+  const element = styles.lineNumbering;
+  // ODF's default is to number; LibreOffice writes number-lines only when it is false.
+  if (!element || attr(element, NS.text, 'number-lines') === 'false') return null;
+  const separator = kids(element).find((k) => k.namespaceURI === NS.text && k.localName === 'linenumbering-separator');
+  return cleanLineNumbering({
+    every: Number(attr(element, NS.text, 'increment') ?? 5),
+    distance: parseLength(attr(element, NS.text, 'offset')) ?? 5,
+    position: attr(element, NS.text, 'number-position') ?? 'left',
+    countBlank: attr(element, NS.text, 'count-empty-lines') !== 'false',
+    restart: attr(element, NS.text, 'restart-on-page') === 'true',
+    ...(separator?.textContent ? { separator: separator.textContent, separatorEvery: Number(attr(separator, NS.text, 'increment') ?? 3) } : {}),
+  });
 }
 
 /** Whether headings of a level carry numbers from the outline style. */

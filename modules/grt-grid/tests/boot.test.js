@@ -159,6 +159,22 @@ describe('the program starts', () => {
   });
 });
 
+describe('a file named on the command line', () => {
+  it('asks how a CSV is punctuated and brings it in', async () => {
+    const fake = fakeBackend();
+    const answer = fake.invoke.getMockImplementation();
+    fake.invoke.mockImplementation(async (command, payload) => {
+      if (command === 'runtime_info') return { ephemeral: false, version: '0.1.0', initialFile: '/home/u/prices.csv' };
+      if (command === 'read_file') return new TextEncoder().encode('pear;12\nfig;30\n');
+      return answer(command, payload);
+    });
+    await boot(fake);
+    expect(await until(() => document.querySelector('[data-field="separator"]')?.value === ';')).toBe(true);
+    [...document.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Import').click();
+    expect(await until(() => cellAt(1, 0)?.textContent.includes('fig'))).toBe(true);
+  });
+});
+
 describe('typing into a cell', () => {
   it('puts a number in the grid', async () => {
     await typeInto('42');
@@ -474,7 +490,7 @@ describe('other programs’ workbooks', () => {
       styles: {},
     });
     const index = entries.findIndex((entry) => entry.name === 'xl/worksheets/sheet1.xml');
-    entries[index].data = entries[index].data.replace('</sheetData>', '</sheetData><mergeCells count="1"><mergeCell ref="A2:B2"/></mergeCells><sheetProtection sheet="1"/><drawing r:id="rIdX"/>');
+    entries[index].data = entries[index].data.replace('</sheetData>', '</sheetData><mergeCells count="1"><mergeCell ref="A2:B2"/></mergeCells><drawing r:id="rIdX"/>');
     return encodeBlock(entries);
   }
 
@@ -606,7 +622,7 @@ describe('the menus and the data commands', () => {
 
   it('a bar of menus, the commands of each also in the palette under LibreOffice’s names', async () => {
     const names = [...document.querySelectorAll('#menubar > button')].map((b) => b.textContent);
-    expect(names).toEqual(['File', 'Edit', 'View', 'Insert', 'Format', 'Styles', 'Sheet', 'Data', 'Tools', 'Help']);
+    expect(names).toEqual(['File', 'Edit', 'View', 'Insert', 'Format', 'Styles', 'Sheet', 'Data', 'Tools', 'Window', 'Help']);
     press('k', { ctrlKey: true });
     await settle();
     const input = document.querySelector('.grt-palette input');
@@ -755,6 +771,23 @@ describe('the menus and the data commands', () => {
     await settle();
     expect(cellAt(0, 0).style.fontStyle).toBe('');
     expect(cellAt(0, 0).style.fontWeight).toBe('700');
+  });
+
+  it('says the cell the keys reached to a screen reader', async () => {
+    await fillColumn(['Rent', '=6*7']);
+    const said = () => document.getElementById('cell-voice').textContent;
+    cellAt(0, 0).dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true }));
+    await settle();
+    expect(said()).toBe('Rent, A1');
+    press('ArrowDown');
+    await settle();
+    expect(said()).toBe('42, A2, formula');
+    press('ArrowDown');
+    await settle();
+    expect(said()).toBe('empty, A3');
+    press('ArrowUp', { shiftKey: true });
+    await settle();
+    expect(said()).toContain('A2:A3');
   });
 
   it('a new named style joins the list and changes every cell when updated', async () => {

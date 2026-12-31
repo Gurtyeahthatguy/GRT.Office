@@ -120,14 +120,17 @@ export function compare(left, right) {
   if (isError(left)) return left;
   if (isError(right)) return right;
 
-  const a = left === null || left === undefined ? 0 : left;
-  const b = right === null || right === undefined ? 0 : right;
+  // An empty cell meets text as empty text, a truth value as FALSE and a number as 0.
+  const empty = (other) => (typeof other === 'string' ? '' : typeof other === 'boolean' ? false : 0);
+  const a = left ?? empty(right);
+  const b = right ?? empty(left);
 
   const rankA = typeRank(a);
   const rankB = typeRank(b);
   if (rankA !== rankB) return rankA - rankB;
 
-  if (typeof a === 'number') return a - b;
+  // Two numbers that differ only past the digits a cell shows are the same one, as in Calc: 0.1+0.2=0.3.
+  if (typeof a === 'number') return a !== b && Math.abs(a - b) < Math.abs(a) * 2 ** -48 ? 0 : a - b;
   if (typeof a === 'boolean') return (a ? 1 : 0) - (b ? 1 : 0);
 
   // Text comparison is case-insensitive, as in Excel: "a" = "A" is TRUE.
@@ -140,6 +143,13 @@ export function compare(left, right) {
 /** A value typed into a function's arguments as a number: text there, even "5", is an error, as in Calc. */
 export function typedNumber(value) {
   return typeof value === 'string' ? ERROR.value : toNumber(value);
+}
+
+/** Rounds the way a cell does, by `how`, on the 15 digits a number holds for sure, so 1.15 is 1.15 and not 1.1499999. */
+export function roundBy(how, value, step) {
+  const scaled = value * step;
+  if (!Number.isFinite(scaled) || Math.abs(scaled) >= 1e15) return value;
+  return how(Number(scaled.toPrecision(15))) / step;
 }
 
 export function collectNumbers(values) {

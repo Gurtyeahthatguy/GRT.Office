@@ -4,7 +4,7 @@
  */
 
 import { normaliseRuns, splitRuns, itemIndices, itemsOf, OBJECT } from './model.js';
-import { point, collapsed, normalise, containersInRange, isCollapsed } from './selection.js';
+import { point, collapsed, normalise, containersInRange, isCollapsed, besideOffset } from './selection.js';
 
 let counter = 0;
 /** A fresh id for a change or a comment, unlike any a file brought. */
@@ -77,23 +77,24 @@ export function trackedDeleteStep(model, selection, direction) {
     // Joining paragraphs is not recorded: at the start the caret only moves back.
     if (offset === 0) return selection;
     // The caret goes before the character, whether it is marked as taken out or, being one's own, really goes.
-    const from = point(at.blockId, offset - 1, at.itemIndex);
+    const from = point(at.blockId, besideOffset(runs.map((r) => r.text).join(''), offset, -1), at.itemIndex);
     trackedDeleteRange(model, { anchor: from, focus: point(at.blockId, offset, at.itemIndex) });
     return collapsed(from);
   }
   while (offset < flags.length && flags[offset]) offset += 1;
   if (offset >= flags.length) return selection;
   const before = flags.length;
-  trackedDeleteRange(model, { anchor: point(at.blockId, offset, at.itemIndex), focus: point(at.blockId, offset + 1, at.itemIndex) });
+  const next = besideOffset(runs.map((r) => r.text).join(''), offset, 1);
+  trackedDeleteRange(model, { anchor: point(at.blockId, offset, at.itemIndex), focus: point(at.blockId, next, at.itemIndex) });
   const lost = before - model.runsOf(at.blockId, at.itemIndex).map((r) => r.text).join('').length;
-  return collapsed(point(at.blockId, lost ? offset : offset + 1, at.itemIndex));
+  return collapsed(point(at.blockId, lost ? offset : next, at.itemIndex));
 }
 
 /** Text put in while recording carries the change it belongs to. */
 export function trackedInsert(model, selection, text, marks = {}) {
   let at = selection;
   if (!isCollapsed(at)) at = collapsed(trackedDeleteRange(model, at));
-  const where = at.anchor;
+  const where = model.textPlace(at.anchor);
   const runs = model.runsOf(where.blockId, where.itemIndex);
   const [before, after] = splitRuns(runs, where.offset);
   // Typing on from a change of one's own continues it.
@@ -103,6 +104,23 @@ export function trackedInsert(model, selection, text, marks = {}) {
   model.setRuns(where.blockId, [...before, { text, ...look, ins: id }, ...after], where.itemIndex);
   model.dirty = true;
   return collapsed(point(where.blockId, where.offset + text.length, where.itemIndex));
+}
+
+/** Replaces matches in runs of plain text as recorded changes: what goes is marked as taken out, what comes as put in; one's own insertions simply change. */
+export function trackedReplaceInRuns(runs, matches) {
+  let rest = runs;
+  const out = [];
+  let cursor = 0;
+  for (const { from, to, value } of matches) {
+    const [before, tail] = splitRuns(rest, from - cursor);
+    const [found, after] = splitRuns(tail, to - from);
+    const id = freshId('d');
+    out.push(...before, ...found.filter((run) => !run.ins).map((run) => ({ ...run, del: id })));
+    if (value) out.push({ ...(found[0] ?? {}), text: value, ins: found[0]?.ins ?? freshId('i') });
+    rest = after;
+    cursor = to;
+  }
+  return normaliseRuns([...out, ...rest]);
 }
 
 /**
@@ -115,8 +133,9 @@ export function listChanges(model) {
     let at = 0;
     let open = null;
     for (const run of runsAt(model, c)) {
-      const kind = run.ins ? 'insert' : run.del ? 'delete' : null;
-      const id = run.ins ?? run.del ?? null;
+      // Text put in and then taken out is a deletion of an insertion: the deletion is settled first.
+      const kind = run.del ? 'delete' : run.ins ? 'insert' : null;
+      const id = run.del ?? run.ins ?? null;
       if (open && (open.kind !== kind || open.id !== id)) {
         out.push(open);
         open = null;
@@ -140,8 +159,9 @@ export function settle(model, change, accept) {
   const [middle, after] = splitRuns(rest, change.to - change.from);
   const keep = (change.kind === 'insert') === accept;
   const settled = keep ? middle.map((run) => {
-    const { ins: _i, del: _d, chgnote: _n, ...plain } = run;
-    return plain;
+    const { ins, del, chgnote: _n, ...plain } = run;
+    // A deletion refused gives back the insertion it stood on, still to be settled.
+    return ins && del ? { ...plain, ins } : plain;
   }) : [];
   model.setRuns(change.blockId, normaliseRuns([...before, ...settled, ...after]), change.itemIndex);
   model.dirty = true;
@@ -170,8 +190,8 @@ export function rejectButTrack(model, change) {
 export function noteChange(model, change, note) {
   for (const c of containers(model)) {
     const runs = runsAt(model, c);
-    if (!runs.some((run) => (run.ins ?? run.del) === change.id)) continue;
-    model.setRuns(c.blockId, normaliseRuns(runs.map((run) => ((run.ins ?? run.del) === change.id ? { ...run, chgnote: note || undefined } : run))), c.itemIndex);
+    if (!runs.some((run) => (run.del ?? run.ins) === change.id)) continue;
+    model.setRuns(c.blockId, normaliseRuns(runs.map((run) => ((run.del ?? run.ins) === change.id ? { ...run, chgnote: note || undefined } : run))), c.itemIndex);
   }
   model.dirty = true;
 }

@@ -13,15 +13,36 @@ export const DEFAULTS = {
   // View, Grid and Helplines: the grid shown over the slide, and guides while moving.
   showGrid: false,
   helplines: true,
+  gridFront: false,
+  // View, Snap Guides: the guides shown and in front, and what a move is drawn to.
+  showSnapGuides: true,
+  snapGuidesFront: true,
+  snapGuides: true,
+  snapBorders: false,
+  snapPoints: false,
+  snapMargins: false,
+  // View: the rulers, colour or greys on screen, and the bars shown.
+  rulers: false,
+  displayQuality: 'color',
+  toolbarStandard: true,
+  toolbarPresentation: true,
+  statusBar: true,
+  colorBar: false,
   showNotes: true,
   autoShrinkText: false,
   autosave: 'recovery',
   // The person's own shortcuts, by command.
   keyboard: {},
+  // Tools, Automatic Spell Checking: wavy lines under the words the dictionary does not know.
+  autoSpelling: true,
+  // Tools, AutoCorrect Options: what typing in a box puts right, and the replacement table.
+  autocorrect: {},
   // The dictionary the Spelling dialog starts with.
   spellLanguage: /^it\b/i.test(globalThis.navigator?.language ?? '') ? 'it-IT' : 'en-US',
   // The certificates of the authorities whose signatures the person trusts, in base64.
   trustedCertificates: [],
+  // The formula editor: what it shows, its zoom, My Formulas, its keys and the format new formulas take.
+  formulaEditor: {},
 };
 
 let current = { ...DEFAULTS };

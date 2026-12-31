@@ -4,20 +4,23 @@ import { findSensitive, REDACTED } from './core/sensitive.js';
 import { formatPart } from './paragraphs.js';
 import { normaliseTable } from './tables.js';
 
+/** The elements and the members of their groups. */
+export const deep = (elements) => (elements ?? []).flatMap((e) => [e, ...(e.kind === 'group' ? deep(e.children) : [])]);
+
 const textOf = (element) => (element.content ?? []).map((r) => r.text).join('');
 
 /** Marks what the finder flags on every slide: stretches of text boxes, whole table cells. How many. */
 export function autoRedactSlides(model, kinds, extra = []) {
   let count = 0;
-  for (const slide of model.slides) {
-    for (const element of slide.elements ?? []) {
+  for (const slide of [...model.slides, ...model.masters]) {
+    for (const element of deep(slide.elements)) {
       if (element.kind === 'text') {
         let content = element.content;
         for (const hit of findSensitive(textOf(element), kinds, extra)) {
           content = formatPart(content, hit.from, hit.to, 'redact', true);
           count += 1;
         }
-        if (content !== element.content) model.setContent(slide.id, element.id, content, element.paras ?? null);
+        if (content !== element.content) element.content = content;
       } else if (element.kind === 'table') {
         element.cells.forEach((row, r) => row.forEach((cell, c) => {
           if (findSensitive(cell, kinds, extra).length === 0) return;
@@ -56,10 +59,12 @@ function cleanRuns(runs) {
 /** The copy to share: covered text and cells replaced, speaker notes and comments left out. The presentation is not changed. */
 export function redactedPresentation(json) {
   const copy = structuredClone(json);
-  for (const slide of copy.slides ?? []) {
-    slide.notes = '';
+  // An earlier version of the file holds what is covered here in full.
+  delete copy.versions;
+  for (const slide of [...(copy.slides ?? []), ...(copy.masters ?? [])]) {
+    if ('notes' in slide) slide.notes = '';
     delete slide.comments;
-    for (const element of slide.elements ?? []) {
+    for (const element of deep(slide.elements)) {
       if (element.kind === 'text') element.content = cleanRuns(element.content);
       if (element.kind === 'table') {
         for (const key of element.redact ?? []) {
@@ -89,7 +94,7 @@ export function toggleCells(element, area) {
   return true;
 }
 
-export const redactedCount = (model) => model.slides.reduce((sum, slide) => sum + (slide.elements ?? []).reduce((n, e) => {
+export const redactedCount = (model) => [...model.slides, ...model.masters].reduce((sum, slide) => sum + deep(slide.elements).reduce((n, e) => {
   if (e.kind === 'table') return n + (e.redact?.length ?? 0);
   if (e.kind === 'text') return n + (e.content ?? []).filter((r) => r.redact).length;
   return n;

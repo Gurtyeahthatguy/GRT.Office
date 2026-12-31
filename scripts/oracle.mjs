@@ -43,8 +43,7 @@ export function writeBlock(block, target) {
   execFileSync(join(examples, 'write-block'), [file, target]);
 }
 
-export function readBlock(packageFile) {
-  const file = `${packageFile}.block`;
+export function readBlock(packageFile, file = `${packageFile}.block`) {
   execFileSync(join(examples, 'read-block'), [packageFile, file]);
   return readFileSync(file);
 }
@@ -56,12 +55,12 @@ const profile = join(tmpdir(), `grt-oracle-profile-${process.pid}`);
  * @param {string} source
  * @param {string} filter such as "odt", "docx:MS Word 2007 XML" or "pdf"
  */
-export function convert(source, filter, outDir = null) {
+export function convert(source, filter, outDir = null, inFilter = null) {
   const out = outDir ?? scratch();
   mkdirSync(out, { recursive: true });
   const result = spawnSync('soffice', [
     `-env:UserInstallation=file://${profile}`,
-    '--headless', '--norestore', '--convert-to', filter, '--outdir', out, source,
+    '--headless', '--norestore', ...(inFilter ? [`--infilter=${inFilter}`] : []), '--convert-to', filter, '--outdir', out, source,
     // English number formats, as Grid writes them, whatever language this computer speaks.
   ], { encoding: 'utf8', timeout: 60000, env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' } });
   const extension = filter.split(':')[0];

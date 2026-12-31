@@ -2,12 +2,31 @@
 
 import * as pdfjs from '../vendor/pdf.mjs';
 import { folderUrl } from './assets.js';
+import { textOf, hasWords } from './text.js';
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL('../vendor/pdf.worker.mjs', import.meta.url).href;
 
 const CMAP_URL = folderUrl('../vendor/cmaps/');
 const STANDARD_FONTS_URL = folderUrl('../vendor/standard_fonts/');
 const WASM_URL = folderUrl('../vendor/wasm/');
+
+/**
+ * Lets at most `count` page drawings run at once, the urgent ones first: each decodes the page's pictures,
+ * which for a scan are tens of megabytes, and twenty at once would take gigabytes.
+ */
+export function limiter(count) {
+  let running = 0;
+  const waiting = [];
+  const next = () => {
+    if (running >= count || !waiting.length) return;
+    running += 1;
+    waiting.shift()();
+  };
+  return async (job, urgent = false) => {
+    await new Promise((resolve) => { if (urgent) waiting.unshift(resolve); else waiting.push(resolve); next(); });
+    try { return await job(); } finally { running -= 1; next(); }
+  };
+}
 
 /** How much memory the canvas cache may hold. */
 function canvasBudgetBytes() {
@@ -33,6 +52,8 @@ export class Viewer {
     this.pageElements = [];       // one per visible page, in view order.
     this.rendered = new Map();    // viewIndex → {canvas, bytes}.
     this.renderTasks = new Map(); // viewIndex → RenderTask.
+    this.queued = new Set();      // viewIndex waiting for its turn to be drawn.
+    this.drawing = limiter(2);    // shared with the thumbnails.
     this.currentPage = 0;
     this.onPageChange = () => {};
 
@@ -69,11 +90,8 @@ export class Viewer {
     for (const kind of ['wheel', 'pointerdown']) container.addEventListener(kind, () => { this.wanted = null; }, { passive: true });
   }
 
-  /**
-   * Parses a PDF and remembers it under a source id.
-   * @returns {Promise<number>} page count
-   */
-  async addSource(sourceId, bytes) {
+  /** Parses a PDF without touching what is on screen. */
+  async load(bytes) {
     const task = pdfjs.getDocument({
       data: bytes.slice(0),
       cMapUrl: CMAP_URL,
@@ -84,13 +102,28 @@ export class Viewer {
       disableAutoFetch: true,
       disableStream: true,
       isEvalSupported: false,
+      // WebKitGTK gives a large picture back black when it passes through an OffscreenCanvas and the page is enlarged.
+      isOffscreenCanvasSupported: false,
       wasmUrl: WASM_URL,
       // Forms are drawn, never XFA scripts run.
       enableXfa: false,
     });
-    const doc = await task.promise;
+    return task.promise;
+  }
+
+  /** Remembers a parsed PDF under a source id, in place of one that had it: an append undone gives its id to the next. */
+  adopt(sourceId, doc) {
+    for (const key of [...this.dims.keys()]) if (key.startsWith(`${sourceId}:`)) this.dims.delete(key);
     this.docs.set(sourceId, doc);
     return doc.numPages;
+  }
+
+  /**
+   * Parses a PDF and remembers it under a source id.
+   * @returns {Promise<number>} page count
+   */
+  async addSource(sourceId, bytes) {
+    return this.adopt(sourceId, await this.load(bytes));
   }
 
   /** Frees every PDF.js resource. */
@@ -138,6 +171,7 @@ export class Viewer {
   /** Rebuilds the page list from the model. */
   async layout(model) {
     this.model = model;
+    this.container.style.setProperty('--page-scale', String(this.scale));
     const plan = model.buildPlan();
     await this.measure(plan);
 
@@ -225,8 +259,20 @@ export class Viewer {
   }
 
   async renderPage(viewIndex) {
-    if (this.rendered.has(viewIndex) || this.renderTasks.has(viewIndex)) return;
+    if (this.rendered.has(viewIndex) || this.renderTasks.has(viewIndex) || this.queued.has(viewIndex)) return;
+    const element = this.pageElements[viewIndex];
+    this.queued.add(viewIndex);
+    try {
+      await this.drawing(() => this.drawPage(viewIndex), true);
+    } finally {
+      this.queued.delete(viewIndex);
+    }
+    // Laid out again while it was being drawn, as a zoom does: the new page asked for its picture meanwhile and was turned away.
+    const now = this.pageElements[viewIndex];
+    if (now && now !== element && !this.rendered.has(viewIndex)) await this.renderPage(viewIndex);
+  }
 
+  async drawPage(viewIndex) {
     const element = this.pageElements[viewIndex];
     const step = this.model?.buildPlan()[viewIndex];
     if (!element || !step) return;
@@ -263,6 +309,8 @@ export class Viewer {
       return;
     } finally {
       this.renderTasks.delete(viewIndex);
+      // The canvas keeps the picture: pdf.js need not keep the page's decoded images too, which for a scan are large.
+      page.cleanup();
     }
 
     // The page may have been rebuilt underneath us while rendering.
@@ -399,8 +447,7 @@ export class Viewer {
    * @returns {Promise<number[]>} view indices, in order
    */
   async findText(query, model) {
-    const needle = query.trim().toLowerCase();
-    if (!needle) return [];
+    if (!query.trim()) return [];
 
     const plan = model.buildPlan();
     const hits = [];
@@ -411,8 +458,7 @@ export class Viewer {
       if (!doc) continue;
       const page = await doc.getPage(step.originalIndex + 1);
       const content = await page.getTextContent();
-      const text = content.items.map((item) => item.str ?? '').join(' ');
-      if (text.toLowerCase().includes(needle)) hits.push(viewIndex);
+      if (hasWords(textOf(content), query)) hits.push(viewIndex);
     }
 
     return hits;

@@ -2,6 +2,7 @@
 
 import { NS, kids, kid, tag, xmlDocument } from '../xml.js';
 import { relationships, readPart } from './ooxml.js';
+import { cellAt, putCell } from './cell-map.js';
 
 const S = NS.s;
 const NOTE_LIMIT = 100_000;
@@ -34,7 +35,7 @@ export function readXlsxComments(pkg, sheetPart, cells, losses) {
       const text = [...(kid(comment, S, 'text')?.getElementsByTagNameNS(S, 't') ?? [])].map((t) => t.textContent).join('').slice(0, NOTE_LIMIT);
       if (text.trim() === '') continue;
       const at = `${row},${col}`;
-      cells[at] = { ...(cells[at] ?? {}), n: text };
+      putCell(cells, at, { ...(cellAt(cells, at) ?? {}), n: text });
     }
   }
 }

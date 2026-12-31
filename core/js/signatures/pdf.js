@@ -1,7 +1,7 @@
 /** Digital signatures in PDF files: each signature's byte ranges digested and its CMS checked. */
 
 import { fromHex } from './asn1.js';
-import { verifyCms } from './crypto.js';
+import { verifyCms, digest } from './crypto.js';
 
 const LATIN1 = new TextDecoder('latin1');
 const MAX_SIGNATURES = 50;
@@ -44,15 +44,21 @@ export async function verifyPdfSignatures(bytes, trusted = []) {
     const signed = new Uint8Array(b + d);
     signed.set(bytes.subarray(0, b), 0);
     signed.set(bytes.subarray(c, c + d), b);
-    const dictionary = text.slice(Math.max(0, match.index - 4000), match.index + 4000);
+    // Its own dictionary only, without the contents, which may stand between the ranges and the kind.
+    const start = Math.max(0, text.lastIndexOf(' obj', Math.min(match.index, b)));
+    const end = text.indexOf('endobj', Math.max(match.index, c));
+    const dictionary = text.slice(start, b) + text.slice(c, end < 0 ? c + 4000 : end);
     const subFilter = /\/SubFilter\s*\/([\w.]+)/.exec(dictionary)?.[1] ?? 'adbe.pkcs7.detached';
     // The signature covers the whole file only when its last range reaches the end; later changes are named.
     const whole = c + d === bytes.length || /^\s*%%EOF\s*$/.test(text.slice(c + d));
     try {
       if (subFilter === 'adbe.x509.rsa_sha1') throw new Error('signatures of the old adbe.x509.rsa_sha1 kind are not checked');
-      const results = await verifyCms(trimDer(der), subFilter === 'adbe.pkcs7.sha1' ? null : signed, trusted);
+      // The oldest kind signs a digest of the document, carried inside the signature: it must be the digest of this one.
+      const results = subFilter === 'adbe.pkcs7.sha1'
+        ? await verifyCms(trimDer(der), null, trusted, await digest('SHA-1', signed))
+        : await verifyCms(trimDer(der), signed, trusted);
       for (const r of results) {
-        out.push({ ...r, whole, problems: [...r.problems, ...(whole ? [] : ['the file was changed after this signature, by a later revision'])] });
+        out.push({ ...r, whole, problems: [...r.problems, ...(subFilter === 'adbe.pkcs7.sha1' && !r.problems.some((p) => /SHA-1/.test(p)) ? ['the signature uses SHA-1, which is no longer safe'] : []), ...(whole ? [] : ['the file was changed after this signature, by a later revision'])] });
       }
     } catch (error) {
       out.push({ signer: null, intact: false, trusted: false, whole, signingTime: null, problems: [String(error.message ?? error)] });
@@ -63,7 +69,8 @@ export async function verifyPdfSignatures(bytes, trusted = []) {
 
 /** The DER value without the zeros the gap is padded with. */
 function trimDer(bytes) {
-  if (bytes[0] !== 0x30) return bytes;
+  // A value of unknown length ends itself, and the parser stops there.
+  if (bytes[0] !== 0x30 || bytes[1] === 0x80) return bytes;
   let length = bytes[1];
   let header = 2;
   if (length & 0x80) {

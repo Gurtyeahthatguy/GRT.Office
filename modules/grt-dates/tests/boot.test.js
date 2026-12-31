@@ -382,3 +382,48 @@ describe('printing', () => {
     await until(() => !preview());
   });
 });
+
+describe('quick add', () => {
+  const box = () => document.getElementById('quick-add');
+  const type = (text) => {
+    box().value = text;
+    box().dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  };
+  const open = () => !document.getElementById('overlay').classList.contains('hidden');
+  const written = () => calls().filter((c) => c.command === 'write_file_atomic')
+    .map((c) => new TextDecoder().decode(c.payload)).join('\n');
+
+  it('shows what it understood and adds the event only when told to', async () => {
+    type('Dentist check tomorrow at 15:30 for 45 minutes');
+    await until(open);
+    expect(document.getElementById('panel-title').textContent).toBe('Add this event?');
+    const body = document.getElementById('panel-body').textContent;
+    expect(body).toContain('Dentist check');
+    expect(body).toContain('15:30 to 16:15');
+    expect(body).toMatch(/Understood: "tomorrow" as .*; "at 15:30" as 15:30; "for 45 minutes" as 45 minutes/);
+    expect(commands()).not.toContain('write_file_atomic');
+
+    document.querySelector('[data-choice="add"]').click();
+    await until(() => commands().includes('write_file_atomic'));
+    expect(written()).toContain('SUMMARY:Dentist check');
+    expect(box().value).toBe('');
+  });
+
+  it('CANARY: a cancelled line is kept in its box and nothing is written', async () => {
+    type('cena venerdì alle 20');
+    await until(open);
+    document.querySelector('[data-choice="cancel"]').click();
+    await until(() => !open());
+    for (let i = 0; i < 5; i += 1) await settle();
+    expect(commands()).not.toContain('write_file_atomic');
+    expect(box().value).toBe('cena venerdì alle 20');
+  });
+
+  it('escapes the title it shows', async () => {
+    type('<img src=x onerror=alert(1)> tomorrow');
+    await until(open);
+    expect(document.querySelector('#panel-body img')).toBeNull();
+    expect(document.querySelector('.quick-title').textContent).toBe('<img src=x onerror=alert(1)>');
+    document.querySelector('[data-choice="cancel"]').click();
+  });
+});

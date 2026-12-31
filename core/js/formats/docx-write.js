@@ -2,9 +2,12 @@
 
 import { NS, tag, xmlDocument } from '../xml.js';
 import { fromMm } from '../units.js';
-import { pageDimensions, DEFAULT_PAGE, normaliseRunning, normaliseHeadingNumbers, normaliseNoteSettings } from '../editor/model.js';
+import { pageDimensions, DEFAULT_PAGE, normaliseRunning, normaliseHeadingNumbers, normaliseNoteSettings, cellPieces, withoutTables } from '../editor/model.js';
+import { contentShown } from '../editor/content-controls.js';
 import { writeDocxDrawing } from './docx-drawings.js';
 import { documentFields, runListsOf, referenceText } from '../editor/fields.js';
+import { fieldText } from '../editor/doc-fields.js';
+import { withTheme } from '../color-themes.js';
 import { ooxmlChartPart, OOXML_CHART_TYPE, REL_CHART, C as CHART } from './chart-object.js';
 import { mathmlToOmml, OMML } from './math-ml.js';
 import { Losses } from '../losses.js';
@@ -53,7 +56,7 @@ const twipsFromPt = (pt) => String(Math.round(pt * 20));
 const ALIGN = { left: 'left', center: 'center', right: 'right', justify: 'both' };
 
 /** A bookmark name Word accepts: letters, digits and underscores, at most forty. */
-const bookmarkName = (name) => String(name).replace(/[^A-Za-z0-9_]/g, '_').replace(/^(\d)/, '_$1').slice(0, 40);
+const bookmarkName = (name) => String(name).replace(/[^\p{L}\p{N}_]/gu, '_').replace(/^(\p{N})/u, '_$1').slice(0, 40);
 const refName = (id) => bookmarkName(`_Ref_${id}`);
 
 /** A complex field: the instruction, then the text it shows until Word or LibreOffice updates it. */
@@ -74,7 +77,9 @@ function complexField(instr, shown, props = null) {
  * @returns {{entries: object[], losses: Losses}}
  */
 export function writeDocx(document, images = new Map()) {
-  return new WordWriter(document, images).write();
+  const writer = new WordWriter(withTheme(document), images);
+  if (document.theme) writer.losses.add('The document theme, its colours written into the titles and headings');
+  return writer.write();
 }
 
 class WordWriter {
@@ -82,6 +87,7 @@ class WordWriter {
     this.doc = document;
     this.images = images;
     this.losses = new Losses();
+    if (document.versions?.length) this.losses.add('Versions, which Word documents do not hold');
     this.page = { ...DEFAULT_PAGE, ...(document.page ?? {}), running: normaliseRunning(document.page?.running) };
     this.styles = document.styles ?? {};
     this.headingNumbers = normaliseHeadingNumbers(document.headingNumbers);
@@ -111,13 +117,19 @@ class WordWriter {
   }
 
   write() {
-    this.fields = documentFields({ blocks: this.doc.blocks });
+    this.fields = documentFields({ blocks: this.doc.blocks, userFields: this.doc.userFields });
     // A file written from the working document holds the covered text in full; only the redacted export leaves it out.
     if (this.doc.blocks.some((block) => [...runListsOf(block)].some(({ runs }) => runs.some((run) => run.redact)))) {
       this.losses.add('Text marked to be covered, written in full: File, Export Redacted makes a copy without it');
     }
     this.commentRanges = new Set();
-    for (const block of this.doc.blocks) for (const { runs } of runListsOf(block)) for (const run of runs) if (run.cmt) this.commentRanges.add(run.cmt);
+    // How many stretches of each comment are still to write, so it goes on over the paragraphs it covers.
+    this.commentLeft = new Map();
+    for (const block of this.doc.blocks) for (const { runs } of runListsOf(block)) for (const run of runs) {
+      if (!run.cmt) continue;
+      this.commentRanges.add(run.cmt);
+      if (run.text && !run.object) this.commentLeft.set(run.cmt, (this.commentLeft.get(run.cmt) ?? 0) + 1);
+    }
     this.headingTargets = new Set();
     for (const block of this.doc.blocks) {
       for (const { runs } of runListsOf(block)) {
@@ -134,9 +146,34 @@ class WordWriter {
     const onPages = this.textDrawings.filter((o) => o.anchor?.type === 'page' || ((o.anchor?.type === 'paragraph' || o.anchor?.type === 'char') && !known.has(o.anchor.block)));
     if (onPages.some((o) => o.anchor?.type === 'page' && (o.anchor.page ?? 1) > 1)) this.losses.add('Drawings anchored to pages after the first, put on the first page');
     let first = true;
+    // Sections ending in the middle, which take the header and footer references once those are known.
+    this.midSections = [];
+    // The number the open section's pages start from, when a page break numbers them afresh, and how it starts.
+    let numbered = null;
+    let opening = 'continuous';
+    // Whether the open section has nothing in it yet, begun by a mark of columns.
+    let empty = false;
     for (const block of this.doc.blocks) {
       if (block.kind !== 'section') {
-        const written = this.block(block);
+        // Word numbers pages afresh only from a section: one ends before the block, and the next starts on a new page.
+        const restart = block.breakBefore === true && block.pageNumber ? block.pageNumber : null;
+        if (restart && body.length && !empty) this.endSectionIn(body, this.sectionBreak(columns, gap, { type: opening, start: numbered }));
+        if (restart) {
+          numbered = restart;
+          opening = 'nextPage';
+        }
+        empty = false;
+        const written = this.block(restart ? { ...block, breakBefore: false } : block);
+        // A column break opens the block's paragraph; before a table, which has no break of its own, it closes the paragraph before.
+        const breakRun = block.breakBefore === 'column' ? 'column' : block.breakBefore === true && !restart && written[0]?.name !== 'w:p' && body.length ? 'page' : null;
+        if (breakRun) {
+          const run = tag('w:r', {}, tag('w:br', { 'w:type': breakRun }));
+          const paragraph = written[0]?.name === 'w:p' ? written[0] : null;
+          const before = body[body.length - 1]?.name === 'w:p' ? body[body.length - 1] : null;
+          if (paragraph) paragraph.children.splice(paragraph.children[0]?.name === 'w:pPr' ? 1 : 0, 0, run);
+          else if (before) before.children.push(run);
+          else written.unshift(tag('w:p', {}, run));
+        }
         const anchored = [...(first ? onPages.map((o) => (o.anchor?.type === 'page' ? o : { ...o, anchor: { type: 'page', page: 1 } })) : []),
           ...this.textDrawings.filter((o) => (o.anchor?.type === 'paragraph' || o.anchor?.type === 'char') && o.anchor.block === block.id)];
         if (anchored.length) {
@@ -151,11 +188,20 @@ class WordWriter {
         body.push(...written);
         continue;
       }
-      body.push(tag('w:p', {}, tag('w:pPr', {}, this.sectionBreak(columns, gap))));
+      const ending = this.sectionBreak(columns, gap, { type: opening, start: numbered });
+      this.midSections.push(ending);
+      body.push(tag('w:p', {}, tag('w:pPr', {}, ending)));
+      numbered = null;
+      opening = 'continuous';
+      empty = true;
       columns = block.columns ?? 1;
       gap = block.gap ?? 6;
     }
+    // A comment whose last text was not written still has to end somewhere.
+    if (this.openComment) body.push(tag('w:p', {}, this.closeComment()));
     this.lastColumns = sections ? { columns, gap } : null;
+    this.lastNumbered = numbered;
+    this.lastOpening = this.midSections.length ? opening : null;
     for (const [list, part] of [[this.footnotes, 'footnotes'], [this.endnotes, 'endnotes']]) {
       if (list.length === 0) continue;
       const one = part.slice(0, -1);
@@ -180,7 +226,7 @@ class WordWriter {
       this.rels.push({ id: `rId${this.rels.length + 1}`, type: REL_COMMENTS_EXTENDED, target: 'commentsExtended.xml' });
     }
     const documentXml = xmlDocument(tag('w:document', {
-      'xmlns:w': NS.w, 'xmlns:r': NS.r, 'xmlns:wp': NS.wp, 'xmlns:a': NS.a, 'xmlns:pic': NS.pic, 'xmlns:m': OMML,
+      'xmlns:w': NS.w, 'xmlns:r': NS.r, 'xmlns:wp': NS.wp, 'xmlns:a': NS.a, 'xmlns:pic': NS.pic, 'xmlns:m': OMML, 'xmlns:w14': W14,
       ...(this.textDrawings.length ? { 'xmlns:wps': 'http://schemas.microsoft.com/office/word/2010/wordprocessingShape', 'xmlns:wpg': 'http://schemas.microsoft.com/office/word/2010/wordprocessingGroup' } : {}),
     }, tag('w:body', {}, body, section)));
 
@@ -396,19 +442,28 @@ class WordWriter {
     const landscape = this.page.orientation === 'landscape';
     const m = this.page.margins;
     const running = this.page.running;
+    // A title page at the start is Word's different first page; title pages further on are not Word's.
+    const titles = this.doc.blocks.filter((b, i) => b.titlePage && (i === 0 || b.breakBefore === true));
+    const titleFirst = titles.length === 1 && titles[0] === this.doc.blocks[0];
+    if (titles.length && !titleFirst) this.losses.add('Title pages after the first, written as plain pages');
+    const firstDifferent = running.firstDifferent || titleFirst;
+    if (this.page.watermark) this.losses.add('The watermark, which GRT writes only in OpenDocument files');
     const references = [];
     for (const part of ['header', 'footer']) {
       const slots = running[part];
-      const any = slots.default || (running.evenDifferent && slots.even) || (running.firstDifferent && slots.first);
+      const any = slots.default || (running.evenDifferent && slots.even) || (firstDifferent && slots.first);
       if (!any) continue;
       references.push(this.band(part, 'default', slots.default));
       if (running.evenDifferent) references.push(this.band(part, 'even', slots.even));
-      if (running.firstDifferent) references.push(this.band(part, 'first', slots.first));
+      if (firstDifferent) references.push(this.band(part, 'first', slots.first));
     }
+    // Every section shows the same header and footer; only the first page of the document is its first page.
+    for (const section of this.midSections) section.children.unshift(...references);
+    if (firstDifferent && this.midSections.length) this.midSections[0].children.push(tag('w:titlePg', {}));
     return tag('w:sectPr', {},
       references,
       this.notesPr(),
-      this.lastColumns ? tag('w:type', { 'w:val': 'continuous' }) : null,
+      this.lastOpening === 'continuous' || (!this.lastOpening && this.lastColumns) ? tag('w:type', { 'w:val': 'continuous' }) : null,
       tag('w:pgSz', {
         'w:w': twips(landscape ? size.h : size.w),
         'w:h': twips(landscape ? size.w : size.h),
@@ -418,19 +473,46 @@ class WordWriter {
         'w:top': twips(m.top), 'w:right': twips(m.right), 'w:bottom': twips(m.bottom), 'w:left': twips(m.left),
         'w:header': twips(m.top * 0.4), 'w:footer': twips(m.bottom * 0.4), 'w:gutter': '0',
       }),
+      this.lineNumbers(),
+      this.lastNumbered ? tag('w:pgNumType', { 'w:start': String(this.lastNumbered) }) : null,
       this.lastColumns ? tag('w:cols', { 'w:num': String(this.lastColumns.columns), 'w:space': twips(this.lastColumns.gap) }) : null,
-      running.firstDifferent ? tag('w:titlePg', {}) : null);
+      firstDifferent && !this.midSections.length ? tag('w:titlePg', {}) : null);
+  }
+
+  /** Ends a section at the last paragraph written, or in an empty one when the last is a table. */
+  endSectionIn(body, sectPr) {
+    this.midSections.push(sectPr);
+    const last = body[body.length - 1];
+    const pPr = last?.name === 'w:p' ? last.children.find((c) => c?.name === 'w:pPr') : null;
+    if (last?.name === 'w:p' && !pPr?.children.some((c) => c?.name === 'w:sectPr')) {
+      if (pPr) pPr.children.push(sectPr);
+      else last.children.unshift(tag('w:pPr', {}, sectPr));
+      return;
+    }
+    body.push(tag('w:p', {}, tag('w:pPr', {}, sectPr)));
+  }
+
+  /** Tools › Line Numbering as Word keeps it in every section; Word numbers on the left and shows no separators. */
+  lineNumbers() {
+    const n = this.doc.lineNumbering;
+    if (!n) return null;
+    if (n.position !== 'left') this.losses.add('Line numbers on the right, inside or outside, which Word puts on the left');
+    if (n.separator) this.losses.add('Separators between line numbers, which Word does not show');
+    if (!n.countBlank) this.losses.add('Blank lines left out of the line count, which Word counts');
+    return tag('w:lnNumType', { 'w:countBy': String(n.every), 'w:distance': twips(n.distance), 'w:restart': n.restart ? 'newPage' : 'continuous' });
   }
 
   /** The properties of a section that ends in the middle of the document: the page as the document's, and its columns. */
-  sectionBreak(columns, gap) {
+  sectionBreak(columns, gap, { type = 'continuous', start = null } = {}) {
     const size = pageDimensions(this.page);
     const landscape = this.page.orientation === 'landscape';
     const m = this.page.margins;
     return tag('w:sectPr', {},
-      tag('w:type', { 'w:val': 'continuous' }),
+      tag('w:type', { 'w:val': type }),
       tag('w:pgSz', { 'w:w': twips(landscape ? size.h : size.w), 'w:h': twips(landscape ? size.w : size.h), 'w:orient': landscape ? 'landscape' : null }),
       tag('w:pgMar', { 'w:top': twips(m.top), 'w:right': twips(m.right), 'w:bottom': twips(m.bottom), 'w:left': twips(m.left), 'w:header': twips(m.top * 0.4), 'w:footer': twips(m.bottom * 0.4), 'w:gutter': '0' }),
+      this.lineNumbers(),
+      start ? tag('w:pgNumType', { 'w:start': String(start) }) : null,
       tag('w:cols', { 'w:num': String(columns), 'w:space': twips(gap) }));
   }
 
@@ -515,10 +597,11 @@ class WordWriter {
   }
 
   /** A table across the text column, its columns in proportion, merged cells as Word spans them. */
-  table(block) {
+  table(block, width = null) {
     const size = pageDimensions(this.page);
     const landscape = this.page.orientation === 'landscape';
-    const content = (landscape ? size.h : size.w) - this.page.margins.left - this.page.margins.right;
+    // A table inside a cell is as wide as the cell, less its margins.
+    const content = width ?? (landscape ? size.h : size.w) - this.page.margins.left - this.page.margins.right;
     const cols = block.rows[0]?.cells.length ?? 1;
     const total = block.widths.reduce((a, b) => a + b, 0) || cols;
     const widths = block.widths.map((w) => Math.round(fromMm((content * w) / total, 'twip')));
@@ -536,7 +619,14 @@ class WordWriter {
           return tag('w:tc', {}, tag('w:tcPr', {}, tag('w:tcW', { 'w:w': String(widths.slice(c, c + span).reduce((a, b) => a + b, 0)), 'w:type': 'dxa' }),
             span > 1 ? tag('w:gridSpan', { 'w:val': String(span) }) : null, tag('w:vMerge', {})), tag('w:p', {}));
         }
+        if (cell.formula) this.losses.add('Table formulas, kept as the numbers they showed');
+        if (cell.protect) this.losses.add('Protected table cells, which Word documents do not protect');
         const span = cell.colspan ?? 1;
+        // The cell's paragraphs and the tables inside it in their places; Word wants a paragraph last.
+        const pieces = cellPieces(row.header ? cell.runs.map((run) => (run.object ? run : { ...run, bold: true })) : cell.runs);
+        const cellMm = (content * block.widths.slice(c, c + span).reduce((a, b) => a + b, 0)) / total;
+        const body = pieces.map((piece) => (piece.table ? this.table(piece.table, Math.max(5, cellMm - 3.8)) : this.paragraph('Normal', { align: cell.align ?? 'left' }, this.runs(piece.runs))));
+        if (pieces[pieces.length - 1]?.table) body.push(tag('w:p', {}));
         return tag('w:tc', {},
           tag('w:tcPr', {},
             tag('w:tcW', { 'w:w': String(widths.slice(c, c + span).reduce((a, b) => a + b, 0)), 'w:type': 'dxa' }),
@@ -544,7 +634,7 @@ class WordWriter {
             cell.rowspan > 1 ? tag('w:vMerge', { 'w:val': 'restart' }) : null,
             cell.bg ? tag('w:shd', { 'w:val': 'clear', 'w:color': 'auto', 'w:fill': cell.bg.replace('#', '').toUpperCase() }) : null,
             cell.valign ? tag('w:vAlign', { 'w:val': cell.valign === 'middle' ? 'center' : cell.valign }) : null),
-          this.paragraph('Normal', { align: cell.align ?? 'left' }, this.runs(row.header ? cell.runs.map((run) => ({ ...run, bold: true })) : cell.runs)));
+          body);
       })));
     return tag('w:tbl', {},
       tag('w:tblPr', {},
@@ -596,6 +686,41 @@ class WordWriter {
   object(run) {
     const object = run.object;
     switch (object.type) {
+      case 'ruby': {
+        // Word's guide stands over the base text only, at half the base's size.
+        if (object.position === 'below') this.losses.add('Phonetic guides below the text, put above it');
+        const base = Math.round((run.size ?? 11) * 2);
+        const align = { left: 'left', right: 'right', 'distribute-letter': 'distributeLetter', 'distribute-space': 'distributeSpace' }[object.align] ?? 'center';
+        return [tag('w:r', {}, tag('w:ruby', {},
+          tag('w:rubyPr', {}, tag('w:rubyAlign', { 'w:val': align }), tag('w:hps', { 'w:val': String(Math.max(2, Math.round(base / 2))) }),
+            tag('w:hpsRaise', { 'w:val': String(base) }), tag('w:hpsBaseText', { 'w:val': String(base) }), tag('w:lid', { 'w:val': 'ja-JP' })),
+          tag('w:rt', {}, tag('w:r', {}, tag('w:rPr', {}, tag('w:sz', { 'w:val': String(Math.max(2, Math.round(base / 2))) })), tag('w:t', { 'xml:space': 'preserve' }, object.text))),
+          tag('w:rubyBase', {}, tag('w:r', {}, tag('w:t', { 'xml:space': 'preserve' }, object.base)))))];
+      }
+      case 'content': {
+        // Form › Content Controls are Word's own: a w:sdt round the words, its kind in its properties.
+        const k = object.kind;
+        const hex = (ch) => ch.codePointAt(0).toString(16).toUpperCase();
+        const items = (object.items ?? []).map((item) => tag('w:listItem', { 'w:displayText': item.display, 'w:value': item.value }));
+        const kind = {
+          checkbox: () => tag('w14:checkbox', {}, tag('w14:checked', { 'w14:val': object.checked ? '1' : '0' }),
+            tag('w14:checkedState', { 'w14:val': hex(object.checkedChar), 'w14:font': 'MS Gothic' }), tag('w14:uncheckedState', { 'w14:val': hex(object.uncheckedChar), 'w14:font': 'MS Gothic' })),
+          combo: () => tag('w:comboBox', {}, items),
+          dropdown: () => tag('w:dropDownList', {}, items),
+          date: () => tag('w:date', { 'w:fullDate': object.date ? `${object.date}T00:00:00Z` : null }, tag('w:dateFormat', { 'w:val': object.format }), tag('w:lid', { 'w:val': 'en-GB' })),
+          plain: () => tag('w:text', {}),
+          picture: () => tag('w:picture', {}),
+        }[k]?.() ?? null;
+        const placeholder = object.placeholder || (!object.text && !['checkbox', 'picture'].includes(k));
+        const props = tag('w:sdtPr', {}, object.alias ? tag('w:alias', { 'w:val': object.alias }) : null, object.tag ? tag('w:tag', { 'w:val': object.tag }) : null,
+          tag('w:id', { 'w:val': String(100000 + (this.contentIds = (this.contentIds ?? 0) + 1)) }), placeholder ? tag('w:showingPlcHdr', {}) : null, kind);
+        let inner;
+        if (k === 'picture') {
+          const picture = object.resource ? this.drawingRun({ id: `cc-${object.resource}`, kind: 'image', resource: object.resource, x: 0, y: 0, w: object.w, h: object.h, rotation: 0, anchor: { type: 'as-char' } }) : null;
+          inner = picture ?? this.plainRunElement({ ...run, object: undefined, text: ' ' });
+        } else inner = this.plainRunElement({ ...run, object: undefined, text: contentShown(object) });
+        return [tag('w:sdt', {}, props, tag('w:sdtContent', {}, inner))];
+      }
       case 'merge':
         return complexField(`MERGEFIELD ${/\s/.test(object.name) ? `"${object.name}"` : object.name}`, `«${object.name}»`);
       case 'cite':
@@ -611,9 +736,9 @@ class WordWriter {
         });
         const starts = ids.map((id) => tag('w:commentRangeStart', { 'w:id': String(id) }));
         if (this.commentRanges.has(object.id)) {
-          this.closeComment();
+          const before = this.closeComment();
           this.openComment = { id: object.id, ids };
-          return starts;
+          return [...before, ...starts];
         }
         return [...starts, ...this.commentEnds(ids)];
       }
@@ -633,6 +758,7 @@ class WordWriter {
         return run ? [run] : [];
       }
       case 'math': {
+        if (object.format) this.losses.add('The fonts, sizes and spacing of formulas, which Word keeps with the text round them');
         const omml = object.mathml ? mathmlToOmml(object.mathml, !!object.display) : null;
         if (omml) return [omml];
         this.losses.add('Formulas Word cannot hold, kept as their TeX');
@@ -655,9 +781,16 @@ class WordWriter {
         return complexField(`REF ${target} \\h`, referenceText(object, this.fields));
       }
       case 'field': {
-        const instr = { page: 'PAGE', pages: 'NUMPAGES', date: 'DATE \\@ "yyyy-MM-dd"', time: 'TIME \\@ "HH:mm"', chapter: 'STYLEREF 1' }[object.field];
-        const shown = object.field === 'date' ? new Date().toISOString().slice(0, 10) : object.field === 'time' ? new Date().toTimeString().slice(0, 5) : '1';
-        return complexField(instr, shown);
+        const quote = (s) => String(s ?? '').replace(/"/g, "'");
+        const instr = {
+          page: 'PAGE', pages: 'NUMPAGES', date: 'DATE \\@ "yyyy-MM-dd"', time: 'TIME \\@ "HH:mm"', chapter: 'STYLEREF 1',
+          filename: 'FILENAME', words: 'NUMWORDS', characters: 'NUMCHARS', input: `FILLIN "${quote(object.hint)}" \\d "${quote(object.text)}"`,
+        }[object.field];
+        const shown = fieldText(object, this.fields.context) ?? '1';
+        if (instr) return complexField(instr, shown);
+        // Word has no field for these that reads the same, so the text they show goes in their place.
+        this.losses.add('Placeholders, input lists, conditions and user fields, kept as the text they show');
+        return shown ? [tag('w:r', {}, textPieces(shown))] : [];
       }
       case 'index': {
         const term = object.sub ? `${object.term}:${object.sub}` : object.term;
@@ -674,7 +807,7 @@ class WordWriter {
     return tag('w:p', {},
       tag('w:pPr', {},
         tag('w:pStyle', { 'w:val': styleId }),
-        block.breakBefore ? tag('w:pageBreakBefore', {}) : null,
+        block.breakBefore === true ? tag('w:pageBreakBefore', {}) : null,
         numbering,
         block.para && ['spaceBefore', 'spaceAfter', 'lineHeight'].some((f) => block.para[f] !== undefined) ? tag('w:spacing', {
           'w:before': block.para.spaceBefore !== undefined ? twipsFromPt(block.para.spaceBefore) : null,
@@ -682,7 +815,11 @@ class WordWriter {
           'w:line': block.para.lineHeight !== undefined ? String(Math.round((block.para.lineHeight / 1.15) * 240)) : null,
           'w:lineRule': block.para.lineHeight !== undefined ? 'auto' : null,
         }) : null,
-        block.para?.indent !== undefined ? tag('w:ind', { 'w:left': twipsFromPt(block.para.indent) })
+        block.para?.indent !== undefined || block.para?.firstLine !== undefined ? tag('w:ind', {
+          'w:left': block.para.indent !== undefined ? twipsFromPt(block.para.indent) : null,
+          'w:firstLine': block.para.firstLine >= 0 ? twipsFromPt(block.para.firstLine) : null,
+          'w:hanging': block.para.firstLine < 0 ? twipsFromPt(-block.para.firstLine) : null,
+        })
           : block.hangingAt ? tag('w:ind', { 'w:left': String(block.hangingAt) }) : null,
         block.align && block.align !== 'left' ? tag('w:jc', { 'w:val': ALIGN[block.align] }) : null),
       runs);
@@ -690,6 +827,10 @@ class WordWriter {
 
   /** One drawing of the text as a run holding its w:drawing. */
   drawingRun(o) {
+    if (o.imageMap?.length) this.losses.add('Image maps, which Word documents do not hold');
+    if (o.chain) this.losses.add('Linked frames, their text kept in the first frame');
+    if (o.kind === 'media') this.losses.add('Sounds and films, which GRT keeps only in OpenDocument files');
+    if (o.kind === 'control') { this.losses.add('Form controls, which GRT writes only in OpenDocument files; content controls go into Word documents'); return null; }
     const m = this.page.margins;
     const px = (mm) => (mm * 96) / 25.4;
     const drawing = writeDocxDrawing(o, {
@@ -712,6 +853,7 @@ class WordWriter {
   }
 
   image(block) {
+    if (block.imageMap?.length) this.losses.add('Image maps, which Word documents do not hold');
     const bytes = this.images.get(block.resource);
     if (!bytes) {
       this.losses.add('Pictures whose file was missing');
@@ -727,7 +869,7 @@ class WordWriter {
     const drawing = tag('w:r', {}, tag('w:drawing', {},
       tag('wp:inline', { distT: '0', distB: '0', distL: '0', distR: '0' },
         tag('wp:extent', { cx, cy }),
-        tag('wp:docPr', { id: String(this.drawings), name: `Picture ${this.drawings}` }),
+        tag('wp:docPr', { id: String(this.drawings), name: `Picture ${this.drawings}`, title: block.alt ?? null, descr: block.description ?? block.alt ?? null }),
         tag('a:graphic', {},
           tag('a:graphicData', { uri: 'http://schemas.openxmlformats.org/drawingml/2006/picture' },
             tag('pic:pic', {},
@@ -808,7 +950,9 @@ class WordWriter {
       }))));
   }
 
-  runs(runs, { comments = true } = {}) {
+  runs(given, { comments = true } = {}) {
+    // A table among runs outside a cell is written as its text; cells split at their tables before they get here.
+    const runs = withoutTables(given ?? []);
     const out = [];
     let link = null;
     // Runs with the same link go inside one hyperlink element.
@@ -829,6 +973,7 @@ class WordWriter {
         flush();
         out.push(...this.closeComment());
       }
+      if (comments && run.cmt && !run.object) this.commentLeft.set(run.cmt, (this.commentLeft.get(run.cmt) ?? 1) - 1);
       if (run.object) {
         flush();
         out.push(...this.object(run));
@@ -845,8 +990,8 @@ class WordWriter {
       }
     }
     flush();
-    // A comment's stretch ends with its paragraph at the latest, as one paragraph holds Word's reference.
-    if (comments) out.push(...this.closeComment());
+    // A comment goes on into the next paragraph while text of its own is left.
+    if (comments && this.openComment && !(this.commentLeft.get(this.openComment.id) > 0)) out.push(...this.closeComment());
     return out;
   }
 

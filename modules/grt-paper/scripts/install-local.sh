@@ -13,6 +13,8 @@ DESKTOP="$APP_DIR/org.grt.paper.desktop"
 if [[ "${1:-}" == "--remove" ]]; then
   rm -f "$BIN_DIR/grt-paper" "$DESKTOP"
   rm -f "$ICON_DIR"/*/apps/grt-paper.png
+  # An index that still lists the icons just removed hides the ones a package installs.
+  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -f -t "$ICON_DIR" 2>/dev/null || true
   command -v update-desktop-database >/dev/null 2>&1 && \
     update-desktop-database "$APP_DIR" 2>/dev/null
   echo "Removed. Settings, if any, are still at:"

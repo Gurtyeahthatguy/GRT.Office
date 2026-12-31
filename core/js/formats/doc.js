@@ -1,9 +1,15 @@
 /** Word 97 to 2003 documents (.doc): read into the editor's document, and written back from it. */
 
+import { blipPicture, isBlip } from './office-art-blip.js';
+import { metafileKind } from '../images/metafile-read.js';
 import { readCfb, writeCfb, isCfb } from './cfb.js';
-import { normaliseRuns, OBJECT } from '../editor/model.js';
+import { normaliseRuns, OBJECT, flattenNestedTables, withoutDeletions } from '../editor/model.js';
 import { Losses } from '../losses.js';
+import { documentFields, referenceText } from '../editor/fields.js';
+import { fieldText } from '../editor/doc-fields.js';
+import { contentShown } from '../editor/content-controls.js';
 import { greatest } from '../extent.js';
+import { readMathType } from './mathtype.js';
 
 const CP1252 = { 0x80: 0x20ac, 0x82: 0x201a, 0x83: 0x0192, 0x84: 0x201e, 0x85: 0x2026, 0x86: 0x2020, 0x87: 0x2021, 0x88: 0x02c6, 0x89: 0x2030, 0x8a: 0x0160, 0x8b: 0x2039, 0x8c: 0x0152, 0x8e: 0x017d, 0x91: 0x2018, 0x92: 0x2019, 0x93: 0x201c, 0x94: 0x201d, 0x95: 0x2022, 0x96: 0x2013, 0x97: 0x2014, 0x98: 0x02dc, 0x99: 0x2122, 0x9a: 0x0161, 0x9b: 0x203a, 0x9c: 0x0153, 0x9e: 0x017e, 0x9f: 0x0178 };
 /** Word's sixteen colours by their number. */
@@ -202,6 +208,9 @@ function readDocUnsafe(bytes) {
         case 0x0855: look.special = toggle(v, false); break;
         case 0x6a03: look.picture = word[o] | (word[o + 1] << 8) | (word[o + 2] << 16) | (word[o + 3] << 24); break;
         case 0x0806: look.data = toggle(v, false); break;
+        case 0x080a: look.ole = toggle(v, false); break;
+        case 0x0856: look.ole = toggle(v, false); break;
+        case 0x680e: look.objectAt = (word[o] | (word[o + 1] << 8) | (word[o + 2] << 16) | (word[o + 3] << 24)) >>> 0; break;
         case 0x0800: if (v) look.deleted = true; break;
         default: break;
       }
@@ -252,6 +261,19 @@ function readDocUnsafe(bytes) {
 
   // Pictures: the bytes of a PNG, JPEG or GIF in the picture's data, at the size it is shown.
   const images = new Map();
+  // A formula of Equation Editor 3: its OLE object kept in the object pool, under the number the character points to.
+  const formulaAt = (id) => {
+    if (id === undefined) return null;
+    const stream = streams.get(`ObjectPool/_${id >>> 0}/Equation Native`);
+    if (!stream) return null;
+    try {
+      const mathml = readMathType(stream);
+      return mathml ? { type: 'math', mathml } : null;
+    } catch {
+      losses.add('Formulas of MathType 5, kept as their picture');
+      return null;
+    }
+  };
   const pictureAt = (offset) => {
     if (offset < 0 || offset + 68 > data.length) return null;
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -261,6 +283,20 @@ function readDocUnsafe(bytes) {
     const dya = dv.getInt16(offset + 30, true);
     const mx = dv.getUint16(offset + 32, true) || 1000;
     const my = dv.getUint16(offset + 34, true) || 1000;
+    const size = { w: Math.max(1, Math.round((dxa * mx) / 1000 * PX_PER_TWIP)), h: Math.max(1, Math.round((dya * my) / 1000 * PX_PER_TWIP)) };
+    const keep = (bytesOf, extension) => {
+      const name = `resources/picture${images.size + 1}.${extension}`;
+      images.set(name, bytesOf);
+      return { resource: name, ...size };
+    };
+    // An old picture is a Windows metafile right after the header; a newer one is an OfficeArt record.
+    const mm = dv.getUint16(offset + 6, true);
+    if (mm !== 0x64 && mm !== 0x66 && metafileKind(data.subarray(offset + 68, end)) === 'wmf') return keep(data.slice(offset + 68, end), 'wmf');
+    for (let p = offset + 68; p < end - 8; p += 1) {
+      if (!isBlip(data, p)) continue;
+      const found = blipPicture(data, p, end);
+      if (found) return keep(found.bytes, found.extension);
+    }
     for (let p = offset + 68; p < end - 8; p += 1) {
       const png = data[p] === 0x89 && data[p + 1] === 0x50 && data[p + 2] === 0x4e && data[p + 3] === 0x47;
       const jpg = data[p] === 0xff && data[p + 1] === 0xd8 && data[p + 2] === 0xff;
@@ -346,11 +382,20 @@ function readDocUnsafe(bytes) {
     if (look.deleted) continue;
     const code = ch.charCodeAt(0);
     if (code === 0x13) { flushText(target()); fieldDepth += 1; fieldStack.push({ code: '', result: false }); continue; }
-    if (code === 0x14) { if (fieldStack.length) fieldStack[fieldStack.length - 1].result = true; continue; }
+    if (code === 0x14) {
+      const field = fieldStack[fieldStack.length - 1];
+      if (field) {
+        field.result = true;
+        // An embedded object's place is on the separator; what follows is only its picture.
+        if (look.ole && /^\s*EMBED\b/i.test(field.code)) field.formula = formulaAt(look.objectAt ?? look.picture);
+      }
+      continue;
+    }
     if (code === 0x15) {
       flushText(target());
       const field = fieldStack.pop();
       fieldDepth = Math.max(0, fieldDepth - 1);
+      if (field?.formula) { pushRun(target(), '', look, { object: field.formula }); continue; }
       const link = /HYPERLINK\s+"([^"]+)"/i.exec(field?.code ?? '');
       if (link && field.resultRuns) for (const r of field.resultRuns) { if (/^(https?:|mailto:)/i.test(link[1])) r.link = link[1]; target().push(r); }
       else if (field?.resultRuns) target().push(...field.resultRuns);
@@ -360,6 +405,9 @@ function readDocUnsafe(bytes) {
       const field = fieldStack[fieldStack.length - 1];
       if (!field.result) { field.code += ch; continue; }
       field.resultRuns ??= [];
+      if (field.formula) continue;
+      const formula = code === 0x01 && look.special && look.ole ? formulaAt(look.objectAt ?? look.picture) : null;
+      if (formula) { pushRun(field.resultRuns, '', look, { object: formula }); continue; }
       if (code >= 0x20 || code === 0x09) pushRun(field.resultRuns, ch, look);
       continue;
     }
@@ -396,6 +444,8 @@ function readDocUnsafe(bytes) {
       pushRun(target(), '', look, { object: { type: 'note', kind: note.kind, runs: [{ text: note.text }] } });
       continue;
     }
+    const formula = code === 0x01 && look.special && look.ole ? formulaAt(look.objectAt ?? look.picture) : null;
+    if (formula) { flushText(target()); pushRun(target(), '', look, { object: formula }); continue; }
     if (code === 0x01 && look.special && look.picture !== undefined) {
       flushText(target());
       const picture = pictureAt(look.picture);
@@ -458,9 +508,26 @@ function chpx(run) {
  * @param {Object} document the editor's document as stored
  * @returns {{bytes: Uint8Array, losses: Losses}}
  */
-export function writeDoc(document, { template = false } = {}) {
+export function writeDoc(given, { template = false } = {}) {
+  // A table inside a cell is kept as its text, which this format holds.
+  const { document, found: tablesInCells } = flattenNestedTables(withoutDeletions(given));
   const losses = new Losses();
+  if (tablesInCells) losses.add('Tables inside tables, kept as text');
   // The text, paragraph by paragraph, each with its properties; character runs with theirs.
+  const fields = documentFields({ ...document, path: null });
+  /** What an object reads as in the line; null when it shows nothing. */
+  const objectText = (object) => {
+    switch (object.type) {
+      case 'seq': return String(fields.seqs.get(object.id)?.number ?? '');
+      case 'ref': return object.show === 'page' ? null : referenceText(object, fields);
+      case 'merge': return `«${object.name}»`;
+      case 'cite': return `[${object.key}]`;
+      case 'ruby': return object.base;
+      case 'content': return object.kind === 'picture' ? null : contentShown(object);
+      case 'field': return ['page', 'pages'].includes(object.field) ? null : fieldText(object, fields.context) ?? '';
+      default: return null;
+    }
+  };
   const paras = [];
   const footnotes = [];
   const listParagraphs = [];
@@ -473,6 +540,11 @@ export function writeDoc(document, { template = false } = {}) {
         if (run.object.type === 'note') { losses.add('Endnotes, written as footnotes'); out.push({ text: '\u0002', note: run.object, look: { sup: true } }); continue; }
         if (run.object.type === 'comment') { losses.add('Comments, which this writer of Word 97 documents leaves out'); continue; }
         if (run.object.type === 'math') { losses.add('Formulas, written as their TeX'); out.push({ text: run.object.tex ?? '', look: {} }); continue; }
+        if (['bookmark', 'index'].includes(run.object.type)) { losses.add('Bookmarks and index entries'); continue; }
+        const text = objectText(run.object);
+        if (text === null) { losses.add('Page numbers and objects in the text, left out'); continue; }
+        losses.add('Fields, references and controls, written as the text they show');
+        if (text) out.push({ text: text.replace(/\n/g, '\u000b'), look: run });
         continue;
       }
       if (run.link) losses.add('Links, written as their text');
@@ -513,6 +585,12 @@ export function writeDoc(document, { template = false } = {}) {
         else if (!['section', 'toc', 'index'].includes(block.kind)) losses.add('Blocks of another program, left out');
     }
   }
+  const slots = document.page?.running;
+  if (slots && ['header', 'footer'].some((part) => Object.values(slots[part] ?? {}).some((slot) => slot?.text))) losses.add('Headers and footers');
+  const { size, orientation, margins } = document.page ?? {};
+  if ((size ?? 'A4') !== 'A4' || (orientation ?? 'portrait') !== 'portrait' || Object.values(margins ?? {}).some((m) => m !== 25) || (document.blocks ?? []).some((b) => b.kind === 'section')) losses.add('Page size, margins and columns');
+  if (document.page?.watermark) losses.add('The watermark');
+  if ((document.blocks ?? []).some((b) => b.kind === 'toc' || b.kind === 'index')) losses.add('Tables of contents and indexes');
   if (listParagraphs.length) losses.add('Lists, written as paragraphs with their bullets and numbers');
   if ((document.drawings ?? []).length) losses.add('Drawings, which this writer of Word 97 documents leaves out');
   if (!paras.length) paras.push({ runs: [], istd: 0 });
@@ -883,11 +961,11 @@ function readWord6(word) {
   return { document: { version: 1, type: 'paper', blocks: textBlocks(main.replace(/[\x01\x08]/g, ''), notes) }, images: new Map(), losses };
 }
 
-/** Word for Windows 2: a file of its own, its text in one run between fcMin and fcMac. */
+/** Word for Windows 1 and 2: a file of its own, its text in one run between fcMin and fcMac. */
 function readPlainWord(bytes) {
   if (bytes.length < 128) throw new Error('This is not a Word document');
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (v.getUint16(0, true) !== 0xa5db) throw new Error('This is not a Word document GRT knows');
+  if (v.getUint16(0, true) !== 0xa5db && v.getUint16(0, true) !== 0xa59b) throw new Error('This is not a Word document GRT knows');
   const losses = new Losses();
   const fcMin = v.getUint32(0x18, true);
   const fcMac = Math.min(bytes.length, v.getUint32(0x1c, true));
@@ -895,7 +973,7 @@ function readPlainWord(bytes) {
   const ccpText = v.getUint32(0x34, true);
   const end = ccpText > 0 && fcMin + ccpText <= fcMac ? fcMin + ccpText : fcMac;
   const text = ansi(bytes.subarray(fcMin, Math.min(end, fcMin + MAX_TEXT)));
-  losses.add('Looks of Word for Windows 2 documents: their text and paragraphs are read');
+  losses.add(`Looks of Word for Windows ${v.getUint16(0, true) === 0xa59b ? 1 : 2} documents: their text and paragraphs are read`);
   return { document: { version: 1, type: 'paper', blocks: textBlocks(text) }, images: new Map(), losses };
 }
 

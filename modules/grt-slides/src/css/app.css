@@ -31,6 +31,14 @@
   --page-shadow: rgba(0, 0, 0, 0.6);
 }
 
+:root[data-theme="contrast"] {
+  --page-shadow: rgba(255, 255, 255, 0.25);
+}
+
+:root[data-theme="solarized"] {
+  --page-shadow: rgba(0, 0, 0, 0.5);
+}
+
 html, body {
   margin: 0;
   height: 100%;
@@ -85,14 +93,14 @@ button {
 button:active:not(:disabled) { transform: translateY(1px); }
 
 button:disabled {
-  opacity: 0.4;
+  opacity: 0.6;
   cursor: default;
 }
 
 button.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--accent-text);
 }
 
 input[type="search"] {
@@ -231,7 +239,7 @@ input[type="search"] {
 .segmented button[aria-pressed="true"] {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--accent-text);
 }
 
 .form-grid {
@@ -319,7 +327,7 @@ input[type="search"] {
 .segmented button[aria-pressed="true"] {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--accent-text);
 }
 
 .form-grid {
@@ -542,6 +550,24 @@ input[type="search"] {
   .present-frame.t-slide { animation: none; }
 }
 
+/* A black or white screen, which B and W ask for, hides the slide. */
+.present-root[data-veil] * { visibility: hidden !important; }
+
+/* A line over the slide show, such as where a link leads. */
+.present-note {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  max-width: 80vw;
+  padding: 8px 14px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.8);
+  color: #fff;
+  font: 14px sans-serif;
+  z-index: 101;
+}
+
 /* Colour inputs in the design panel. */
 input[type="color"] {
   width: 44px;
@@ -583,7 +609,7 @@ input[type="color"] {
 .el.table td { overflow: hidden; }
 .el.table td.editing-cell { outline: 2px solid var(--accent); user-select: text; }
 
-.master-banner { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 5; padding: 6px 12px; border-radius: 6px; background: var(--accent, #1f6feb); color: #fff; font-size: 13px; display: flex; gap: 10px; align-items: center; }
+.master-banner { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 5; padding: 6px 12px; border-radius: 6px; background: var(--accent, #1f6feb); color: var(--accent-text); font-size: 13px; display: flex; gap: 10px; align-items: center; }
 .master-banner button { background: #fff; color: #111; border: none; border-radius: 4px; padding: 2px 10px; cursor: pointer; }
 #panel-body .chart-preview { height: 220px; margin-bottom: 10px; border: 1px solid var(--border, #ccc); border-radius: 4px; overflow: hidden; background: #fff; }
 #panel-body .formula-preview { min-height: 70px; display: flex; align-items: center; justify-content: center; margin-bottom: 10px; border: 1px solid var(--border, #ccc); border-radius: 4px; background: #fff; color: #111; padding: 6px; }
@@ -595,6 +621,8 @@ input[type="color"] {
 #panel-body .layout-option input:checked + .layout-sketch { border-color: var(--accent, #1f6feb); }
 #panel-body .layout-sketch i { position: absolute; background: #d8dee8; border-radius: 2px; }
 #panel-body .layout-sketch i.title { background: #9aa8bd; }
+/* A box of vertical text, drawn with its lines running down. */
+#panel-body .layout-sketch i.vertical { background-image: repeating-linear-gradient(90deg, transparent 0 4px, rgba(0, 0, 0, 0.18) 4px 6px); }
 #surface .el.text[data-placeholder]:empty::before, #surface .el.text[data-placeholder] > div:empty::before { content: attr(data-placeholder); color: rgba(127, 127, 127, 0.6); }
 
 /* The properties sidebar shares the right-hand column with the speaker notes. */
@@ -608,12 +636,83 @@ input[type="color"] {
 
 /* A paragraph being edited: its bullet or number drawn before it, outside the text. */
 .editing .para { position: relative; }
+/* A field shows its value and is one character of the text. */
+.editing .field { background: color-mix(in srgb, currentColor 14%, transparent); border-radius: 2px; }
+.editing .field::before { content: attr(data-shown); }
+.editing .field-char { display: none; }
 .editing .para[data-label]::before { content: attr(data-label); position: absolute; margin-left: -28px; }
 .el.table td.cell-chosen { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 .comment-mark { position: absolute; width: 44px; height: 36px; box-sizing: border-box; background: #ffe066; border: 2px solid #b8a000; border-radius: 4px; pointer-events: auto; cursor: pointer; }
 .redacted, td.redacted { background-color: #111 !important; color: #111 !important; }
 
-/* View, Grid and Helplines, Display Grid: dots every forty slide pixels, over the slide and under nothing pressable. */
-.surface.show-grid::after { content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 50;
+/* View, Grid and Helplines, Display Grid: dots every forty slide pixels, behind the objects, or over them with Grid to Front. */
+.surface.show-grid.grid-front::after, .surface.show-grid:not(.grid-front)::before { content: ''; position: absolute; inset: 0; pointer-events: none;
   background-image: radial-gradient(circle, rgba(90, 90, 90, 0.55) 1px, transparent 1.4px);
   background-size: calc(100% / 48) calc(100% / 27); background-position: calc(100% / -96) calc(100% / -54); }
+.surface.show-grid.grid-front::after { z-index: 50; }
+/* Snap guides behind the objects, when Snap Guides to Front is off. */
+#surface .under-layer { z-index: auto; }
+
+/* View, Color/Grayscale: greys or black and white on screen only. */
+.surface.quality-grayscale { filter: grayscale(1); }
+.surface.quality-bw { filter: grayscale(1) contrast(100); }
+
+/* View, Rulers: along the top and the left of the stage, over its margin. */
+.stage .ruler { position: absolute; z-index: 6; pointer-events: none; }
+.stage .ruler.horizontal { top: 0; left: 0; width: 100%; height: 18px; border-bottom: 1px solid var(--border); }
+.stage .ruler.vertical { top: 0; left: 0; width: 18px; height: 100%; border-right: 1px solid var(--border); }
+
+/* View, Shift and Zoom & Pan: the pointer says which tool it is. */
+.stage.hand-tool, .stage.hand-tool * { cursor: grab !important; }
+.stage.zoom-tool, .stage.zoom-tool * { cursor: zoom-in !important; }
+
+/* View, Color Bar: a row of colours over the status bar; a click colours the area of what is chosen, a right click its line. */
+.color-bar { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px 6px; border-top: 1px solid var(--border); background: var(--bg-raised); }
+.color-bar button { width: 16px; height: 16px; min-width: 0; padding: 0; border: 1px solid rgba(0, 0, 0, 0.25); border-radius: 2px; cursor: pointer; }
+.color-bar button.none { background: linear-gradient(to top right, #fff 45%, #d00 46%, #d00 54%, #fff 55%); }
+
+/* View, Outline: each slide's title and points as text, in the place of the slide and the notes. */
+.workspace:not(.outline) #outline-view { display: none; }
+.workspace.outline #stage, .workspace.outline #notes-panel { display: none; }
+.outline-view { flex: 1; overflow-y: auto; padding: 16px 24px; background: var(--bg); }
+.outline-slide { display: flex; gap: 10px; margin-bottom: 14px; }
+.outline-number { flex: 0 0 28px; text-align: right; color: var(--text-dim); padding-top: 4px; font-variant-numeric: tabular-nums; }
+.outline-parts { flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.outline-parts textarea { width: 100%; resize: vertical; border: 1px solid transparent; background: transparent; color: var(--text); font: inherit; padding: 2px 4px; box-sizing: border-box; white-space: pre; }
+.outline-parts textarea:focus { border-color: var(--accent); background: var(--bg-raised); outline: none; }
+.outline-parts textarea[disabled] { opacity: 0.5; }
+.outline-title { font-weight: 600; font-size: 1.1em; }
+
+/* Insert, Form Control: each control fills its box; in design mode it is drawn but not used. */
+.el.control-holder:not(.in-use) .form-control { pointer-events: none; }
+.el.control-holder.in-use { cursor: default; user-select: text; -webkit-user-select: text; }
+.form-control { box-sizing: border-box; width: 100%; height: 100%; display: flex; align-items: center; gap: 0.3em; font-family: system-ui, sans-serif; font-size: inherit; color: #000; overflow: hidden; }
+.form-control input[type="text"], .form-control input[type="number"], .form-control input[type="date"], .form-control input[type="time"], .form-control input[type="password"], .form-control input:not([type]), .form-control select, .form-control textarea { flex: 1; min-width: 0; height: 100%; box-sizing: border-box; font: inherit; }
+.form-control input[type="checkbox"], .form-control input[type="radio"] { width: 0.9em; height: 0.9em; }
+.form-control textarea { resize: none; }
+.form-control fieldset { box-sizing: border-box; width: 100%; height: 100%; margin: 0; border: 1px solid #808080; }
+.form-control button { font: inherit; }
+.form-image img { width: 100%; height: 100%; object-fit: contain; }
+.form-empty { margin: auto; color: #808080; }
+.form-table { align-items: stretch; overflow: auto; background: #fff; border: 1px solid #808080; }
+.form-table table { border-collapse: collapse; font-size: 0.8em; }
+.form-navigation { background: #f2f2f2; border: 1px solid #c0c0c0; padding: 0 0.3em; }
+.form-navigation span { flex: 1; text-align: center; }
+.form-tree, .form-tree ul { list-style: none; padding-left: 12px; }
+
+/* Slide Show Settings and Rehearse Timings: the end screen, the pause, the clock, the pen and the navigator. */
+.present-end { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #000; color: #ccc; font: 20px system-ui, sans-serif; }
+#present-root.no-pointer, #present-root.no-pointer * { cursor: none !important; }
+#present-root.pen { cursor: crosshair; }
+.present-ink { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.present-clock { position: fixed; left: 16px; bottom: 16px; padding: 6px 12px; border: 0; border-radius: 6px; background: rgba(0, 0, 0, 0.75); color: #fff; font: 18px system-ui, sans-serif; cursor: pointer; }
+.present-navigator { position: fixed; right: 12px; top: 12px; max-height: 80vh; overflow: auto; display: flex; flex-direction: column; gap: 2px; padding: 6px; border-radius: 6px; background: rgba(0, 0, 0, 0.75); }
+.present-navigator button { border: 0; background: none; color: #ddd; text-align: left; font: 14px system-ui, sans-serif; cursor: pointer; }
+.present-navigator button.current { color: #fff; font-weight: 600; }
+.custom-show-lists select { width: 100%; }
+
+/* View › Animation and the notes and handout masters. */
+.anim-list button[aria-current="true"] { font-weight: 600; }
+.anim-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.master-preview { width: 220px; height: 312px; overflow: hidden; border: 1px solid var(--border, #ccc); background: #fff; float: right; margin-left: 12px; }
+.master-page { width: 210mm; height: 297mm; }

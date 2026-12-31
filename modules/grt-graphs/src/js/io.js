@@ -1,5 +1,9 @@
 /** The only bridge between the interface and the filesystem. */
 
+import { writeOver, overwriteHeader } from './core/disk-changed.js';
+import { OFFERED_DRAWING_EXTENSIONS } from './core/formats/old-drawings.js';
+import { PICTURE_EXTENSIONS } from './core/images/picture-file.js';
+import { PICTURE_EXPORTS } from './core/images/picture-export.js';
 const { invoke } = window.__TAURI__.core;
 
 const GRT_FILTER = [{ name: 'GRT document', extensions: ['grt'] }];
@@ -14,16 +18,23 @@ export const FILTERS = {
   fodg: [{ name: 'Flat OpenDocument drawing', extensions: ['fodg'] }],
   otg: [{ name: 'OpenDocument drawing template', extensions: ['otg'] }],
   canvas: [{ name: 'JSON Canvas', extensions: ['canvas'] }],
-  image: [{ name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'] }],
+  image: [{ name: 'Image', extensions: PICTURE_EXTENSIONS }],
+  savedImage: [{ name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'] }],
   certificate: [{ name: 'Certificate', extensions: ['pem', 'crt', 'cer', 'der'] }],
   diagrams: [
-    { name: 'Diagrams', extensions: ['grt', 'odg', 'fodg', 'otg', 'canvas', 'json'] },
+    { name: 'Diagrams', extensions: ['grt', 'odg', 'fodg', 'otg', 'canvas', 'json', ...OFFERED_DRAWING_EXTENSIONS, ...PICTURE_EXTENSIONS, 'mov'] },
     { name: 'GRT document', extensions: ['grt'] },
     { name: 'OpenDocument drawing', extensions: ['odg', 'fodg'] },
     { name: 'JSON Canvas', extensions: ['canvas'] },
     { name: 'JSON', extensions: ['json'] },
+    { name: 'Older formats', extensions: OFFERED_DRAWING_EXTENSIONS },
+    { name: 'Pictures', extensions: PICTURE_EXTENSIONS },
+    { name: 'QuickTime film', extensions: ['mov'] },
   ],
 };
+
+// A filter for each picture format a drawing is exported as.
+for (const [extension, name] of Object.entries(PICTURE_EXPORTS)) FILTERS[extension] ??= [{ name: `${name} image`, extensions: [extension] }];
 
 function toPath(result) {
   if (!result) return null;
@@ -62,22 +73,22 @@ export async function readDocument(path, password = null) {
 
 /** Writes a `.grt` document. */
 export async function writeDocument(path, parts, password = null) {
-  return invoke('write_grt', { path, parts, password });
+  return writeOver(path, (overwrite) => invoke('write_grt', { path, parts, password, overwrite }));
 }
 
 /** Writes any text file, for the SVG and JSON exports. */
 export async function writeText(path, text) {
   const bytes = new TextEncoder().encode(text);
-  await invoke('write_file_atomic', bytes, {
-    headers: { 'x-grt-path': encodeURIComponent(path) },
-  });
+  await writeOver(path, (overwrite) => invoke('write_file_atomic', bytes, {
+    headers: { 'x-grt-path': encodeURIComponent(path), ...overwriteHeader(overwrite) },
+  }));
 }
 
 /** Writes raw bytes, for the PNG export. */
 export async function writeBytes(path, bytes) {
-  await invoke('write_file_atomic', bytes, {
-    headers: { 'x-grt-path': encodeURIComponent(path) },
-  });
+  await writeOver(path, (overwrite) => invoke('write_file_atomic', bytes, {
+    headers: { 'x-grt-path': encodeURIComponent(path), ...overwriteHeader(overwrite) },
+  }));
 }
 
 /** Reads a file's bytes. */

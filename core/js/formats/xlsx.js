@@ -11,8 +11,15 @@ import {
   parseSheetRange, splitOutsideQuotes, excelArea, excelRows, fromExcelBand,
 } from './sheet-print.js';
 import { declareExternal } from './external.js';
+import { paneStart } from './sheet-view.js';
 import { clearSpilled } from './spills.js';
+import { cellAt, putCell, lazyCells } from './cell-map.js';
+import { scanElements } from './xml-scan.js';
+import { scanSheetCells } from './xlsx-cells.js';
 import { readXlsxPivots, writeXlsxPivots, REL_PIVOT_CACHE } from './xlsx-pivots.js';
+import { readXlsxSparklines, xlsxSparklinesXml } from './xlsx-sparklines.js';
+import { readXlsxScenarios, xlsxScenariosXml } from './sheet-scenarios.js';
+import { xlsxChangeParts, readXlsxChanges, REL_REVISION_HEADERS } from './xlsx-changes.js';
 import { readXlsxCharts, writeXlsxCharts, REL_DRAWING } from './xlsx-charts.js';
 import { readXlsxDrawings, xlsxDrawingAnchors, packagePicture, pictureFile } from './sheet-drawings.js';
 import { readDrawingTheme } from './drawingml.js';
@@ -25,10 +32,10 @@ const DEFAULT_WIDTH = 96;
 const DEFAULT_HEIGHT = 24;
 const PX_PER_PT = 96 / 72;
 /** Days between the 1904 date system's zero and the 1900 one's. */
-const DAYS_1904 = 1462;
+export const DAYS_1904 = 1462;
 
 /** The formats Excel numbers instead of writing out. */
-const BUILT_IN = {
+export const BUILT_IN = {
   0: null, 1: '0', 2: '0.00', 3: '#,##0', 4: '#,##0.00', 9: '0%', 10: '0.00%', 11: '0.00E+00',
   12: '0.00', 13: '0.00', 14: 'dd/mm/yyyy', 15: 'd mmm yy', 16: 'd mmm', 17: 'mmm yy', 18: 'h:mm',
   19: 'h:mm:ss', 20: 'h:mm', 21: 'h:mm:ss', 22: 'dd/mm/yyyy h:mm', 37: '#,##0;(#,##0)',
@@ -37,7 +44,7 @@ const BUILT_IN = {
 };
 
 /** The legacy palette, for colours given by index. */
-const INDEXED = ['000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF',
+export const INDEXED = ['000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF',
   '000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF', '800000', '008000',
   '000080', '808000', '800080', '008080', 'C0C0C0', '808080', '9999FF', '993366', 'FFFFCC', 'CCFFFF',
   '660066', 'FF8080', '0066CC', 'CCCCFF', '000080', 'FF00FF', 'FFFF00', '00FFFF', '800080', '800000',
@@ -71,11 +78,15 @@ export function readXlsx(pkg) {
 
   // Print areas and rows to repeat are names Excel keeps for itself, one per sheet.
   const printNames = new Map();
+  const criteriaNames = new Map();
   const names = {};
   for (const name of kids(kid(workbook.documentElement, S, 'definedNames'), S, 'definedName')) {
     const which = name.getAttribute('name') ?? '';
     const sheetIndex = Number(name.getAttribute('localSheetId'));
-    if (/^_xlnm\.(Print_Area|Print_Titles)$/i.test(which) && Number.isInteger(sheetIndex)) {
+    if (/^_xlnm\.Criteria$/i.test(which) && Number.isInteger(sheetIndex)) {
+      // An advanced filter's criteria range, which Excel names for the sheet it filters.
+      criteriaNames.set(sheetIndex, name.textContent);
+    } else if (/^_xlnm\.(Print_Area|Print_Titles)$/i.test(which) && Number.isInteger(sheetIndex)) {
       if (!printNames.has(sheetIndex)) printNames.set(sheetIndex, []);
       printNames.get(sheetIndex).push({ which: which.slice(6).toLowerCase(), text: name.textContent });
     } else if (/^_xlnm\./i.test(which)) {
@@ -86,6 +97,9 @@ export function readXlsx(pkg) {
     } else names[which.toUpperCase()] = fromExcelFormula(name.textContent);
   }
   if (kid(workbook.documentElement, S, 'externalReferences')) losses.add('References to other files');
+  if (pkg.names?.some?.((name) => /^xl\/(ctrlProps|activeX)\//.test(name))) losses.add('Form controls, which GRT reads from ODS files only');
+  if (pkg.names?.some?.((name) => /^xl\/(slicers|timelines)\//.test(name))) losses.add('Slicers and timelines from Excel, kept as the filters they set');
+  if (pkg.names?.some?.((name) => /^xl\/namedSheetViews\//.test(name))) losses.add('Sheet views from Excel, left out: the sheet opens as Default shows it');
   // Caches a pivot table names by id when its own relationship to one is missing.
   const pivotCaches = new Map();
   for (const cache of kids(kid(workbook.documentElement, S, 'pivotCaches'), S, 'pivotCache')) {
@@ -111,16 +125,20 @@ export function readXlsx(pkg) {
       continue;
     }
     readParts.add(rel.target);
-    const doc = readPart(pkg, rel.target, `the sheet ${sheet.getAttribute('name')}`);
+    const doc = readPart(pkg, rel.target, `the sheet ${sheet.getAttribute('name')}`, { scan: 'sheetData' });
     if (!doc) continue;
     const read = readSheet(sheet.getAttribute('name') ?? `Sheet${sheets.length + 1}`, doc, reader);
     read.print = readPrint(doc.documentElement, printNames.get(sheetIndex) ?? [], losses);
+    const criteria = criteriaNames.has(sheetIndex) && !kid(doc.documentElement, S, 'autoFilter') ? advancedCriteria(criteriaNames.get(sheetIndex), read.name) : null;
+    const filtered = criteria && filterDatabase(workbook.documentElement, sheetIndex);
+    if (filtered) read.filter = { area: filtered, columns: {}, advanced: criteria };
     if (['hidden', 'veryHidden'].includes(sheet.getAttribute('state'))) read.hidden = true;
     const tab = dig(doc.documentElement, 'sheetPr', 'tabColor')?.getAttribute('rgb') ?? '';
     if (/^[0-9a-f]{8}$/i.test(tab)) read.tab = `#${tab.slice(2).toLowerCase()}`;
+    if (['1', 'true'].includes(dig(doc.documentElement, 'sheetViews', 'sheetView')?.getAttribute('rightToLeft'))) read.rightToLeft = true;
     readXlsxPivots(pkg, rel.target, read, losses, pivotCaches);
-    readXlsxComments(pkg, rel.target, read.cells, losses);
-    readHyperlinks(pkg, rel.target, doc.documentElement, read.cells);
+    readXlsxComments(pkg, rel.target, read.grtCells ?? read.cells, losses);
+    readHyperlinks(pkg, rel.target, doc.documentElement, read.grtCells ?? read.cells);
     charts.push(...readXlsxCharts(pkg, rel.target, doc.documentElement, read, sheets.length, losses)
       .map((chart, i) => ({ id: `chart-${charts.length + i + 1}`, ...chart })));
     // Shapes, pictures and groups of the sheet's drawing, pictures kept inside the document.
@@ -149,8 +167,17 @@ export function readXlsx(pkg) {
   }
   if (sheets.length === 0) throw new Error('This workbook has no sheets GRT can read');
 
+  const bookLock = kid(workbook.documentElement, S, 'workbookProtection');
+  const structure = bookLock && ['1', 'true'].includes(bookLock.getAttribute('lockStructure')) ? officeLock(bookLock, 'workbook') : null;
+  const sheetIds = new Map(kids(kid(workbook.documentElement, S, 'sheets'), S, 'sheet').map((sheet, i) => [Number(sheet.getAttribute('sheetId')), i]));
+  const headersPart = [...rels.values()].find((rel) => rel.type === REL_REVISION_HEADERS && !rel.external)?.target ?? null;
+  const changes = readXlsxChanges(pkg, headersPart, sheetIds, losses);
+  if (changes && bookLock && ['1', 'true'].includes(bookLock.getAttribute('lockRevision'))) changes.lock = officeLock(bookLock, 'revisions');
   return {
-    document: { version: 1, type: 'grid', sheets, styles: Object.fromEntries(reader.gridStyles), charts, ...(drawings.length ? { drawings } : {}), ...(Object.keys(names).length ? { names } : {}) },
+    document: {
+      version: 1, type: 'grid', sheets, styles: Object.fromEntries(reader.gridStyles), charts, ...(drawings.length ? { drawings } : {}), ...(Object.keys(names).length ? { names } : {}),
+      ...(structure ? { structure } : {}), ...(changes ? { changes } : {}), ...(documentTheme(theme) ? { theme: documentTheme(theme) } : {}),
+    },
     losses,
   };
 }
@@ -170,7 +197,7 @@ function richText(element) {
   return out.replace(/_x([0-9A-Fa-f]{4})_/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 }
 
-function readTheme(pkg, part) {
+export function readTheme(pkg, part) {
   const doc = part ? readPart(pkg, part) : null;
   const scheme = doc?.getElementsByTagNameNS(NS.a, 'clrScheme')[0];
   const color = (name) => {
@@ -179,7 +206,19 @@ function readTheme(pkg, part) {
     return value ?? null;
   };
   // Excel's theme indexes put the light colours first.
-  return ['lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'].map(color);
+  const out = ['lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'].map(color);
+  out.name = scheme?.getAttribute('name') ?? null;
+  return out;
+}
+
+/** Format › Theme from an Excel theme: the colour scheme in LibreOffice's order, or null when a colour is missing. */
+export function documentTheme(theme) {
+  if (!theme.name) return null;
+  const [lt1, dk1, lt2, dk2, ...rest] = theme;
+  const order = [dk1, lt1, dk2, lt2, ...rest];
+  if (!order.every((hex) => /^[0-9a-f]{6}$/i.test(hex ?? ''))) return null;
+  const slots = ['dark1', 'light1', 'dark2', 'light2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hyperlink', 'followed-hyperlink'];
+  return { name: theme.name, colors: Object.fromEntries(slots.map((slot, i) => [slot, `#${order[i].toLowerCase()}`])) };
 }
 
 function colorOf(element, theme) {
@@ -195,7 +234,7 @@ function colorOf(element, theme) {
 }
 
 /** A colour lightened or darkened the way Excel's tint does it. */
-function tinted(hex, tint) {
+export function tinted(hex, tint) {
   const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
@@ -267,6 +306,9 @@ function readStyles(pkg, part, theme) {
       wrap: alignment?.getAttribute('wrapText') === '1' || alignment?.getAttribute('wrapText') === 'true',
       indent: Number(alignment?.getAttribute('indent') ?? 0),
       rotate: Number(alignment?.getAttribute('textRotation') ?? 0),
+      // Locked unless the xf says not, as Excel has every cell.
+      unlocked: ['0', 'false'].includes(kid(xf, S, 'protection')?.getAttribute('locked')),
+      hideFormula: ['1', 'true'].includes(kid(xf, S, 'protection')?.getAttribute('hidden')),
     };
   };
   const named = new Map(kids(kid(root, S, 'cellStyles'), S, 'cellStyle')
@@ -306,10 +348,12 @@ function toggle(element) {
 function readSheet(name, doc, reader) {
   const { losses } = reader;
   const root = doc.documentElement;
-  const cells = {};
+  // A Map while the sheet is read: a large sheet has a million cells, and Grid's model takes the Map as it is.
+  const cells = new Map();
   const cols = {};
   const rows = {};
   const shared = new Map();
+  const spilled = [];
 
   for (const col of kids(kid(root, S, 'cols'), S, 'col')) {
     const min = Number(col.getAttribute('min'));
@@ -325,29 +369,105 @@ function readSheet(name, doc, reader) {
   }
 
   const filter = readAutoFilter(kid(root, S, 'autoFilter'), losses);
+  // The outline's levels, line by line, made into groups once the sheet is read.
+  const rowLevels = new Map();
+  const colLevels = new Map();
+  for (const col of kids(kid(root, S, 'cols'), S, 'col')) {
+    const level = Math.min(7, Number(col.getAttribute('outlineLevel') ?? 0));
+    const min = Number(col.getAttribute('min'));
+    const max = Math.min(Number(col.getAttribute('max')), min + 1023);
+    if (level > 0) for (let c = min; c <= max; c += 1) colLevels.set(c - 1, { level, hidden: ['1', 'true'].includes(col.getAttribute('hidden')) });
+  }
   let nextRow = 0;
-  for (const rowElement of kids(kid(root, S, 'sheetData'), S, 'row')) {
-    const r = rowElement.hasAttribute('r') ? Number(rowElement.getAttribute('r')) - 1 : nextRow;
+  let r = 0;
+  let nextCol = 0;
+  // One row's attributes, by name; the same for a row read either way.
+  const beginRow = (get) => {
+    r = get('r') !== null ? Number(get('r')) - 1 : nextRow;
     nextRow = r + 1;
+    nextCol = 0;
+    const level = Math.min(7, Number(get('outlineLevel') ?? 0));
+    if (level > 0 && rowLevels.size < 1_048_576) rowLevels.set(r, { level, hidden: ['1', 'true'].includes(get('hidden')) });
     // A row the filter hid comes back when the filter runs again; only rows hidden by hand are kept.
     const byFilter = filter && r > filter.area.top && r <= filter.area.bottom;
-    if (['1', 'true'].includes(rowElement.getAttribute('hidden')) && !byFilter) rows[r] = { ...(rows[r] ?? {}), hidden: true };
-    const height = rowElement.getAttribute('ht');
-    if (height !== null && ['1', 'true'].includes(rowElement.getAttribute('customHeight'))) {
+    if (['1', 'true'].includes(get('hidden')) && !byFilter) rows[r] = { ...(rows[r] ?? {}), hidden: true };
+    const height = get('ht');
+    if (height !== null && ['1', 'true'].includes(get('customHeight'))) {
       const px = Math.round(Number(height) * PX_PER_PT);
       if (Math.abs(px - DEFAULT_HEIGHT) > 1) rows[r] = { ...(rows[r] ?? {}), h: px };
     }
-    let nextCol = 0;
-    for (const c of kids(rowElement, S, 'c')) {
-      const place = c.hasAttribute('r') ? parseCell(c.getAttribute('r')) : { row: r, col: nextCol };
-      if (!place) continue;
-      nextCol = place.col + 1;
-      const cell = readCellElement(c, place, reader, shared);
-      if (cell) cells[`${place.row},${place.col}`] = cell;
+  };
+  const placeOf = (ref) => {
+    const place = ref !== null ? parseCell(ref) : { row: r, col: nextCol };
+    if (place) nextCol = place.col + 1;
+    return place;
+  };
+  // A row's part of the keys made once, as a large sheet has a million of them.
+  let keyRow = -1;
+  let keyHead = '';
+  const keep = (row, col, cell) => {
+    if (!cell) return;
+    if (row !== keyRow) { keyRow = row; keyHead = `${row},`; }
+    const at = keyHead + col;
+    cells.set(at, cell);
+    if (cell.a) spilled.push(at);
+  };
+  const readElements = (rowElements) => {
+    for (const rowElement of rowElements) {
+      if (rowElement.namespaceURI !== S || rowElement.localName !== 'row') continue;
+      beginRow((name) => rowElement.getAttribute(name));
+      for (const c of kids(rowElement, S, 'c')) {
+        const place = placeOf(c.getAttribute('r'));
+        if (place) keep(place.row, place.col, readCellElement(c, place, reader, shared));
+      }
+    }
+  };
+
+  const source = doc.grtSource?.();
+  if (!source) readElements(kids(kid(root, S, 'sheetData'), S, 'row'));
+  else {
+    // The common shapes straight from the text; a sheet with anything else is read again the general way.
+    const { text, start, end, namespaces, what } = source;
+    const styleOnly = reader.styleOnly;
+    const fast = namespaces[''] === S && scanSheetCells(text, start, end, {
+      row: beginRow,
+      cell: (tag, v, f) => {
+        let row = r;
+        let col = nextCol;
+        if (tag.refText !== null) {
+          const place = parseCell(tag.refText);
+          if (!place) return;
+          ({ row, col } = place);
+        } else if (tag.hasRef) {
+          if (tag.bad) return;
+          ({ row, col } = tag.place);
+        }
+        nextCol = col + 1;
+        keep(row, col, cellFrom(tag.type, v, null, tag.style, f, row, col, reader, shared));
+      },
+      odd: (from, to) => {
+        let found;
+        try { found = [...scanElements(text, from, to, namespaces, what)]; } catch { return false; }
+        const [c] = found;
+        if (found.length !== 1 || c.namespaceURI !== S || c.localName !== 'c') return false;
+        const place = placeOf(c.getAttribute('r'));
+        if (place) keep(place.row, place.col, readCellElement(c, place, reader, shared));
+        return true;
+      },
+    }, what);
+    if (!fast) {
+      nextRow = 0;
+      cells.clear();
+      spilled.length = 0;
+      shared.clear();
+      for (const key of Object.keys(rows)) delete rows[key];
+      rowLevels.clear();
+      reader.styleOnly = styleOnly;
+      readElements(scanElements(text, start, end, namespaces, what));
     }
   }
 
-  clearSpilled(cells);
+  clearSpilled(cells, spilled);
   const conditions = readConditions(root, reader);
   const validations = readValidations(root, losses);
   const merges = [];
@@ -359,13 +479,96 @@ function readSheet(name, doc, reader) {
 
   const pane = dig(root, 'sheetViews', 'sheetView', 'pane');
   let frozen = null;
+  let split = null;
   if (pane && ['frozen', 'frozenSplit'].includes(pane.getAttribute('state'))) {
     frozen = { rows: Math.round(Number(pane.getAttribute('ySplit') ?? 0)), cols: Math.round(Number(pane.getAttribute('xSplit') ?? 0)) };
+  } else if (pane) {
+    // A split window, its place in twips, the first cell of its top left pane on the sheet's view.
+    const px = (name) => Math.max(0, Math.round(Number(pane.getAttribute(name) ?? 0) / 15)) || 0;
+    const first = parseCell(dig(root, 'sheetViews', 'sheetView')?.getAttribute('topLeftCell') ?? '') ?? { row: 0, col: 0 };
+    if (px('xSplit') || px('ySplit')) split = { x: px('xSplit'), y: px('ySplit'), top: first.row, left: first.col };
   }
-  return {
-    name, cells, cols, rows, frozen, ...(merges.length ? { merges } : {}), ...(filter ? { filter } : {}),
+  const protection = readSheetProtection(kid(root, S, 'sheetProtection'));
+  const groups = { rows: groupsFromLevels(rowLevels), cols: groupsFromLevels(colLevels) };
+  const sparklines = readXlsxSparklines(root, name);
+  const scenarios = readXlsxScenarios(root);
+  return lazyCells({
+    ...(groups.rows.length || groups.cols.length ? { groups } : {}), ...(sparklines.length ? { sparklines } : {}), ...(scenarios.length ? { scenarios } : {}),
+    name, cells: null, cols, rows, frozen, ...(split ? { split } : {}), ...(merges.length ? { merges } : {}), ...(filter ? { filter } : {}), ...(protection ? { protection } : {}),
     ...(conditions.length ? { conditions } : {}), ...(validations.length ? { validations } : {}),
+  }, cells);
+}
+
+/** Groups from Excel's outline levels: each run of lines at a level or deeper is one group, hidden when all of it is. */
+export function groupsFromLevels(levels) {
+  const groups = [];
+  const lines = [...levels.keys()].sort((a, b) => a - b);
+  for (let depth = 1; depth <= 7; depth += 1) {
+    let run = null;
+    const close = () => {
+      if (run && groups.length < 10_000) groups.push({ start: run.start, end: run.end, ...(run.hidden ? { hidden: true } : {}) });
+      run = null;
+    };
+    for (const line of lines) {
+      const { level, hidden } = levels.get(line);
+      if (level < depth) { close(); continue; }
+      if (run && line === run.end + 1) { run.end = line; run.hidden &&= hidden; } else { close(); run = { start: line, end: line, hidden }; }
+    }
+    close();
+  }
+  return groups.sort((a, b) => a.start - b.start || b.end - a.end);
+}
+
+/** How deep each line lies in the outline. */
+function levelsOf(groups) {
+  const levels = new Map();
+  for (const g of groups ?? []) for (let i = g.start; i <= g.end && i < 1_048_576; i += 1) levels.set(i, Math.min(7, (levels.get(i) ?? 0) + 1));
+  return levels;
+}
+
+// What a protected sheet allows: Excel says which actions are locked, so "0" lets one through; selecting is the other way round.
+const XLSX_ALLOWS = {
+  formatCells: 'formatCells', formatColumns: 'formatColumns', formatRows: 'formatRows', insertColumns: 'insertColumns',
+  insertRows: 'insertRows', insertLinks: 'insertHyperlinks', deleteColumns: 'deleteColumns', deleteRows: 'deleteRows',
+  sort: 'sort', autoFilter: 'autoFilter', pivotTables: 'pivotTables',
+};
+
+/** The hash of a password as Excel keeps it, under the attribute names of the element it is on. */
+function officeLock(element, prefix = '') {
+  const name = (n) => element.getAttribute(prefix ? `${prefix}${n[0].toUpperCase()}${n.slice(1)}` : n);
+  const hash = name('hashValue');
+  if (hash) return { office: { algorithm: name('algorithmName') ?? 'SHA-512', hash, salt: name('saltValue') ?? '', spins: Number(name('spinCount') ?? 0) } };
+  const legacy = element.getAttribute(prefix ? `${prefix}Password` : 'password');
+  return /^[0-9a-f]{1,4}$/i.test(legacy ?? '') ? { legacy: legacy.toUpperCase() } : {};
+}
+
+function readSheetProtection(element) {
+  if (!element || !['1', 'true'].includes(element.getAttribute('sheet'))) return null;
+  const allow = {
+    selectLocked: !['1', 'true'].includes(element.getAttribute('selectLockedCells')),
+    selectUnlocked: !['1', 'true'].includes(element.getAttribute('selectUnlockedCells')),
   };
+  for (const [name, attribute] of Object.entries(XLSX_ALLOWS)) allow[name] = ['0', 'false'].includes(element.getAttribute(attribute));
+  return { lock: officeLock(element), allow };
+}
+
+/** Excel's hash attributes for a lock, under the names of the element they go on. */
+function officeLockAttributes(lock, prefix = '') {
+  const name = (n) => (prefix ? `${prefix}${n[0].toUpperCase()}${n.slice(1)}` : n);
+  if (lock?.office?.hash) {
+    return { [name('algorithmName')]: lock.office.algorithm, [name('hashValue')]: lock.office.hash, [name('saltValue')]: lock.office.salt, [name('spinCount')]: String(lock.office.spins) };
+  }
+  return lock?.legacy ? { [prefix ? `${prefix}Password` : 'password']: lock.legacy } : {};
+}
+
+function sheetProtectionXml(protection) {
+  if (!protection) return null;
+  const allow = protection.allow ?? {};
+  const locked = Object.fromEntries(Object.entries(XLSX_ALLOWS).map(([name, attribute]) => [attribute, allow[name] ? '0' : null]));
+  return tag('sheetProtection', {
+    ...officeLockAttributes(protection.lock), sheet: '1', objects: '1', scenarios: '1', ...locked,
+    selectLockedCells: allow.selectLocked === false ? '1' : null, selectUnlockedCells: allow.selectUnlocked === false ? '1' : null,
+  });
 }
 
 const CELL_OPS = {
@@ -622,12 +825,26 @@ function dig(root, ...names) {
 
 function readCellElement(c, place, reader, shared) {
   const type = c.getAttribute('t') ?? 'n';
-  const v = kid(c, S, 'v')?.textContent ?? null;
+  const f = kid(c, S, 'f');
+  const formula = f && { get: (name) => f.getAttribute(name), text: f.textContent };
+  const inline = type === 'inlineStr' ? richText(kid(c, S, 'is') ?? c) : null;
+  return cellFrom(type, kid(c, S, 'v')?.textContent ?? null, inline, c.getAttribute('s'), formula, place.row, place.col, reader, shared);
+}
+
+/**
+ * A cell from its parts, however they were read.
+ * @param {string} type the t attribute
+ * @param {?string} v the text of its value
+ * @param {?string} inline the text of an inline string
+ * @param {?(string|number)} styleIndex the s attribute, or the number it is
+ * @param {?{get: (name: string) => ?string, text: string}} f its formula's attributes and text
+ */
+function cellFrom(type, v, inline, styleIndex, f, row, col, reader, shared) {
   let value = null;
   switch (type) {
     case 's': value = v === null ? null : reader.strings[Number(v)] ?? null; break;
     case 'str': value = v; break;
-    case 'inlineStr': value = richText(kid(c, S, 'is') ?? c); break;
+    case 'inlineStr': value = inline ?? ''; break;
     case 'b': value = v === null ? null : v === '1' || v === 'true'; break;
     case 'e': value = v; break;
     case 'd': value = v === null ? null : (Date.parse(v) - Date.UTC(1899, 11, 30)) / 86400000; break;
@@ -636,27 +853,26 @@ function readCellElement(c, place, reader, shared) {
   if (typeof value === 'number' && !Number.isFinite(value)) value = null;
 
   const out = {};
-  const style = gridStyle(Number(c.getAttribute('s') ?? 0), reader);
-  if (typeof value === 'number' && reader.date1904 && style && isDate(reader.gridStyles.get(style)?.format)) value += DAYS_1904;
+  const style = gridStyle(Number(styleIndex ?? 0), reader);
+  if (typeof value === 'number' && reader.date1904 && style && showsDay(reader.gridStyles.get(style)?.format)) value += DAYS_1904;
   if (value !== null && value !== '') out.v = value;
 
-  const f = kid(c, S, 'f');
   if (f) {
-    const kind = f.getAttribute('t');
-    const text = f.textContent;
+    const kind = f.get('t');
+    const { text } = f;
     if (kind === 'shared') {
-      const index = f.getAttribute('si');
+      const index = f.get('si');
       if (text) {
-        shared.set(index, { formula: fromExcelFormula(text), row: place.row, col: place.col });
+        shared.set(index, { formula: fromExcelFormula(text), row, col });
         out.f = fromExcelFormula(text);
       } else if (shared.has(index)) {
         const master = shared.get(index);
-        out.f = shiftFormula(master.formula, place.row - master.row, place.col - master.col);
+        out.f = shiftFormula(master.formula, row - master.row, col - master.col);
       }
       if (out.f) out.i = 1;
     } else if (kind === 'array') {
       if (text) out.f = fromExcelFormula(text);
-      const span = /^([A-Z]+\d+)(?::([A-Z]+\d+))?$/i.exec(f.getAttribute('ref') ?? '');
+      const span = /^([A-Z]+\d+)(?::([A-Z]+\d+))?$/i.exec(f.get('ref') ?? '');
       const from = span && parseCell(span[1]);
       const to = span && parseCell(span[2] ?? span[1]);
       if (out.f && from && to && (to.row > from.row || to.col > from.col)) out.a = [to.row - from.row + 1, to.col - from.col + 1];
@@ -669,11 +885,19 @@ function readCellElement(c, place, reader, shared) {
     }
   }
   if (style) out.s = style;
-  return out.v === undefined && out.f === undefined ? null : out;
+  if (out.v !== undefined || out.f !== undefined) return out;
+  // An empty cell keeps a style of its own, such as one left unprotected for input, up to a bound a file cannot push memory past.
+  if (!style || (reader.styleOnly ?? 0) >= 100_000) return null;
+  reader.styleOnly = (reader.styleOnly ?? 0) + 1;
+  return out;
 }
 
-const isDate = (format) => !!format && /[ymdhs]/i.test(format.replace(/"[^"]*"|\[[^\]]*\]|\\./g, ''))
+export const isDate = (format) => !!format && /[ymdhs]/i.test(format.replace(/"[^"]*"|\[[^\]]*\]|\\./g, ''))
   && !/[#0?]/.test(format.replace(/"[^"]*"|\[[^\]]*\]|\\./g, ''));
+
+/** Whether a date format shows a day, so that a 1904 workbook's serial moves; a time or a duration stays as it is. */
+export const showsDay = (format) => isDate(format)
+  && /[ydm]/i.test(format.replace(/"[^"]*"|\[[^\]]*\]|\\./g, '').replace(/AM\/PM|A\/P|h+[^a-z]*m+|m+[^a-z]*s+/gi, ''));
 
 /** The display names of Excel's styles that Grid has under names of its own. */
 const KNOWN_STYLES = { Heading: 'header', Currency: 'currency', Percent: 'percent', Date: 'date' };
@@ -690,19 +914,17 @@ function lookOfXf(xf, reader) {
     bg: xf.fill,
     align: { center: 'center', centerContinuous: 'center', right: 'right', left: 'left', justify: 'justify' }[xf.align] ?? null,
     valign: { top: 'top', center: 'middle', bottom: null }[xf.valign] ?? null,
-    wrap: xf.wrap, indent: xf.indent,
+    wrap: xf.wrap, indent: xf.indent, unlocked: xf.unlocked, hideFormula: xf.hideFormula,
     rotate: xf.rotate > 90 && xf.rotate <= 180 ? 90 - xf.rotate : xf.rotate === 255 ? 0 : xf.rotate,
     borders: xf.borders,
   };
   if (xf.format && !/^general$/i.test(xf.format)) {
-    if (/AM\/PM|A\/P/i.test(xf.format)) reader.losses.add('Times with AM and PM, shown on 24 hours');
-    if (/\[h+\]|\[m+\]|\[s+\]/i.test(xf.format)) reader.losses.add('Times counted past 24 hours, shown within a day');
-    look.format = xf.format.replace(/\s*AM\/PM|\s*A\/P/gi, '').replace(/\[(h+|m+|s+)\]/gi, '$1');
+    look.format = xf.format;
   }
   return cleanLook(look);
 }
 
-function gridStyle(index, reader) {
+export function gridStyle(index, reader) {
   if (reader.styleNames.has(index)) return reader.styleNames.get(index);
   const xf = reader.styles.xfs[index];
   let name = null;
@@ -736,6 +958,10 @@ function gridStyle(index, reader) {
  */
 export function writeXlsx(document) {
   const losses = new Losses();
+  if ((document.sheets ?? []).some((sheet) => Object.values(sheet.cells ?? {}).some((cell) => /\bMULTIPLE\.OPERATIONS\s*\(/i.test(cell?.f ?? '')))) losses.add('Multiple operations, which Excel has no formula for, written as their values');
+  if ((document.sheets ?? []).some((sheet) => sheet.databases?.length)) losses.add('Named database ranges, from Data, Define Range, which only ODS files keep');
+  if ((document.sheets ?? []).some((sheet) => sheet.slicers?.length)) losses.add('Slicers and timelines, which GRT keeps in ODS files only: the filters they set stay');
+  if ((document.sheets ?? []).some((sheet) => sheet.sheetViews?.length)) losses.add('Named sheet views, which GRT keeps in ODS files only: the sheet is saved as Default shows it');
   const sheets = document.sheets ?? [];
   const gridStyles = document.styles ?? {};
   const strings = new Map();
@@ -759,7 +985,7 @@ export function writeXlsx(document) {
     const own = (document.charts ?? []).filter((chart) => (typeof chart.sheet === 'number' ? chart.sheet : Math.max(0, sheets.findIndex((s) => s.id === chart.sheet))) === i);
     const rels = (pivots.sheetRels.get(i) ?? []).map((rel, k) => ({ ...rel, id: `rId${k + 2}` }));
     let drawing = null;
-    const ownDrawings = (document.drawings ?? []).filter((o) => (typeof o.sheet === 'number' ? o.sheet : Math.max(0, sheets.findIndex((s) => s.id === o.sheet))) === i);
+    const ownDrawings = (document.drawings ?? []).filter((o) => (typeof o.sheet === 'number' ? o.sheet : Math.max(0, sheets.findIndex((s) => s.id === o.sheet))) === i && o.kind !== 'control' && o.kind !== 'media');
     if (own.length || ownDrawings.length) {
       drawings += 1;
       // Pictures of the sheet's drawings go in xl/media, one file a picture however often it is shown.
@@ -796,15 +1022,25 @@ export function writeXlsx(document) {
       legacy = tag('legacyDrawing', { 'r:id': 'rIdNoteBoxes' });
     }
     if (rels.length) sheetRels.push({ name: `xl/worksheets/_rels/sheet${i + 1}.xml.rels`, data: relsXml(rels) });
-    return writeSheet(sheet, styles, stringIndex, drawing, legacy);
+    return writeSheet(sheet, styles, stringIndex, drawing, legacy, losses);
   });
+  const revisions = xlsxChangeParts(document, (sheet) => sheets.indexOf(sheet) + 1);
+  if ((document.drawings ?? []).some((o) => o.kind === 'control')) losses.add('Form controls, which GRT keeps in ODS files only');
+  if (document.versions?.length) losses.add('Versions, which GRT keeps in ODS files only');
+  if ((document.drawings ?? []).some((o) => o.imageMap?.length)) losses.add('Image maps, which GRT keeps in ODS files only');
+  if ((document.drawings ?? []).some((o) => o.kind === 'media')) losses.add('Sounds and films, which GRT keeps in ODS files only');
+  if (document.theme && document.theme.name !== 'LibreOffice') losses.add('The colour theme, which GRT keeps in ODS files only: the colours it gave stay');
+  if (document.changes?.items?.some((c) => c.comment)) losses.add('Comments on recorded changes, which XLSX has no place for');
+  const revisionLock = document.changes?.lock ? { ...officeLockAttributes(document.changes.lock, 'revisions'), lockRevision: '1' } : null;
   const workbookRels = [
     ...sheets.map((_, i) => ({ id: `rId${i + 1}`, type: REL.worksheet, target: `worksheets/sheet${i + 1}.xml` })),
     { id: `rId${sheets.length + 1}`, type: REL.styles, target: 'styles.xml' },
     { id: `rId${sheets.length + 2}`, type: REL.sharedStrings, target: 'sharedStrings.xml' },
     ...pivots.caches.map((cache) => ({ id: `rIdPivot${cache.id}`, type: REL_PIVOT_CACHE, target: cache.target })),
+    ...revisions.rels,
   ];
   const workbook = xmlDocument(tag('workbook', { xmlns: NS.s, 'xmlns:r': NS.r },
+    document.structure || revisionLock ? tag('workbookProtection', { ...(document.structure ? { ...officeLockAttributes(document.structure, 'workbook'), lockStructure: '1' } : {}), ...revisionLock }) : null,
     tag('bookViews', {}, tag('workbookView', { activeTab: String(Math.max(0, sheets.findIndex((sheet) => !sheet.hidden))) })),
     tag('sheets', {}, sheets.map((sheet, i) => tag('sheet', {
       name: safeSheetName(sheet.name ?? `Sheet${i + 1}`), sheetId: String(i + 1), state: sheet.hidden ? 'hidden' : null, 'r:id': `rId${i + 1}`,
@@ -824,6 +1060,7 @@ export function writeXlsx(document) {
     ...chartParts.filter((part) => part.type).map((part) => [part.name, part.type]),
     ...pivots.parts.map((part) => [part.name, part.type]),
     ...noteParts.filter((part) => part.type).map((part) => [part.name, part.type]),
+    ...revisions.parts.filter((part) => part.type).map((part) => [part.name, part.type]),
   ];
   const entries = [
     { name: '[Content_Types].xml', data: contentTypesXml({ rels: 'application/vnd.openxmlformats-package.relationships+xml', xml: 'application/xml', ...(noteParts.length ? { vml: VML_TYPE } : {}), ...Object.fromEntries(media.map((m) => [m.extension, m.type])) }, overrides) },
@@ -838,14 +1075,41 @@ export function writeXlsx(document) {
     ...pivots.parts.map((part) => ({ name: part.name, data: part.data })),
     ...noteParts.map((part) => ({ name: part.name, data: part.data })),
     ...media.map((m) => ({ name: m.name, data: m.data })),
+    ...revisions.parts.map((part) => ({ name: part.name, data: part.data })),
     ...pivots.parts.filter((part) => part.rels).map((part) => ({ name: part.name.replace(/([^/]+)$/, '_rels/$1.rels'), data: relsXml(part.rels) })),
   ];
   if (styles.overlined) losses.add('Overlined text, which Excel cannot show, kept plain');
+  // A password ODF hashed cannot be turned into Excel's hash, so the lock goes without it.
+  const odfOnly = (lock) => lock && lock.odf?.key && !lock.office?.hash && !lock.legacy;
+  if (sheets.some((sheet) => odfOnly(sheet.protection?.lock)) || odfOnly(document.structure)) {
+    losses.add('A sheet or structure password from an ODS file, which Excel cannot check: the protection stays without it');
+  }
   if (sheets.some((sheet) => Object.values(sheet.cells ?? {}).some((cell) => cell?.rd))) losses.add('Cells marked to be covered, written in full: File, Export As, Redacted Export makes a copy without them');
   return { entries, losses };
 }
 
 /** Print areas and rows to repeat, which Excel keeps as names of its own, the filters' ranges, and defined names. */
+/** The range an advanced filter reads its criteria from, with its sheet when it is another one. */
+function advancedCriteria(text, own) {
+  const area = parseSheetRange(text);
+  if (area?.kind !== 'cells') return null;
+  const named = /^'((?:[^']|'')+)'!|^([^!']+)!/.exec(String(text).trim());
+  const sheet = named ? (named[1] ?? named[2]).replace(/''/g, "'") : own;
+  const { kind, ...criteria } = area;
+  void kind;
+  return { criteria, ...(sheet !== own ? { sheet } : {}) };
+}
+
+/** The range Excel's filter names for a sheet. */
+function filterDatabase(workbook, sheetIndex) {
+  for (const name of kids(kid(workbook, S, 'definedNames'), S, 'definedName')) {
+    if (!/^_xlnm\._FilterDatabase$/i.test(name.getAttribute('name') ?? '') || Number(name.getAttribute('localSheetId')) !== sheetIndex) continue;
+    const area = parseSheetRange(name.textContent);
+    if (area?.kind === 'cells') return { top: area.top, left: area.left, bottom: area.bottom, right: area.right };
+  }
+  return null;
+}
+
 function definedNamesXml(sheets, defined = {}) {
   const names = [];
   for (const [name, text] of Object.entries(defined).sort()) names.push(tag('definedName', { name }, toExcelFormula(text)));
@@ -855,6 +1119,8 @@ function definedNamesXml(sheets, defined = {}) {
     if (print.area) names.push(tag('definedName', { name: '_xlnm.Print_Area', localSheetId: String(i) }, excelArea(name, print.area)));
     if (print.repeatRows) names.push(tag('definedName', { name: '_xlnm.Print_Titles', localSheetId: String(i) }, excelRows(name, print.repeatRows)));
     if (sheet.filter) names.push(tag('definedName', { name: '_xlnm._FilterDatabase', localSheetId: String(i), hidden: '1' }, excelArea(name, sheet.filter.area)));
+    const advanced = sheet.filter?.advanced;
+    if (advanced) names.push(tag('definedName', { name: '_xlnm.Criteria', localSheetId: String(i) }, excelArea(safeSheetName(advanced.sheet ?? sheet.name ?? `Sheet${i + 1}`), advanced.criteria)));
   });
   return names.length > 0 ? tag('definedNames', {}, names) : null;
 }
@@ -922,6 +1188,7 @@ class StyleTable {
       fillId: style.bg ? StyleTable.slot(this.fills, style.bg) : 0,
       borderId: StyleTable.slot(this.borders, borders),
       align: style.align ?? null, valign: style.valign ?? null, wrap: !!style.wrap, indent: style.indent ?? 0, rotate: style.rotate ?? 0,
+      ...(style.unlocked ? { unlocked: true } : {}), ...(style.hideFormula ? { hideFormula: true } : {}),
     };
   }
 
@@ -982,12 +1249,13 @@ class StyleTable {
         numFmtId: String(xf.numFmtId), fontId: String(xf.fontId), fillId: String(xf.fillId), borderId: String(xf.borderId ?? 0), ...extra,
         applyNumberFormat: xf.numFmtId ? '1' : null, applyFont: xf.fontId ? '1' : null,
         applyFill: xf.fillId ? '1' : null, applyBorder: xf.borderId ? '1' : null, applyAlignment: aligned ? '1' : null,
+        applyProtection: xf.unlocked || xf.hideFormula ? '1' : null,
       }, aligned ? tag('alignment', {
         horizontal: xf.align ?? null,
         vertical: xf.valign ? { top: 'top', middle: 'center', bottom: 'bottom' }[xf.valign] : null,
         wrapText: xf.wrap ? '1' : null, indent: xf.indent ? String(xf.indent) : null,
         textRotation: xf.rotate ? String(xf.rotate < 0 ? 90 - xf.rotate : xf.rotate) : null,
-      }) : null);
+      }) : null, xf.unlocked || xf.hideFormula ? tag('protection', { locked: xf.unlocked ? '0' : null, hidden: xf.hideFormula ? '1' : null }) : null);
     };
     return xmlDocument(tag('styleSheet', { xmlns: NS.s },
       this.formats.size ? tag('numFmts', { count: String(this.formats.size) },
@@ -1015,7 +1283,7 @@ class StyleTable {
   }
 }
 
-function writeSheet(sheet, styles, stringIndex, drawing = null, legacy = null) {
+function writeSheet(sheet, styles, stringIndex, drawing = null, legacy = null, losses = null) {
   const byRow = new Map();
   for (const [key, cell] of Object.entries(sheet.cells ?? {})) {
     const [row, col] = key.split(',').map(Number);
@@ -1030,13 +1298,19 @@ function writeSheet(sheet, styles, stringIndex, drawing = null, legacy = null) {
     ...(sheet.filteredRows ?? []),
   ]);
   for (const r of hiddenRows) if (!byRow.has(r)) byRow.set(r, []);
+  const rowLevels = levelsOf(sheet.groups?.rows);
+  for (const r of rowLevels.keys()) if (!byRow.has(r)) byRow.set(r, []);
+  // Excel marks the line after a hidden group as the one whose button shows it again.
+  const collapsedAfter = new Set((sheet.groups?.rows ?? []).filter((g) => g.hidden).map((g) => g.end + 1));
+  for (const r of collapsedAfter) if (!byRow.has(r)) byRow.set(r, []);
 
   const rows = [...byRow.keys()].sort((a, b) => a - b).map((r) => {
     const height = heights.get(r);
     const cells = byRow.get(r).sort((a, b) => a.col - b.col).map(({ col, cell }) => cellXml(r, col, cell, styles, stringIndex));
     return tag('row', {
       r: String(r + 1), ht: height ? String(Math.round((height / PX_PER_PT) * 100) / 100) : null, customHeight: height ? '1' : null,
-      hidden: hiddenRows.has(r) ? '1' : null,
+      hidden: hiddenRows.has(r) ? '1' : null, outlineLevel: rowLevels.get(r) ? String(rowLevels.get(r)) : null,
+      collapsed: collapsedAfter.has(r) ? '1' : null,
     }, cells);
   });
 
@@ -1044,34 +1318,51 @@ function writeSheet(sheet, styles, stringIndex, drawing = null, legacy = null) {
   const widths = Object.entries(sheet.cols ?? {}).map(([c, w]) => [Number(c), sizeOf(w, 'w')])
     .filter(([c, px]) => px > 0 || hiddenCols.has(c)).sort((a, b) => a[0] - b[0]);
   for (const c of hiddenCols) if (!widths.some(([w]) => w === c)) widths.push([c, 0]);
+  const colLevels = levelsOf(sheet.groups?.cols);
+  for (const c of colLevels.keys()) if (c < 16384 && !widths.some(([w]) => w === c)) widths.push([c, sizeOf(sheet.cols?.[c], 'w') || 0]);
   widths.sort((a, b) => a[0] - b[0]);
+  const deepest = (levels) => Math.max(0, ...levels.values());
   const frozen = sheet.frozen && (sheet.frozen.rows > 0 || sheet.frozen.cols > 0) ? sheet.frozen : null;
+  const split = !frozen && sheet.split && (sheet.split.x > 0 || sheet.split.y > 0) ? sheet.split : null;
   const print = sheetPrint(sheet);
   return xmlDocument(tag('worksheet', { xmlns: NS.s, 'xmlns:r': NS.r },
     print.fitWidth || /^#[0-9a-f]{6}$/i.test(sheet.tab ?? '') ? tag('sheetPr', {},
       /^#[0-9a-f]{6}$/i.test(sheet.tab ?? '') ? tag('tabColor', { rgb: `FF${sheet.tab.slice(1).toUpperCase()}` }) : null,
       print.fitWidth ? tag('pageSetUpPr', { fitToPage: '1' }) : null) : null,
-    tag('sheetViews', {}, tag('sheetView', { workbookViewId: '0' }, frozen ? tag('pane', {
+    tag('sheetViews', {}, tag('sheetView', {
+      rightToLeft: sheet.rightToLeft ? '1' : null, topLeftCell: split ? `${columnLetters(split.left)}${split.top + 1}` : null, workbookViewId: '0',
+    }, frozen ? tag('pane', {
       xSplit: frozen.cols > 0 ? String(frozen.cols) : null,
       ySplit: frozen.rows > 0 ? String(frozen.rows) : null,
       topLeftCell: `${columnLetters(frozen.cols)}${frozen.rows + 1}`,
       activePane: frozen.rows > 0 && frozen.cols > 0 ? 'bottomRight' : frozen.rows > 0 ? 'bottomLeft' : 'topRight',
       state: 'frozen',
+    }) : split ? tag('pane', {
+      xSplit: split.x > 0 ? String(split.x * 15) : null,
+      ySplit: split.y > 0 ? String(split.y * 15) : null,
+      topLeftCell: `${columnLetters(split.x > 0 ? paneStart(sheet, 'cols') : split.left)}${(split.y > 0 ? paneStart(sheet, 'rows') : split.top) + 1}`,
+      activePane: split.x > 0 && split.y > 0 ? 'bottomRight' : split.y > 0 ? 'bottomLeft' : 'topRight',
+      state: 'split',
     }) : null)),
-    tag('sheetFormatPr', { defaultRowHeight: '15' }),
+    tag('sheetFormatPr', {
+      defaultRowHeight: '15', outlineLevelRow: rowLevels.size ? String(deepest(rowLevels)) : null, outlineLevelCol: colLevels.size ? String(deepest(colLevels)) : null,
+    }),
     widths.length ? tag('cols', {}, widths.map(([c, px]) => tag('col', {
       min: String(c + 1), max: String(c + 1), width: String(Math.round(((Math.max(px, DEFAULT_WIDTH) - 5) / 7) * 100) / 100),
-      customWidth: px > 0 ? '1' : null, hidden: hiddenCols.has(c) ? '1' : null,
+      customWidth: px > 0 ? '1' : null, hidden: hiddenCols.has(c) ? '1' : null, outlineLevel: colLevels.get(c) ? String(colLevels.get(c)) : null,
     }))) : null,
     tag('sheetData', {}, rows),
-    sheet.filter ? autoFilterXml(sheet.filter) : null,
+    sheetProtectionXml(sheet.protection),
+    xlsxScenariosXml(sheet.scenarios, losses),
+    sheet.filter && !sheet.filter.advanced ? autoFilterXml(sheet.filter) : null,
     sheet.merges?.length ? tag('mergeCells', { count: String(sheet.merges.length) }, sheet.merges.map((m) => tag('mergeCell', { ref: areaRef(m) }))) : null,
     conditionsXml(sheet.conditions ?? [], styles),
     validationsXml(sheet.validations ?? []),
     hyperlinksXml(sheet).xml,
     printXml(print),
     drawing,
-    legacy));
+    legacy,
+    xlsxSparklinesXml(sheet.name ?? 'Sheet1', sheet.sparklines)));
 }
 
 const pointXml = (point) => tag('cfvo', {
@@ -1140,7 +1431,8 @@ function readHyperlinks(pkg, sheetPart, root, cells) {
     for (let row = area.top; row <= area.bottom && count < 10_000; row += 1) {
       for (let col = area.left; col <= area.right && count < 10_000; col += 1, count += 1) {
         const at = `${row},${col}`;
-        if (cells[at]?.v !== undefined) cells[at] = { ...cells[at], l: href.slice(0, 2048) };
+        const cell = cellAt(cells, at);
+        if (cell?.v !== undefined) putCell(cells, at, { ...cell, l: href.slice(0, 2048) });
       }
     }
   }
@@ -1231,7 +1523,7 @@ function cellXml(row, col, cell, styles, stringIndex) {
   if (cell.f && cell.a) {
     const end = `${columnLetters(col + cell.a[1] - 1)}${row + cell.a[0]}`;
     children.push(tag('f', { t: 'array', ref: `${ref}:${end}` }, toExcelFormula(cell.f)));
-  } else if (cell.f) children.push(tag('f', {}, toExcelFormula(cell.f)));
+  } else if (cell.f && !/\bMULTIPLE\.OPERATIONS\s*\(/i.test(cell.f)) children.push(tag('f', {}, toExcelFormula(cell.f)));
   const value = cell.v;
   if (typeof value === 'number' && Number.isFinite(value)) {
     children.push(tag('v', {}, String(value)));

@@ -3,8 +3,24 @@
 import { presetDefinition, shapeGeometry } from './geometry.js';
 import { least, greatest } from '../extent.js';
 
+/** Whether an object hides what is under it: a redaction, or a group holding one. It goes over everything else of its page. */
+export const redacts = (o) => Boolean(o?.redaction || (Array.isArray(o?.children) && o.children.some(redacts)));
+
+/** Makes every redaction among the objects solid, in one colour, those inside groups too. */
+export function opaqueRedactions(objects, color) {
+  for (const o of objects ?? []) {
+    if (o.redaction && o.kind !== 'group') {
+      // A line left open has no area to fill, so it is closed; what is no outline at all, such as a redaction made a picture, covers its box.
+      if (o.kind === 'path' && o.subpaths?.some((s) => s.nodes.length > 2)) o.subpaths = o.subpaths.map((s) => ({ ...s, closed: true }));
+      else if (o.kind !== 'shape') Object.assign(o, { kind: 'shape', shape: 'rectangle' });
+      Object.assign(o, { fillLook: { type: 'solid', color }, line: { style: 'none' } });
+    }
+    if (Array.isArray(o.children)) opaqueRedactions(o.children, color);
+  }
+}
+
 /** The kinds the drawing layer knows itself; a program may add its own, which it draws. */
-export const DRAW_KINDS = ['shape', 'path', 'line', 'connector', 'image', 'group', 'scene3d'];
+export const DRAW_KINDS = ['shape', 'path', 'line', 'connector', 'image', 'group', 'scene3d', 'control', 'media'];
 
 /** LibreOffice's line ends. */
 export const ARROWS = ['none', 'arrow', 'arrow-short', 'triangle', 'concave', 'circle', 'square', 'diamond', 'dimension', 'line'];
@@ -211,8 +227,7 @@ export function align(objects, how, page = null) {
     if (how === 'top') dy = target.y - box.y;
     if (how === 'middle') dy = target.y + target.h / 2 - (box.y + box.h / 2);
     if (how === 'bottom') dy = target.y + target.h - (box.y + box.h);
-    o.x += dx;
-    o.y += dy;
+    moveBy(o, dx, dy);
   }
   return true;
 }
@@ -244,7 +259,7 @@ export function distribute(objects, how) {
     let at = start + gap;
     for (const item of inner) {
       const d = at - (horizontal ? item.b.x : item.b.y);
-      if (horizontal) item.o.x += d; else item.o.y += d;
+      moveBy(item.o, horizontal ? d : 0, horizontal ? 0 : d);
       at += size(item.b) + gap;
     }
     return true;
@@ -253,7 +268,7 @@ export function distribute(objects, how) {
   const step = (key(last.b) - from) / (items.length - 1);
   items.forEach((item, i) => {
     const d = from + step * i - key(item.b);
-    if (horizontal) item.o.x += d; else item.o.y += d;
+    moveBy(item.o, horizontal ? d : 0, horizontal ? 0 : d);
   });
   return true;
 }
@@ -263,8 +278,8 @@ export function equalize(objects, what) {
   if (objects.length < 2) return false;
   const [model, ...rest] = objects;
   for (const o of rest) {
-    if (what === 'width') { const cx = o.x + o.w / 2; o.w = model.w; o.x = cx - o.w / 2; }
-    else { const cy = o.y + o.h / 2; o.h = model.h; o.y = cy - o.h / 2; }
+    if (what === 'width') place(o, { x: o.x + o.w / 2 - model.w / 2, w: model.w });
+    else place(o, { y: o.y + o.h / 2 - model.h / 2, h: model.h });
   }
   return true;
 }
@@ -300,24 +315,50 @@ export function makeGroup(objects, id) {
   return { id, kind: 'group', x: box.x, y: box.y, w: Math.max(box.w, 1), h: Math.max(box.h, 1), rotation: 0, z: Math.max(...objects.map((o) => o.z ?? 0)), children: byZ(objects) };
 }
 
-/** The members of a group, moved and scaled to where the group now is. */
-export function ungroup(group) {
-  const children = group.children ?? [];
-  const before = unionBox(children) ?? group;
-  const sx = before.w ? group.w / before.w : 1;
-  const sy = before.h ? group.h / before.h : 1;
-  return children.map((c) => ({
-    ...c,
-    x: group.x + (c.x - before.x) * sx,
-    y: group.y + (c.y - before.y) * sy,
-    w: c.w * sx,
-    h: c.h * sy,
-  }));
+/** Puts an object in a new box; a group's members and a path's nodes go with it. */
+export function place(o, box) {
+  const from = { x: o.x, y: o.y, w: o.w, h: o.h };
+  Object.assign(o, box);
+  carry(o, from);
 }
 
-/** Moves or scales a group's members with it, after its box changed. */
-export function fitGroup(group) {
-  group.children = ungroup(group);
+export const moveBy = (o, dx, dy) => place(o, { x: o.x + dx, y: o.y + dy });
+
+/** Moves and scales what an object holds, after its own box went from `from` to where it is now. */
+export function carry(o, from) {
+  const sx = from.w ? o.w / from.w : 1;
+  const sy = from.h ? o.h / from.h : 1;
+  if (o.kind === 'path' && o.subpaths && (sx !== 1 || sy !== 1)) o.subpaths = scaleSubpaths(o.subpaths, sx, sy);
+  if (o.kind !== 'group') return;
+  for (const c of o.children ?? []) place(c, { x: o.x + (c.x - from.x) * sx, y: o.y + (c.y - from.y) * sy, w: c.w * sx, h: c.h * sy });
+}
+
+/** Words read the same way round in a mirrored group. */
+const UPRIGHT = new Set(['text', 'table', 'chart', 'formula', 'control', 'media']);
+
+/** The members of a group as they stand on the page: the group's own turn and flips given to each. */
+export function ungroup(group) {
+  const cx = group.x + group.w / 2;
+  const cy = group.y + group.h / 2;
+  const a = ((group.rotation ?? 0) * Math.PI) / 180;
+  return (group.children ?? []).map((child) => {
+    const c = structuredClone(child);
+    let dx = c.x + c.w / 2 - cx;
+    let dy = c.y + c.h / 2 - cy;
+    let turn = c.rotation ?? 0;
+    for (const [on, key] of [[group.flipH, 'flipH'], [group.flipV, 'flipV']]) {
+      if (!on) continue;
+      if (key === 'flipH') dx = -dx; else dy = -dy;
+      turn = -turn;
+      if (!UPRIGHT.has(c.kind)) { if (c[key]) delete c[key]; else c[key] = true; }
+    }
+    const x = dx * Math.cos(a) - dy * Math.sin(a);
+    const y = dx * Math.sin(a) + dy * Math.cos(a);
+    c.x = cx + x - c.w / 2;
+    c.y = cy + y - c.h / 2;
+    c.rotation = (((turn + (group.rotation ?? 0)) % 360) + 360) % 360;
+    return c;
+  });
 }
 
 // Duplicate
@@ -339,10 +380,10 @@ export function duplicate(source, how, makeId) {
   for (let i = 1; i <= copies; i += 1) {
     const copy = structuredClone(source);
     copy.id = makeId();
-    copy.x = source.x + (how.dx ?? 0) * i;
-    copy.y = source.y + (how.dy ?? 0) * i;
-    copy.w = Math.max(1, source.w + (how.dw ?? 0) * i);
-    copy.h = Math.max(1, source.h + (how.dh ?? 0) * i);
+    place(copy, {
+      x: source.x + (how.dx ?? 0) * i, y: source.y + (how.dy ?? 0) * i,
+      w: Math.max(1, source.w + (how.dw ?? 0) * i), h: Math.max(1, source.h + (how.dh ?? 0) * i),
+    });
     copy.rotation = ((((source.rotation ?? 0) + (how.angle ?? 0) * i) % 360) + 360) % 360;
     copy.z = (source.z ?? 0) + i;
     if (how.startColor && how.endColor && /^#[0-9a-f]{6}$/i.test(how.startColor) && /^#[0-9a-f]{6}$/i.test(how.endColor)) {
